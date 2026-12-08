@@ -1,0 +1,57 @@
+name: KitePDF CI (Linux & Windows)
+
+on:
+  push:
+    branches: [v1.00, "v1.5pre*", v2.00]
+  pull_request:
+    branches: [v1.00]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if Cargo workspace exists
+        id: has_cargo
+        shell: bash
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.has_cargo.outputs.exists == 'true'
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.has_cargo.outputs.exists == 'true'
+
+      - name: Install Linux graphics & font headers
+        if: runner.os == 'Linux' && steps.has_cargo.outputs.exists == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libvulkan-dev pkg-config
+
+      - name: Format check
+        if: steps.has_cargo.outputs.exists == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy pedantic gate
+        if: steps.has_cargo.outputs.exists == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        if: steps.has_cargo.outputs.exists == 'true'
+        run: cargo test --workspace
+
+      - name: License & advisory check (Linux)
+        if: runner.os == 'Linux' && steps.has_cargo.outputs.exists == 'true'
+        uses: EmbarkStudios/cargo-deny-action@v2

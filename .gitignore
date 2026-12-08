@@ -1,0 +1,33 @@
+# Rust build, coverage & profiling artifacts
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+lcov.info
+dhat-heap.json
+
+# Prebuilt native PDFium binaries fetched at build time
+/vendor/pdfium/
+*.dll
+*.so
+*.dylib
+
+# Offline Python ML lab & raw checkpoints (never commit)
+.venv*/
+__pycache__/
+*.py[cod]
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+!assets/models/README.md
+
+# OS, IDE, Secrets & Local Agent Harness
+.DS_Store
+Thumbs.db
+.env
+.env.*
+*.log
+.vscode/
+.idea/
+.agent/
