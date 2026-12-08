@@ -1,0 +1,450 @@
+//! CLI argument parser and user-scoped OS default-PDF-viewer registration
+//! for Linux (XDG `.desktop` + `xdg-mime`) and Windows (`HKCU\Software\Classes`).
+
+#[cfg(any(target_os = "linux", test))]
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, ValueEnum};
+use kite_core_types::RenderPreset;
+use thiserror::Error;
+
+/// Command-line options accepted by the `kitepdf` desktop binary.
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "kitepdf",
+    about = "KitePDF — Lightweight iGPU PDF Reader & Sketch Studio"
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI flags map 1:1 to clap boolean options"
+)]
+pub struct CliArgs {
+    /// PDF file paths to open immediately on startup.
+    pub files: Vec<PathBuf>,
+
+    /// Default document rendering optimization preset.
+    #[arg(long, value_enum, default_value_t = CliPreset::Typed)]
+    pub preset: CliPreset,
+
+    /// Register `KitePDF` as the current user's default PDF viewer without admin rights.
+    #[arg(long)]
+    pub register_default_viewer: bool,
+
+    /// Remove `KitePDF`'s user-scoped default PDF viewer registration.
+    #[arg(long)]
+    pub unregister_default_viewer: bool,
+
+    /// Print selected `LowPower` WGPU adapter info and exit.
+    #[arg(long)]
+    pub print_adapter_info: bool,
+
+    /// Perform headless startup validation and exit.
+    #[arg(long)]
+    pub headless_check: bool,
+}
+
+/// CLI-facing rendering preset selector mapped to [`RenderPreset`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliPreset {
+    /// Crisp subpixel/grayscale text hinting for LaTeX and academic papers.
+    Typed,
+    /// High-quality image resampling for presentation slides.
+    Presentation,
+    /// Balanced base rasterization for scanned notes.
+    Scanned,
+}
+
+impl From<CliPreset> for RenderPreset {
+    fn from(value: CliPreset) -> Self {
+        match value {
+            CliPreset::Typed => Self::TypedAcademic,
+            CliPreset::Presentation => Self::PresentationGraphics,
+            CliPreset::Scanned => Self::ScannedNotes,
+        }
+    }
+}
+
+/// Errors produced when registering or unregistering OS default-viewer integration.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum OsIntegrationError {
+    /// Could not resolve `XDG_DATA_HOME` or `HOME` for user-scoped installation.
+    #[error("could not determine user home or XDG data directory")]
+    MissingHomeDirectory,
+
+    /// Supplied executable path was empty or could not be represented cleanly.
+    #[error("executable path is empty or invalid")]
+    InvalidExecutablePath,
+
+    /// Operation is unsupported on the current operating system.
+    #[error("OS integration action is unsupported on this platform")]
+    UnsupportedPlatform,
+
+    /// External OS registration tool exited with a failure status.
+    #[error("OS registration command failed: {0}")]
+    CommandFailed(String),
+
+    /// Filesystem or process I/O error.
+    #[error("OS integration I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Formats a valid XDG `.desktop` entry registering `KitePDF` for `application/pdf`.
+pub fn build_linux_desktop_entry(exec_path: &Path) -> String {
+    let raw_exec = exec_path.to_string_lossy();
+    let exec_field = if raw_exec.chars().any(char::is_whitespace) || raw_exec.contains('"') {
+        let escaped = raw_exec.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        raw_exec.into_owned()
+    };
+
+    format!(
+        "[Desktop Entry]\n\
+         Version=1.0\n\
+         Type=Application\n\
+         Name=KitePDF\n\
+         Comment=Lightweight iGPU PDF Reader & Sketch Studio\n\
+         Exec={exec_field} %F\n\
+         Icon=kitepdf\n\
+         Terminal=false\n\
+         NoDisplay=false\n\
+         Categories=Office;Viewer;\n\
+         MimeType=application/pdf;\n\
+         StartupNotify=true\n"
+    )
+}
+
+/// Installs a user-scoped XDG `.desktop` entry for `KitePDF` and sets it as default for
+/// `application/pdf` when `xdg-mime` is available.
+///
+/// # Errors
+/// Returns [`OsIntegrationError::UnsupportedPlatform`] on non-Linux targets,
+/// [`OsIntegrationError::InvalidExecutablePath`] if `exec_path` is empty,
+/// [`OsIntegrationError::MissingHomeDirectory`] if `XDG_DATA_HOME`/`HOME` is unset,
+/// or [`OsIntegrationError::Io`] on filesystem write failure.
+pub fn install_linux_default_viewer(exec_path: &Path) -> Result<PathBuf, OsIntegrationError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = exec_path;
+        Err(OsIntegrationError::UnsupportedPlatform)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let data_home = linux_xdg_data_home()?;
+        let desktop_path = install_linux_desktop_entry_in(&data_home, exec_path)?;
+        best_effort_linux_mime_sync(&desktop_path);
+        Ok(desktop_path)
+    }
+}
+
+/// Removes the user-scoped XDG `.desktop` entry installed by [`install_linux_default_viewer`].
+///
+/// # Errors
+/// Returns [`OsIntegrationError::UnsupportedPlatform`] on non-Linux targets,
+/// [`OsIntegrationError::MissingHomeDirectory`] if `XDG_DATA_HOME`/`HOME` is unset,
+/// or [`OsIntegrationError::Io`] if removing an existing `.desktop` file fails.
+pub fn uninstall_linux_default_viewer() -> Result<(), OsIntegrationError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(OsIntegrationError::UnsupportedPlatform)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let data_home = linux_xdg_data_home()?;
+        uninstall_linux_desktop_entry_in(&data_home)?;
+        Ok(())
+    }
+}
+
+/// Builds user-scoped Windows registry `(key_path, value_name, value_data)` entries under
+/// `HKCU\Software\Classes` requiring zero administrator elevation.
+pub fn build_windows_progid_entries(exec_path: &Path) -> Vec<(String, String, String)> {
+    let exec_str = exec_path.to_string_lossy();
+    vec![
+        (
+            r"HKCU\Software\Classes\KitePDF.Document".to_owned(),
+            String::new(),
+            "KitePDF Document".to_owned(),
+        ),
+        (
+            r"HKCU\Software\Classes\KitePDF.Document\DefaultIcon".to_owned(),
+            String::new(),
+            format!("\"{exec_str}\",0"),
+        ),
+        (
+            r"HKCU\Software\Classes\KitePDF.Document\shell\open\command".to_owned(),
+            String::new(),
+            format!("\"{exec_str}\" \"%1\""),
+        ),
+        (
+            r"HKCU\Software\Classes\.pdf\OpenWithProgids".to_owned(),
+            "KitePDF.Document".to_owned(),
+            String::new(),
+        ),
+    ]
+}
+
+/// Registers `KitePDF`'s `ProgID` under `HKCU\Software\Classes` using `reg.exe` without elevation.
+///
+/// # Errors
+/// Returns [`OsIntegrationError::UnsupportedPlatform`] on non-Windows platforms,
+/// [`OsIntegrationError::InvalidExecutablePath`] if `exec_path` is empty,
+/// [`OsIntegrationError::CommandFailed`] if `reg.exe` returns a non-zero exit code,
+/// or [`OsIntegrationError::Io`] if invoking `reg.exe` fails.
+pub fn install_windows_default_viewer(exec_path: &Path) -> Result<(), OsIntegrationError> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exec_path;
+        Err(OsIntegrationError::UnsupportedPlatform)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if exec_path.as_os_str().is_empty() {
+            return Err(OsIntegrationError::InvalidExecutablePath);
+        }
+        for (key_path, value_name, value_data) in build_windows_progid_entries(exec_path) {
+            run_windows_reg_add(&key_path, &value_name, &value_data)?;
+        }
+        Ok(())
+    }
+}
+
+/// Removes `KitePDF`'s `ProgID` registration under `HKCU\Software\Classes` using `reg.exe`.
+///
+/// # Errors
+/// Returns [`OsIntegrationError::UnsupportedPlatform`] on non-Windows platforms, or
+/// [`OsIntegrationError::Io`] / [`OsIntegrationError::CommandFailed`] if registry cleanup fails.
+pub fn uninstall_windows_default_viewer() -> Result<(), OsIntegrationError> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(OsIntegrationError::UnsupportedPlatform)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        run_windows_reg_delete(&[
+            "delete",
+            r"HKCU\Software\Classes\.pdf\OpenWithProgids",
+            "/v",
+            "KitePDF.Document",
+            "/f",
+        ])?;
+        run_windows_reg_delete(&["delete", r"HKCU\Software\Classes\KitePDF.Document", "/f"])?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_xdg_data_home() -> Result<PathBuf, OsIntegrationError> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(".local/share"));
+    }
+    Err(OsIntegrationError::MissingHomeDirectory)
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_desktop_entry_in(
+    data_home: &Path,
+    exec_path: &Path,
+) -> Result<PathBuf, OsIntegrationError> {
+    if exec_path.as_os_str().is_empty() {
+        return Err(OsIntegrationError::InvalidExecutablePath);
+    }
+    let apps_dir = data_home.join("applications");
+    fs::create_dir_all(&apps_dir)?;
+    let desktop_path = apps_dir.join("kitepdf.desktop");
+    fs::write(&desktop_path, build_linux_desktop_entry(exec_path))?;
+    Ok(desktop_path)
+}
+
+#[cfg(target_os = "linux")]
+fn uninstall_linux_desktop_entry_in(data_home: &Path) -> Result<(), OsIntegrationError> {
+    let apps_dir = data_home.join("applications");
+    let desktop_path = apps_dir.join("kitepdf.desktop");
+    match fs::remove_file(&desktop_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(OsIntegrationError::Io(err)),
+    }
+    let _ = std::process::Command::new("update-desktop-database")
+        .arg(&apps_dir)
+        .output();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn best_effort_linux_mime_sync(desktop_path: &Path) {
+    use std::process::Command;
+
+    if let Err(err) = Command::new("xdg-mime")
+        .args(["default", "kitepdf.desktop", "application/pdf"])
+        .output()
+    {
+        tracing::debug!("xdg-mime invocation skipped or failed: {err}");
+    }
+    if let Some(apps_dir) = desktop_path.parent() {
+        if let Err(err) = Command::new("update-desktop-database")
+            .arg(apps_dir)
+            .output()
+        {
+            tracing::debug!("update-desktop-database skipped or failed: {err}");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_reg_add(
+    key_path: &str,
+    value_name: &str,
+    value_data: &str,
+) -> Result<(), OsIntegrationError> {
+    use std::process::Command;
+
+    let mut cmd = Command::new("reg.exe");
+    cmd.args(["add", key_path]);
+    if value_name.is_empty() {
+        cmd.arg("/ve");
+    } else {
+        cmd.args(["/v", value_name]);
+    }
+    cmd.args(["/t", "REG_SZ", "/d", value_data, "/f"]);
+
+    let output = cmd.output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        Err(OsIntegrationError::CommandFailed(format!(
+            "reg.exe add {key_path} failed: {stderr}"
+        )))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_reg_delete(args: &[&str]) -> Result<(), OsIntegrationError> {
+    use std::process::Command;
+
+    let output = Command::new("reg.exe").args(args).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if stderr.contains("unable to find") || stderr.contains("ERROR: The system was unable to find")
+    {
+        return Ok(());
+    }
+    Err(OsIntegrationError::CommandFailed(format!(
+        "reg.exe delete failed: {stderr}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_args_and_maps_presets() {
+        let args = CliArgs::try_parse_from([
+            "kitepdf",
+            "--preset",
+            "scanned",
+            "--headless-check",
+            "lecture.pdf",
+            "notes.pdf",
+        ])
+        .expect("valid CLI args");
+
+        assert_eq!(args.files.len(), 2);
+        assert_eq!(RenderPreset::from(args.preset), RenderPreset::ScannedNotes);
+        assert!(args.headless_check, "headless_check parsed");
+        assert!(!args.register_default_viewer, "default false");
+        assert!(!args.unregister_default_viewer, "default false");
+        assert!(!args.print_adapter_info, "default false");
+    }
+
+    #[test]
+    fn builds_valid_linux_desktop_entry() {
+        let entry = build_linux_desktop_entry(Path::new("/usr/local/bin/kitepdf"));
+        assert!(
+            entry.contains("Exec=/usr/local/bin/kitepdf %F"),
+            "Exec line contains %F"
+        );
+        assert!(
+            entry.contains("MimeType=application/pdf;"),
+            "MIME type registered"
+        );
+        assert!(entry.contains("NoDisplay=false"), "NoDisplay=false present");
+        assert!(
+            entry.contains("Categories=Office;Viewer;"),
+            "Categories present"
+        );
+
+        let spaced = build_linux_desktop_entry(Path::new("/opt/Kite PDF/kitepdf"));
+        assert!(
+            spaced.contains("Exec=\"/opt/Kite PDF/kitepdf\" %F"),
+            "spaces in path are quoted"
+        );
+    }
+
+    #[test]
+    fn builds_non_elevated_windows_hkcu_progid_entries() {
+        let entries = build_windows_progid_entries(Path::new(r"C:\Users\dev\kitepdf.exe"));
+        assert!(
+            entries
+                .iter()
+                .all(|(key, _, _)| key.starts_with(r"HKCU\Software\Classes\")),
+            "all registry keys are user-scoped HKCU"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|(key, _, _)| key == r"HKCU\Software\Classes\KitePDF.Document"),
+            "ProgID root entry present"
+        );
+        assert!(
+            entries.iter().any(|(key, name, _)| {
+                key == r"HKCU\Software\Classes\.pdf\OpenWithProgids" && name == "KitePDF.Document"
+            }),
+            ".pdf OpenWithProgids entry present"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entry_install_and_uninstall_roundtrip() {
+        let temp_root =
+            std::env::temp_dir().join(format!("kitepdf_xdg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+
+        let installed = install_linux_desktop_entry_in(&temp_root, Path::new("/usr/bin/kitepdf"))
+            .expect("install in temp XDG dir");
+        assert!(installed.exists(), "desktop file written");
+
+        uninstall_linux_desktop_entry_in(&temp_root).expect("uninstall in temp XDG dir");
+        assert!(!installed.exists(), "desktop file removed");
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn windows_registration_returns_unsupported_on_non_windows() {
+        let err = install_windows_default_viewer(Path::new("/usr/bin/kitepdf"))
+            .expect_err("must return UnsupportedPlatform on Linux");
+        assert!(matches!(err, OsIntegrationError::UnsupportedPlatform));
+
+        let un_err = uninstall_windows_default_viewer()
+            .expect_err("must return UnsupportedPlatform on Linux");
+        assert!(matches!(un_err, OsIntegrationError::UnsupportedPlatform));
+    }
+}

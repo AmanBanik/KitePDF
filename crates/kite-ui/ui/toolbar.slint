@@ -1,0 +1,275 @@
+import { KiteTheme } from "theme.slint";
+
+component PillButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> mono: false;
+    in property <length> min-w: 28px;
+    callback clicked();
+
+    height: 28px;
+    min-width: root.min-w;
+    border-radius: KiteTheme.radius-sm;
+    background: root.active ? KiteTheme.accent-soft : (touch.has-hover ? KiteTheme.hover-bg : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: root.active ? KiteTheme.accent : transparent;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? KiteTheme.accent : KiteTheme.text-primary;
+            font-family: root.mono ? KiteTheme.font-mono : KiteTheme.font-sans;
+            font-size: 11px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component HairlineDivider inherits VerticalLayout {
+    alignment: center;
+    Rectangle {
+        width: 1px;
+        height: 20px;
+        background: KiteTheme.hairline-strong;
+    }
+}
+
+export component FloatingToolbar inherits Rectangle {
+    in property <bool> visible-bar: true;
+    in property <int> current-page: 1;
+    in property <int> page-count: 0;
+    in property <string> zoom-label: "100%";
+    in property <int> reading-mode: 0;
+    in property <int> preset: 0;
+    in property <bool> lasso-active: false;
+    in property <bool> zen-mode: false;
+    in property <bool> dark-mode: true;
+
+    callback prev-page();
+    callback next-page();
+    callback zoom-out();
+    callback zoom-in();
+    callback zoom-reset();
+    callback zoom-fit-width();
+    callback zoom-fit-page();
+    callback set-reading-mode(int);
+    callback rotate-cw();
+    callback set-preset(int);
+    callback toggle-lasso();
+    callback print-doc();
+    callback toggle-theme();
+    callback toggle-zen();
+
+    height: root.visible-bar ? KiteTheme.toolbar-height : 0px;
+    width: pill-row.preferred-width;
+    border-radius: KiteTheme.radius-lg;
+    background: KiteTheme.elevated-bg;
+    border-width: root.visible-bar ? 1px : 0px;
+    border-color: KiteTheme.hairline-strong;
+    opacity: root.visible-bar ? 1.0 : 0.0;
+    clip: true;
+
+    animate height { duration: KiteTheme.anim-fast; easing: ease-out; }
+    animate opacity { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    pill-row := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 4px;
+        alignment: center;
+
+        // Page navigation
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "‹";
+                min-w: 24px;
+                clicked => { root.prev-page(); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 26px;
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    Text {
+                        text: root.page-count > 0 ? (root.current-page + " / " + root.page-count) : "0 / 0";
+                        color: KiteTheme.text-primary;
+                        font-family: KiteTheme.font-mono;
+                        font-size: 11px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "›";
+                min-w: 24px;
+                clicked => { root.next-page(); }
+            }
+        }
+
+        HairlineDivider {}
+
+        // Zoom controls
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "−";
+                min-w: 24px;
+                clicked => { root.zoom-out(); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: root.zoom-label;
+                mono: true;
+                min-w: 52px;
+                clicked => { root.zoom-reset(); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "+";
+                min-w: 24px;
+                clicked => { root.zoom-in(); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Fit W";
+                clicked => { root.zoom-fit-width(); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Fit P";
+                clicked => { root.zoom-fit-page(); }
+            }
+        }
+
+        HairlineDivider {}
+
+        // Reading modes: Continuous | Single | Spread
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Cont";
+                active: root.reading-mode == 0;
+                clicked => { root.set-reading-mode(0); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Single";
+                active: root.reading-mode == 1;
+                clicked => { root.set-reading-mode(1); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Spread";
+                active: root.reading-mode == 2;
+                clicked => { root.set-reading-mode(2); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "90°";
+                clicked => { root.rotate-cw(); }
+            }
+        }
+
+        HairlineDivider {}
+
+        // Render preset: Typed | Slides | Scanned
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Typed";
+                active: root.preset == 0;
+                clicked => { root.set-preset(0); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Slides";
+                active: root.preset == 1;
+                clicked => { root.set-preset(1); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Scanned";
+                active: root.preset == 2;
+                clicked => { root.set-preset(2); }
+            }
+        }
+
+        HairlineDivider {}
+
+        // Exam-Mode Pin Lasso, Print, Zen
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: root.lasso-active ? "Lasso On" : "Pin Lasso";
+                active: root.lasso-active;
+                clicked => { root.toggle-lasso(); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Print";
+                clicked => { root.print-doc(); }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            PillButton {
+                label: "Zen";
+                active: root.zen-mode;
+                clicked => { root.toggle-zen(); }
+            }
+        }
+    }
+}

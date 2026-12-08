@@ -1,0 +1,835 @@
+//! Pure-Rust workspace state machine: multi-tab documents, split panes,
+//! Exam-Mode Pin Snippets, zoom calculations, and JSON session persistence.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use kite_core_types::{
+    DocId, DocumentMetadata, OutlineNode, PageIndex, PageMetrics, PinSnippetSpec, ReadingMode,
+    RenderPreset, SplitOrientation, ZoomMode, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
+};
+use serde::{Deserialize, Serialize};
+
+/// Minimum allowed split ratio for either reading pane.
+const MIN_SPLIT_RATIO: f32 = 0.2;
+/// Maximum allowed split ratio for either reading pane.
+const MAX_SPLIT_RATIO: f32 = 0.8;
+/// Default split ratio when splitting evenly.
+const DEFAULT_SPLIT_RATIO: f32 = 0.5;
+/// Minimum allowed opacity for Exam-Mode Pin Snippet cards.
+const MIN_PIN_OPACITY: f32 = 0.2;
+/// Maximum allowed opacity for Exam-Mode Pin Snippet cards.
+const MAX_PIN_OPACITY: f32 = 1.0;
+/// Minimum width/height in pixels for a resized Pin Snippet card.
+const MIN_PIN_EXTENT_PX: f32 = 48.0;
+
+/// Session-unique identifier for an open workspace tab.
+pub type TabId = u64;
+
+/// Reading pane slot inside a split or single-pane workspace.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneId {
+    /// Primary (left or top) reading pane.
+    Primary,
+    /// Secondary (right or bottom) reading pane shown when split mode is active.
+    Secondary,
+}
+
+/// Per-tab document view state and metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabDocument {
+    /// Session-unique tab identifier.
+    pub tab_id: TabId,
+    /// Underlying engine document identifier.
+    pub doc_id: DocId,
+    /// Backing filesystem path, if opened from disk.
+    pub path: Option<PathBuf>,
+    /// Display title for the tab strip.
+    pub title: String,
+    /// Total number of pages in the document.
+    pub page_count: u32,
+    /// Per-page physical metrics in PostScript points.
+    pub pages: Vec<PageMetrics>,
+    /// Extracted hierarchical bookmark/outline tree.
+    pub outline: Vec<OutlineNode>,
+    /// Currently focused zero-based page index.
+    pub current_page: PageIndex,
+    /// Vertical scroll offset in device-independent pixels.
+    pub scroll_y_px: f32,
+    /// Active zoom policy (`CustomPct`, `FitWidth`, or `FitPage`).
+    pub zoom: ZoomMode,
+    /// Last resolved zoom percentage clamped to `MIN_ZOOM_PCT..=MAX_ZOOM_PCT`.
+    pub effective_zoom_pct: u16,
+    /// Additional user clockwise rotation in 90-degree increments (`0..4`).
+    pub rotation_steps_cw: u8,
+    /// Page layout mode (`Continuous`, `SinglePage`, or `TwoPageSpread`).
+    pub reading_mode: ReadingMode,
+    /// Document rendering optimization preset.
+    pub preset: RenderPreset,
+    /// Whether the document has unsaved edits or annotations.
+    pub dirty: bool,
+}
+
+/// Split-pane layout state for side-by-side or stacked comparison.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitState {
+    /// Whether split-pane mode is currently visible.
+    pub enabled: bool,
+    /// Divider orientation (`Horizontal` or `Vertical`).
+    pub orientation: SplitOrientation,
+    /// Fractional size of the primary pane clamped to `0.2..=0.8`.
+    pub ratio: f32,
+    /// Pane that currently receives keyboard and toolbar commands.
+    pub active_pane: PaneId,
+    /// Tab assigned to the primary pane.
+    pub primary_tab: Option<TabId>,
+    /// Tab assigned to the secondary pane.
+    pub secondary_tab: Option<TabId>,
+}
+
+impl Default for SplitState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            orientation: SplitOrientation::default(),
+            ratio: DEFAULT_SPLIT_RATIO,
+            active_pane: PaneId::Primary,
+            primary_tab: None,
+            secondary_tab: None,
+        }
+    }
+}
+
+/// Floating Exam-Mode Pin Snippet card positioned over the reading canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinSnippetItem {
+    /// Source document, page, region, and opacity specification.
+    pub spec: PinSnippetSpec,
+    /// Left offset in viewport pixels.
+    pub x_px: f32,
+    /// Top offset in viewport pixels.
+    pub y_px: f32,
+    /// Card width in viewport pixels.
+    pub width_px: f32,
+    /// Card height in viewport pixels.
+    pub height_px: f32,
+    /// User-visible card label.
+    pub title: String,
+}
+
+/// Complete pure-Rust workspace state for tabs, split panes, pins, and UI toggles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceState {
+    /// Open document tabs in strip display order.
+    pub tabs: Vec<TabDocument>,
+    /// Currently selected tab in the active pane.
+    pub active_tab: Option<TabId>,
+    /// Dual-pane comparison layout state.
+    pub split: SplitState,
+    /// Floating Exam-Mode Pin Snippet cards.
+    pub pins: Vec<PinSnippetItem>,
+    /// Whether the dark theme is active (defaults to `true`).
+    pub dark_mode: bool,
+    /// Whether the outline/search sidebar is expanded (defaults to `false`).
+    pub sidebar_open: bool,
+    /// Whether distraction-free Zen mode is enabled (defaults to `false`).
+    pub zen_mode: bool,
+    next_tab_id: TabId,
+}
+
+impl Default for WorkspaceState {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_tab: None,
+            split: SplitState::default(),
+            pins: Vec::new(),
+            dark_mode: true,
+            sidebar_open: false,
+            zen_mode: false,
+            next_tab_id: 1,
+        }
+    }
+}
+
+impl WorkspaceState {
+    /// Creates a new default workspace state with dark mode enabled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opens a document in a new tab, activates it, and returns its assigned [`TabId`].
+    pub fn open_tab(
+        &mut self,
+        doc_id: DocId,
+        path: Option<PathBuf>,
+        metadata: &DocumentMetadata,
+        pages: Vec<PageMetrics>,
+        outline: Vec<OutlineNode>,
+    ) -> TabId {
+        let tab_id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+
+        let title = derive_tab_title(metadata, path.as_deref());
+        let pages_len_u32 = u32::try_from(pages.len()).unwrap_or(u32::MAX);
+        let page_count = metadata.page_count.max(pages_len_u32);
+
+        let tab = TabDocument {
+            tab_id,
+            doc_id,
+            path,
+            title,
+            page_count,
+            pages,
+            outline,
+            current_page: 0,
+            scroll_y_px: 0.0,
+            zoom: ZoomMode::default(),
+            effective_zoom_pct: 100,
+            rotation_steps_cw: 0,
+            reading_mode: ReadingMode::default(),
+            preset: RenderPreset::default(),
+            dirty: false,
+        };
+
+        self.tabs.push(tab);
+        self.active_tab = Some(tab_id);
+
+        if self.split.enabled && self.split.active_pane == PaneId::Secondary {
+            self.split.secondary_tab = Some(tab_id);
+            if self.split.primary_tab.is_none() {
+                self.split.primary_tab = Some(tab_id);
+            }
+        } else {
+            self.split.primary_tab = Some(tab_id);
+        }
+
+        tab_id
+    }
+
+    /// Closes the tab identified by `tab_id` and returns its [`DocId`] if found.
+    pub fn close_tab(&mut self, tab_id: TabId) -> Option<DocId> {
+        let idx = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
+        let removed = self.tabs.remove(idx);
+
+        let fallback_tab = if self.tabs.is_empty() {
+            None
+        } else {
+            let next_idx = idx.min(self.tabs.len().saturating_sub(1));
+            self.tabs.get(next_idx).map(|t| t.tab_id)
+        };
+
+        if self.active_tab == Some(tab_id) {
+            self.active_tab = fallback_tab;
+        }
+
+        if self.split.primary_tab == Some(tab_id) {
+            self.split.primary_tab = self.active_tab.or(fallback_tab);
+        }
+        if self.split.secondary_tab == Some(tab_id) {
+            self.split.secondary_tab = self
+                .tabs
+                .iter()
+                .map(|t| t.tab_id)
+                .find(|&id| Some(id) != self.split.primary_tab)
+                .or(fallback_tab);
+        }
+
+        if self.tabs.is_empty() {
+            self.split.enabled = false;
+            self.split.active_pane = PaneId::Primary;
+            self.split.primary_tab = None;
+            self.split.secondary_tab = None;
+        }
+
+        Some(removed.doc_id)
+    }
+
+    /// Moves a tab from `from_idx` to `to_idx`. Returns `false` if either index is out of bounds.
+    pub fn reorder_tab(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        if from_idx >= self.tabs.len() || to_idx >= self.tabs.len() {
+            return false;
+        }
+        if from_idx != to_idx {
+            let tab = self.tabs.remove(from_idx);
+            self.tabs.insert(to_idx, tab);
+        }
+        true
+    }
+
+    /// Activates the tab identified by `tab_id` in the active pane.
+    ///
+    /// Returns `false` if no open tab has `tab_id`.
+    pub fn select_tab(&mut self, tab_id: TabId) -> bool {
+        if !self.tabs.iter().any(|t| t.tab_id == tab_id) {
+            return false;
+        }
+        self.active_tab = Some(tab_id);
+        match self.split.active_pane {
+            PaneId::Primary => self.split.primary_tab = Some(tab_id),
+            PaneId::Secondary => {
+                if self.split.enabled {
+                    self.split.secondary_tab = Some(tab_id);
+                } else {
+                    self.split.primary_tab = Some(tab_id);
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns a reference to the currently active tab document, if any.
+    pub fn active_tab_doc(&self) -> Option<&TabDocument> {
+        let active_id = self.active_tab?;
+        self.tabs.iter().find(|t| t.tab_id == active_id)
+    }
+
+    /// Returns a reference to the tab assigned to `pane`, if any.
+    pub fn tab_for_pane(&self, pane: PaneId) -> Option<&TabDocument> {
+        let tab_id = match pane {
+            PaneId::Primary => self.split.primary_tab.or(self.active_tab),
+            PaneId::Secondary => self.split.secondary_tab,
+        }?;
+        self.tabs.iter().find(|t| t.tab_id == tab_id)
+    }
+
+    /// Returns a mutable reference to the tab assigned to `pane`, if any.
+    pub fn tab_for_pane_mut(&mut self, pane: PaneId) -> Option<&mut TabDocument> {
+        let tab_id = match pane {
+            PaneId::Primary => self.split.primary_tab.or(self.active_tab),
+            PaneId::Secondary => self.split.secondary_tab,
+        }?;
+        self.tabs.iter_mut().find(|t| t.tab_id == tab_id)
+    }
+
+    /// Assigns `tab_id` to `pane`. Returns `false` if `tab_id` does not exist.
+    pub fn set_pane_tab(&mut self, pane: PaneId, tab_id: TabId) -> bool {
+        if !self.tabs.iter().any(|t| t.tab_id == tab_id) {
+            return false;
+        }
+        match pane {
+            PaneId::Primary => self.split.primary_tab = Some(tab_id),
+            PaneId::Secondary => self.split.secondary_tab = Some(tab_id),
+        }
+        if self.split.active_pane == pane {
+            self.active_tab = Some(tab_id);
+        }
+        true
+    }
+
+    /// Toggles split-pane mode or switches its orientation.
+    ///
+    /// - When `orientation` is `None`, flips `split.enabled`.
+    /// - When `orientation` is `Some(o)`, enables split mode with `o` if disabled or
+    ///   using a different orientation, and disables split mode if already using `o`.
+    pub fn toggle_split(&mut self, orientation: Option<SplitOrientation>) {
+        match orientation {
+            None => {
+                self.split.enabled = !self.split.enabled;
+            }
+            Some(orient) => {
+                if self.split.enabled && self.split.orientation == orient {
+                    self.split.enabled = false;
+                } else {
+                    self.split.enabled = true;
+                    self.split.orientation = orient;
+                }
+            }
+        }
+
+        if self.split.enabled {
+            if self.split.primary_tab.is_none() {
+                self.split.primary_tab = self.active_tab;
+            }
+            if self.split.secondary_tab.is_none() {
+                self.split.secondary_tab = self
+                    .tabs
+                    .iter()
+                    .map(|t| t.tab_id)
+                    .find(|&id| Some(id) != self.split.primary_tab)
+                    .or(self.split.primary_tab);
+            }
+        } else {
+            self.split.active_pane = PaneId::Primary;
+            if let Some(primary) = self.split.primary_tab {
+                self.active_tab = Some(primary);
+            }
+        }
+    }
+
+    /// Updates the split divider ratio, clamping finite values to `0.2..=0.8`.
+    pub fn set_split_ratio(&mut self, ratio: f32) {
+        if ratio.is_finite() {
+            self.split.ratio = ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
+        }
+    }
+
+    /// Computes the clamped effective zoom percentage (`MIN_ZOOM_PCT..=MAX_ZOOM_PCT`)
+    /// for a given [`ZoomMode`], page metrics, clockwise rotation, and viewport size.
+    pub fn compute_effective_zoom_pct(
+        mode: ZoomMode,
+        page: &PageMetrics,
+        rotation_steps_cw: u8,
+        viewport_width_px: f32,
+        viewport_height_px: f32,
+    ) -> u16 {
+        match mode {
+            ZoomMode::CustomPct(pct) => pct.clamp(MIN_ZOOM_PCT, MAX_ZOOM_PCT),
+            ZoomMode::FitWidth => {
+                let (eff_width_pt, _) = oriented_page_points(page, rotation_steps_cw);
+                if !eff_width_pt.is_finite()
+                    || eff_width_pt <= 0.0
+                    || !viewport_width_px.is_finite()
+                    || viewport_width_px <= 0.0
+                {
+                    return 100;
+                }
+                round_and_clamp_zoom_pct((viewport_width_px / eff_width_pt) * 100.0)
+            }
+            ZoomMode::FitPage => {
+                let (eff_width_pt, eff_height_pt) = oriented_page_points(page, rotation_steps_cw);
+                if !eff_width_pt.is_finite()
+                    || !eff_height_pt.is_finite()
+                    || eff_width_pt <= 0.0
+                    || eff_height_pt <= 0.0
+                    || !viewport_width_px.is_finite()
+                    || !viewport_height_px.is_finite()
+                    || viewport_width_px <= 0.0
+                    || viewport_height_px <= 0.0
+                {
+                    return 100;
+                }
+                let scale_w = viewport_width_px / eff_width_pt;
+                let scale_h = viewport_height_px / eff_height_pt;
+                round_and_clamp_zoom_pct(scale_w.min(scale_h) * 100.0)
+            }
+            _ => 100,
+        }
+    }
+
+    /// Applies `mode` to the tab displayed in `pane` and updates its effective zoom percentage.
+    pub fn set_pane_zoom(
+        &mut self,
+        pane: PaneId,
+        mode: ZoomMode,
+        viewport_width_px: f32,
+        viewport_height_px: f32,
+    ) -> Option<u16> {
+        let tab = self.tab_for_pane_mut(pane)?;
+        let current_page_idx = usize::try_from(tab.current_page).ok();
+        let page_opt = current_page_idx
+            .and_then(|idx| tab.pages.get(idx))
+            .or_else(|| tab.pages.first());
+
+        let effective = match (mode, page_opt) {
+            (ZoomMode::CustomPct(pct), _) => pct.clamp(MIN_ZOOM_PCT, MAX_ZOOM_PCT),
+            (_, Some(active_page)) => Self::compute_effective_zoom_pct(
+                mode,
+                active_page,
+                tab.rotation_steps_cw,
+                viewport_width_px,
+                viewport_height_px,
+            ),
+            (_, None) => 100,
+        };
+
+        tab.zoom = mode;
+        tab.effective_zoom_pct = effective;
+        Some(effective)
+    }
+
+    /// Rotates the tab displayed in `pane` clockwise by 90 degrees.
+    pub fn rotate_pane_cw(&mut self, pane: PaneId) {
+        if let Some(tab) = self.tab_for_pane_mut(pane) {
+            tab.rotation_steps_cw = (tab.rotation_steps_cw + 1) % 4;
+        }
+    }
+
+    /// Sets the reading layout mode for the tab displayed in `pane`.
+    pub fn set_reading_mode(&mut self, pane: PaneId, mode: ReadingMode) {
+        if let Some(tab) = self.tab_for_pane_mut(pane) {
+            tab.reading_mode = mode;
+        }
+    }
+
+    /// Sets the rendering optimization preset for the tab displayed in `pane`.
+    pub fn set_preset(&mut self, pane: PaneId, preset: RenderPreset) {
+        if let Some(tab) = self.tab_for_pane_mut(pane) {
+            tab.preset = preset;
+        }
+    }
+
+    /// Adds a floating Exam-Mode Pin Snippet card, clamping its opacity to `0.2..=1.0`.
+    pub fn add_pin(&mut self, mut pin: PinSnippetItem) {
+        pin.spec.opacity = clamp_pin_opacity(pin.spec.opacity);
+        self.pins.push(pin);
+    }
+
+    /// Moves the Pin Snippet card matching `id` by `(dx, dy)` within `(bounds_w, bounds_h)`.
+    pub fn move_pin(&mut self, id: u64, dx: f32, dy: f32, bounds_w: f32, bounds_h: f32) {
+        let Some(pin) = self.pins.iter_mut().find(|p| p.spec.id == id) else {
+            return;
+        };
+        let safe_bounds_w = if bounds_w.is_finite() {
+            bounds_w.max(0.0)
+        } else {
+            0.0
+        };
+        let safe_bounds_h = if bounds_h.is_finite() {
+            bounds_h.max(0.0)
+        } else {
+            0.0
+        };
+        let max_x = (safe_bounds_w - pin.width_px).max(0.0);
+        let max_y = (safe_bounds_h - pin.height_px).max(0.0);
+        let delta_x = if dx.is_finite() { dx } else { 0.0 };
+        let delta_y = if dy.is_finite() { dy } else { 0.0 };
+
+        pin.x_px = (pin.x_px + delta_x).clamp(0.0, max_x);
+        pin.y_px = (pin.y_px + delta_y).clamp(0.0, max_y);
+    }
+
+    /// Resizes the Pin Snippet card matching `id` by `(dw, dh)` within `(bounds_w, bounds_h)`.
+    pub fn resize_pin(&mut self, id: u64, dw: f32, dh: f32, bounds_w: f32, bounds_h: f32) {
+        let Some(pin) = self.pins.iter_mut().find(|p| p.spec.id == id) else {
+            return;
+        };
+        let safe_bounds_w = if bounds_w.is_finite() {
+            bounds_w.max(1.0)
+        } else {
+            MIN_PIN_EXTENT_PX
+        };
+        let safe_bounds_h = if bounds_h.is_finite() {
+            bounds_h.max(1.0)
+        } else {
+            MIN_PIN_EXTENT_PX
+        };
+        let min_w = MIN_PIN_EXTENT_PX.min(safe_bounds_w);
+        let min_h = MIN_PIN_EXTENT_PX.min(safe_bounds_h);
+        let max_w = (safe_bounds_w - pin.x_px).max(min_w);
+        let max_h = (safe_bounds_h - pin.y_px).max(min_h);
+
+        if dw.is_finite() {
+            pin.width_px = (pin.width_px + dw).clamp(min_w, max_w);
+        }
+        if dh.is_finite() {
+            pin.height_px = (pin.height_px + dh).clamp(min_h, max_h);
+        }
+    }
+
+    /// Sets the opacity of the Pin Snippet card matching `id`, clamped to `0.2..=1.0`.
+    pub fn set_pin_opacity(&mut self, id: u64, opacity: f32) {
+        if !opacity.is_finite() {
+            return;
+        }
+        if let Some(pin) = self.pins.iter_mut().find(|p| p.spec.id == id) {
+            pin.spec.opacity = opacity.clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY);
+        }
+    }
+
+    /// Removes the Pin Snippet card matching `id`. Returns `true` if a card was removed.
+    pub fn remove_pin(&mut self, id: u64) -> bool {
+        let Some(idx) = self.pins.iter().position(|p| p.spec.id == id) else {
+            return false;
+        };
+        self.pins.remove(idx);
+        true
+    }
+
+    /// Captures a serializable [`SessionSnapshot`] of open file-backed tabs and theme state.
+    pub fn to_snapshot(&self) -> SessionSnapshot {
+        let mut open_paths = Vec::new();
+        let mut active_index = 0usize;
+
+        for tab in &self.tabs {
+            if let Some(ref path) = tab.path {
+                if self.active_tab == Some(tab.tab_id) {
+                    active_index = open_paths.len();
+                }
+                open_paths.push(path.clone());
+            }
+        }
+
+        SessionSnapshot {
+            open_paths,
+            active_index,
+            dark_mode: self.dark_mode,
+        }
+    }
+}
+
+/// Serializable workspace session snapshot for crash-safe tab restoration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    /// Ordered file paths of open tabs at snapshot time.
+    pub open_paths: Vec<PathBuf>,
+    /// Zero-based index into `open_paths` of the active tab.
+    pub active_index: usize,
+    /// Persisted dark-mode preference.
+    pub dark_mode: bool,
+}
+
+/// Persists `snap` as pretty-printed JSON at `path`, creating parent directories if needed.
+///
+/// # Errors
+/// Returns an [`io::Error`] if serialization, directory creation, or file writing fails.
+pub fn save_session(path: &Path, snap: &SessionSnapshot) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(snap).map_err(io::Error::other)?;
+    fs::write(path, bytes)
+}
+
+/// Loads a [`SessionSnapshot`] from a JSON file at `path`.
+///
+/// # Errors
+/// Returns an [`io::Error`] if the file cannot be read or contains invalid JSON.
+pub fn load_session(path: &Path) -> io::Result<SessionSnapshot> {
+    let bytes = fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn derive_tab_title(metadata: &DocumentMetadata, path: Option<&Path>) -> String {
+    if let Some(ref title) = metadata.title {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(file_path) = path {
+        if let Some(name) = file_path.file_name().and_then(|n| n.to_str()) {
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+    }
+    "Untitled Document".to_owned()
+}
+
+fn oriented_page_points(page: &PageMetrics, rotation_steps_cw: u8) -> (f32, f32) {
+    if rotation_steps_cw % 2 == 1 {
+        (page.height_pt, page.width_pt)
+    } else {
+        (page.width_pt, page.height_pt)
+    }
+}
+
+fn round_and_clamp_zoom_pct(raw_pct: f32) -> u16 {
+    if !raw_pct.is_finite() {
+        return 100;
+    }
+    let clamped = raw_pct
+        .round()
+        .clamp(f32::from(MIN_ZOOM_PCT), f32::from(MAX_ZOOM_PCT));
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped is verified finite, rounded, and bounded within MIN_ZOOM_PCT..=MAX_ZOOM_PCT"
+    )]
+    let zoom_u16 = clamped as u16;
+    zoom_u16
+}
+
+fn clamp_pin_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY)
+    } else {
+        MAX_PIN_OPACITY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kite_core_types::PageRectPt;
+
+    use super::*;
+
+    fn sample_page(width_pt: f32, height_pt: f32) -> PageMetrics {
+        PageMetrics {
+            page_index: 0,
+            width_pt,
+            height_pt,
+            rotation_deg: 0,
+        }
+    }
+
+    fn sample_meta(title: Option<&str>, page_count: u32) -> DocumentMetadata {
+        DocumentMetadata {
+            title: title.map(str::to_owned),
+            page_count,
+            ..DocumentMetadata::default()
+        }
+    }
+
+    #[test]
+    fn tab_lifecycle_open_reorder_select_and_close() {
+        let mut ws = WorkspaceState::new();
+        assert!(ws.dark_mode, "workspace defaults to dark mode");
+        assert!(!ws.sidebar_open, "sidebar defaults closed");
+        assert!(!ws.zen_mode, "zen mode defaults disabled");
+
+        let t1 = ws.open_tab(
+            10,
+            Some(PathBuf::from("/docs/alpha.pdf")),
+            &sample_meta(None, 4),
+            vec![sample_page(600.0, 800.0)],
+            Vec::new(),
+        );
+        let t2 = ws.open_tab(
+            20,
+            Some(PathBuf::from("/docs/beta.pdf")),
+            &sample_meta(Some("Beta Paper"), 2),
+            vec![sample_page(600.0, 800.0)],
+            Vec::new(),
+        );
+
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.active_tab, Some(t2));
+        assert_eq!(ws.tabs[0].title, "alpha.pdf");
+        assert_eq!(ws.tabs[1].title, "Beta Paper");
+
+        assert!(ws.reorder_tab(1, 0), "valid reorder succeeds");
+        assert_eq!(ws.tabs[0].tab_id, t2);
+        assert!(!ws.reorder_tab(0, 99), "out-of-bounds reorder fails");
+
+        assert!(ws.select_tab(t1), "existing tab selection succeeds");
+        assert_eq!(ws.active_tab_doc().map(|t| t.doc_id), Some(10));
+        assert!(!ws.select_tab(9999), "unknown tab selection fails");
+
+        assert_eq!(ws.close_tab(t1), Some(10));
+        assert_eq!(ws.active_tab, Some(t2));
+        assert_eq!(ws.close_tab(t2), Some(20));
+        assert_eq!(ws.active_tab, None);
+        assert!(ws.tabs.is_empty(), "all tabs closed");
+    }
+
+    #[test]
+    fn split_pane_zoom_rotation_and_presets() {
+        let mut ws = WorkspaceState::new();
+        let t1 = ws.open_tab(
+            1,
+            None,
+            &sample_meta(Some("Doc A"), 1),
+            vec![sample_page(500.0, 1000.0)],
+            Vec::new(),
+        );
+        let t2 = ws.open_tab(
+            2,
+            None,
+            &sample_meta(Some("Doc B"), 1),
+            vec![sample_page(800.0, 600.0)],
+            Vec::new(),
+        );
+
+        assert!(ws.set_pane_tab(PaneId::Primary, t1));
+        assert!(ws.set_pane_tab(PaneId::Secondary, t2));
+        ws.toggle_split(Some(SplitOrientation::Horizontal));
+        assert!(ws.split.enabled, "split enabled");
+        ws.set_split_ratio(0.95);
+        assert!(
+            (ws.split.ratio - 0.8).abs() < 1e-5,
+            "split ratio clamped to 0.8"
+        );
+        ws.set_split_ratio(0.05);
+        assert!(
+            (ws.split.ratio - 0.2).abs() < 1e-5,
+            "split ratio clamped to 0.2"
+        );
+
+        let z_width = ws.set_pane_zoom(PaneId::Primary, ZoomMode::FitWidth, 1000.0, 800.0);
+        assert_eq!(z_width, Some(200));
+
+        ws.rotate_pane_cw(PaneId::Primary);
+        let z_rot = ws.set_pane_zoom(PaneId::Primary, ZoomMode::FitWidth, 1000.0, 800.0);
+        assert_eq!(z_rot, Some(100));
+
+        let z_page = ws.set_pane_zoom(PaneId::Secondary, ZoomMode::FitPage, 400.0, 600.0);
+        assert_eq!(z_page, Some(50));
+
+        ws.set_reading_mode(PaneId::Secondary, ReadingMode::TwoPageSpread);
+        ws.set_preset(PaneId::Secondary, RenderPreset::ScannedNotes);
+        let sec = ws.tab_for_pane(PaneId::Secondary).expect("secondary tab");
+        assert_eq!(sec.reading_mode, ReadingMode::TwoPageSpread);
+        assert_eq!(sec.preset, RenderPreset::ScannedNotes);
+    }
+
+    #[test]
+    fn pin_snippet_bounds_opacity_and_removal() {
+        let mut ws = WorkspaceState::new();
+        ws.add_pin(PinSnippetItem {
+            spec: PinSnippetSpec {
+                id: 7,
+                doc_id: 1,
+                page_index: 0,
+                region_pt: PageRectPt {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 100.0,
+                    bottom: 80.0,
+                },
+                opacity: 1.5,
+            },
+            x_px: 20.0,
+            y_px: 20.0,
+            width_px: 200.0,
+            height_px: 120.0,
+            title: "Theorem 1".to_owned(),
+        });
+
+        assert!((ws.pins[0].spec.opacity - 1.0).abs() < 1e-5);
+        ws.move_pin(7, 1000.0, -50.0, 500.0, 400.0);
+        assert!((ws.pins[0].x_px - 300.0).abs() < 1e-5);
+        assert!(ws.pins[0].y_px.abs() < 1e-5);
+
+        ws.resize_pin(7, -500.0, 600.0, 500.0, 400.0);
+        assert!((ws.pins[0].width_px - MIN_PIN_EXTENT_PX).abs() < 1e-5);
+        assert!((ws.pins[0].height_px - 400.0).abs() < 1e-5);
+
+        ws.set_pin_opacity(7, 0.05);
+        assert!((ws.pins[0].spec.opacity - 0.2).abs() < 1e-5);
+
+        assert!(ws.remove_pin(7), "pin removed");
+        assert!(!ws.remove_pin(7), "removing missing pin returns false");
+    }
+
+    #[test]
+    fn session_snapshot_roundtrip() {
+        let mut ws = WorkspaceState::new();
+        ws.dark_mode = false;
+        let _t1 = ws.open_tab(
+            1,
+            Some(PathBuf::from("/tmp/one.pdf")),
+            &sample_meta(None, 1),
+            Vec::new(),
+            Vec::new(),
+        );
+        let _t_mem = ws.open_tab(2, None, &sample_meta(None, 1), Vec::new(), Vec::new());
+        let _t2 = ws.open_tab(
+            3,
+            Some(PathBuf::from("/tmp/two.pdf")),
+            &sample_meta(None, 1),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        let snap = ws.to_snapshot();
+        assert_eq!(
+            snap.open_paths,
+            vec![PathBuf::from("/tmp/one.pdf"), PathBuf::from("/tmp/two.pdf")]
+        );
+        assert_eq!(snap.active_index, 1);
+        assert!(!snap.dark_mode, "dark_mode false preserved");
+
+        let temp_file =
+            std::env::temp_dir().join(format!("kitepdf_session_test_{}.json", std::process::id()));
+        save_session(&temp_file, &snap).expect("save session");
+        let loaded = load_session(&temp_file).expect("load session");
+        let _ = fs::remove_file(&temp_file);
+        assert_eq!(loaded, snap);
+    }
+}

@@ -1,0 +1,131 @@
+import { KiteTheme, UiPageCard, UiTile } from "theme.slint";
+import { Viewport } from "viewport.slint";
+
+export component SplitPane inherits Rectangle {
+    in property <bool> split-active: false;
+    in property <int> split-orientation: 0;
+    in-out property <float> split-ratio: 0.5;
+    in property <int> active-pane-id: 0;
+    in property <bool> lasso-active: false;
+
+    in property <bool> primary-has-doc: false;
+    in property <length> primary-content-height: 0px;
+    in-out property <length> primary-scroll-y: 0px;
+    in property <[UiPageCard]> primary-pages;
+    in property <[UiTile]> primary-tiles;
+
+    in property <bool> secondary-has-doc: false;
+    in property <length> secondary-content-height: 0px;
+    in-out property <length> secondary-scroll-y: 0px;
+    in property <[UiPageCard]> secondary-pages;
+    in property <[UiTile]> secondary-tiles;
+
+    callback pane-focused(int);
+    callback scroll-changed(int, length);
+    callback viewport-resized(int, length, length);
+    callback split-ratio-changed(float);
+    callback lasso-completed(int, length, length, length, length);
+    callback open-pdf-requested();
+    callback can-accept-drop(DropEvent) -> DragAction;
+    callback drop-received(DropEvent) -> DragAction;
+
+    property <length> divider-size: 5px;
+    property <float> clamped-ratio: clamp(root.split-ratio, 0.2, 0.8);
+
+    background: KiteTheme.canvas-bg;
+
+    // Primary pane
+    Viewport {
+        pane-id: 0;
+        is-active: root.active-pane-id == 0;
+        split-active: root.split-active;
+        has-doc: root.primary-has-doc;
+        content-height: root.primary-content-height;
+        scroll-y <=> root.primary-scroll-y;
+        pages: root.primary-pages;
+        tiles: root.primary-tiles;
+        lasso-active: root.lasso-active;
+
+        x: 0px;
+        y: 0px;
+        width: (!root.split-active || root.split-orientation != 0)
+            ? root.width
+            : max(120px, (root.width - root.divider-size) * root.clamped-ratio);
+        height: (!root.split-active || root.split-orientation == 0)
+            ? root.height
+            : max(120px, (root.height - root.divider-size) * root.clamped-ratio);
+
+        pane-focused(id) => { root.pane-focused(id); }
+        scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
+        viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
+        lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
+        open-pdf-requested => { root.open-pdf-requested(); }
+        can-accept-drop(ev) => { root.can-accept-drop(ev) }
+        drop-received(ev) => { root.drop-received(ev) }
+    }
+
+    // Draggable divider
+    if (root.split-active): Rectangle {
+        x: root.split-orientation == 0 ? max(120px, (root.width - root.divider-size) * root.clamped-ratio) : 0px;
+        y: root.split-orientation == 0 ? 0px : max(120px, (root.height - root.divider-size) * root.clamped-ratio);
+        width: root.split-orientation == 0 ? root.divider-size : root.width;
+        height: root.split-orientation == 0 ? root.height : root.divider-size;
+        background: div-touch.has-hover || div-touch.pressed ? KiteTheme.accent : KiteTheme.hairline;
+
+        animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+        div-touch := TouchArea {
+            mouse-cursor: root.split-orientation == 0 ? col-resize : row-resize;
+
+            moved => {
+                if (self.pressed) {
+                    if (root.split-orientation == 0 && root.width > root.divider-size) {
+                        let abs-x = parent.x + self.mouse-x;
+                        let r = clamp(abs-x / (root.width - root.divider-size), 0.2, 0.8);
+                        root.split-ratio = r;
+                        root.split-ratio-changed(r);
+                    } else if (root.split-orientation != 0 && root.height > root.divider-size) {
+                        let abs-y = parent.y + self.mouse-y;
+                        let r = clamp(abs-y / (root.height - root.divider-size), 0.2, 0.8);
+                        root.split-ratio = r;
+                        root.split-ratio-changed(r);
+                    }
+                }
+            }
+        }
+    }
+
+    // Secondary pane
+    if (root.split-active): Viewport {
+        pane-id: 1;
+        is-active: root.active-pane-id == 1;
+        split-active: root.split-active;
+        has-doc: root.secondary-has-doc;
+        content-height: root.secondary-content-height;
+        scroll-y <=> root.secondary-scroll-y;
+        pages: root.secondary-pages;
+        tiles: root.secondary-tiles;
+        lasso-active: root.lasso-active;
+
+        x: root.split-orientation == 0
+            ? max(120px, (root.width - root.divider-size) * root.clamped-ratio) + root.divider-size
+            : 0px;
+        y: root.split-orientation == 0
+            ? 0px
+            : max(120px, (root.height - root.divider-size) * root.clamped-ratio) + root.divider-size;
+        width: root.split-orientation == 0
+            ? max(120px, root.width - max(120px, (root.width - root.divider-size) * root.clamped-ratio) - root.divider-size)
+            : root.width;
+        height: root.split-orientation == 0
+            ? root.height
+            : max(120px, root.height - max(120px, (root.height - root.divider-size) * root.clamped-ratio) - root.divider-size);
+
+        pane-focused(id) => { root.pane-focused(id); }
+        scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
+        viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
+        lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
+        open-pdf-requested => { root.open-pdf-requested(); }
+        can-accept-drop(ev) => { root.can-accept-drop(ev) }
+        drop-received(ev) => { root.drop-received(ev) }
+    }
+}

@@ -262,6 +262,63 @@ pub struct DocumentMetadata {
     pub page_count: u32,
 }
 
+/// Page layout mode inside a workspace reading pane.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ReadingMode {
+    /// Vertically scrolling continuous stack of pages.
+    #[default]
+    Continuous,
+    /// One page centered in the pane at a time.
+    SinglePage,
+    /// Two facing pages side by side (spread view).
+    TwoPageSpread,
+}
+
+/// Zoom policy inside a workspace reading pane.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZoomMode {
+    /// Explicit quantized zoom percentage clamped to `MIN_ZOOM_PCT..=MAX_ZOOM_PCT`.
+    CustomPct(u16),
+    /// Automatically scale the active page to match pane viewport width.
+    FitWidth,
+    /// Automatically scale the active page so the entire page fits within the pane.
+    FitPage,
+}
+
+impl Default for ZoomMode {
+    fn default() -> Self {
+        Self::CustomPct(100)
+    }
+}
+
+/// Split-pane divider orientation when two reading panes are open.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SplitOrientation {
+    /// Side-by-side left and right panes.
+    #[default]
+    Horizontal,
+    /// Stacked top and bottom panes.
+    Vertical,
+}
+
+/// Source specification for an Exam-Mode floating Pin Snippet card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinSnippetSpec {
+    /// Session-unique snippet identifier.
+    pub id: u64,
+    /// Source document identifier.
+    pub doc_id: DocId,
+    /// Zero-based source page index.
+    pub page_index: PageIndex,
+    /// Cropped region in top-down PDF points.
+    pub region_pt: PageRectPt,
+    /// Card opacity in `0.2..=1.0`.
+    pub opacity: f32,
+}
+
 /// Typed errors returned across `KitePDF`'s core engine and tile cache boundaries.
 #[non_exhaustive]
 #[derive(Debug, Error)]

@@ -1,0 +1,261 @@
+import { KiteTheme, UiTab } from "theme.slint";
+
+component ChromeIconButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <color> active-color: KiteTheme.accent;
+    in property <length> min-w: 30px;
+    callback clicked();
+
+    height: KiteTheme.tab-height;
+    min-width: root.min-w;
+    border-radius: KiteTheme.radius-sm;
+    background: root.active ? KiteTheme.accent-soft : (touch.has-hover ? KiteTheme.hover-bg : transparent);
+    border-width: root.active ? 1px : 0px;
+    border-color: root.active ? root.active-color : transparent;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? root.active-color : KiteTheme.text-primary;
+            font-family: KiteTheme.font-sans;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TabBar inherits Rectangle {
+    in property <[UiTab]> tabs;
+    in property <bool> split-active: false;
+    in property <bool> sidebar-open: false;
+    in property <bool> dark-mode: true;
+
+    callback select-tab(int);
+    callback close-tab(int);
+    callback reorder-tab(int, int);
+    callback open-pdf();
+    callback toggle-split();
+    callback toggle-sidebar();
+    callback toggle-theme();
+
+    height: 42px;
+    background: KiteTheme.chrome-bg;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: start;
+
+        // Sidebar toggle (Ctrl+B)
+        VerticalLayout {
+            alignment: center;
+            ChromeIconButton {
+                label: "Sidebar";
+                active: root.sidebar-open;
+                clicked => { root.toggle-sidebar(); }
+            }
+        }
+
+        // Minimalist product mark
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 24px;
+                border-radius: KiteTheme.radius-sm;
+                background: KiteTheme.accent-soft;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: "KitePDF";
+                        color: KiteTheme.accent;
+                        font-family: KiteTheme.font-sans;
+                        font-size: 11px;
+                        font-weight: 700;
+                        letter-spacing: 0.4px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Scrollable / flexible pill tab strip
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            Flickable {
+                width: 100%;
+                height: 100%;
+                interactive: false;
+                content-width: strip-row.preferred-width;
+
+                strip-row := HorizontalLayout {
+                    height: 100%;
+                    spacing: 5px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+
+                    for tab[idx] in root.tabs: tab-pill := Rectangle {
+                        property <length> drag-start-x: 0px;
+                        property <bool> dragging: false;
+
+                        height: KiteTheme.tab-height;
+                        min-width: 132px;
+                        max-width: 220px;
+                        border-radius: KiteTheme.radius-sm;
+                        background: tab.active ? KiteTheme.active-tab-bg : (tab-touch.has-hover ? KiteTheme.hover-bg : transparent);
+                        border-width: tab.active ? 1px : 0px;
+                        border-color: tab.active ? KiteTheme.hairline-strong : transparent;
+
+                        animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+                        tab-touch := TouchArea {
+                            mouse-cursor: pointer;
+
+                            pointer-event(event) => {
+                                if (event.button == PointerEventButton.middle && event.kind == PointerEventKind.up) {
+                                    root.close-tab(tab.tab-id);
+                                } else if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                    tab-pill.drag-start-x = self.mouse-x;
+                                    tab-pill.dragging = false;
+                                } else if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up) {
+                                    if (tab-pill.dragging) {
+                                        if (self.mouse-x - tab-pill.drag-start-x > 48px && idx + 1 < root.tabs.length) {
+                                            root.reorder-tab(idx, idx + 1);
+                                        } else if (tab-pill.drag-start-x - self.mouse-x > 48px && idx > 0) {
+                                            root.reorder-tab(idx, idx - 1);
+                                        }
+                                        tab-pill.dragging = false;
+                                    } else {
+                                        root.select-tab(tab.tab-id);
+                                    }
+                                }
+                            }
+
+                            moved => {
+                                if (self.pressed && abs(self.mouse-x - tab-pill.drag-start-x) > 20px) {
+                                    tab-pill.dragging = true;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 6px;
+                            spacing: 6px;
+
+                            if (tab.dirty): VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: KiteTheme.warning;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: tab.title;
+                                color: tab.active ? KiteTheme.text-primary : KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 12px;
+                                font-weight: tab.active ? 600 : 400;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                close-btn := Rectangle {
+                                    width: 18px;
+                                    height: 18px;
+                                    border-radius: 4px;
+                                    background: close-touch.has-hover ? KiteTheme.hover-bg : transparent;
+                                    opacity: (tab.active || tab-touch.has-hover || close-touch.has-hover) ? 1.0 : 0.45;
+
+                                    Text {
+                                        text: "×";
+                                        color: close-touch.has-hover ? KiteTheme.danger : KiteTheme.text-secondary;
+                                        font-family: KiteTheme.font-sans;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    close-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.close-tab(tab.tab-id); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Subtle active cobalt pill underline
+                        if (tab.active): Rectangle {
+                            x: 10px;
+                            y: parent.height - 2px;
+                            width: parent.width - 20px;
+                            height: 2px;
+                            border-radius: 1px;
+                            background: KiteTheme.accent;
+                        }
+                    }
+
+                    // + Open PDF pill button
+                    VerticalLayout {
+                        alignment: center;
+                        ChromeIconButton {
+                            label: "+ Open";
+                            min-w: 58px;
+                            clicked => { root.open-pdf(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Split-pane toggle (Ctrl+\)
+        VerticalLayout {
+            alignment: center;
+            ChromeIconButton {
+                label: "Split";
+                active: root.split-active;
+                clicked => { root.toggle-split(); }
+            }
+        }
+
+        // Theme toggle
+        VerticalLayout {
+            alignment: center;
+            ChromeIconButton {
+                label: root.dark-mode ? "Light" : "Dark";
+                clicked => { root.toggle-theme(); }
+            }
+        }
+    }
+
+    // Bottom 1px hairline separator
+    Rectangle {
+        y: parent.height - 1px;
+        width: 100%;
+        height: 1px;
+        background: KiteTheme.hairline;
+    }
+}

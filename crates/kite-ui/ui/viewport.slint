@@ -1,0 +1,247 @@
+import { KiteTheme, UiPageCard, UiTile } from "theme.slint";
+
+export component Viewport inherits Rectangle {
+    in property <int> pane-id: 0;
+    in property <bool> is-active: true;
+    in property <bool> split-active: false;
+    in property <bool> has-doc: false;
+    in property <length> content-height: 0px;
+    in-out property <length> scroll-y: 0px;
+    in property <[UiPageCard]> pages;
+    in property <[UiTile]> tiles;
+    in property <bool> lasso-active: false;
+
+    callback pane-focused(int);
+    callback scroll-changed(int, length);
+    callback viewport-resized(int, length, length);
+    callback lasso-completed(int, length, length, length, length);
+    callback open-pdf-requested();
+    callback can-accept-drop(DropEvent) -> DragAction;
+    callback drop-received(DropEvent) -> DragAction;
+
+    property <bool> lasso-dragging: false;
+    property <length> lasso-start-x: 0px;
+    property <length> lasso-start-y: 0px;
+    property <length> lasso-curr-x: 0px;
+    property <length> lasso-curr-y: 0px;
+
+    changed width => {
+        root.viewport-resized(root.pane-id, root.width, root.height);
+    }
+
+    changed height => {
+        root.viewport-resized(root.pane-id, root.width, root.height);
+    }
+
+    background: KiteTheme.canvas-bg;
+    clip: true;
+
+    // Drag-and-drop PDF opening target
+    drop-zone := DropArea {
+        width: 100%;
+        height: 100%;
+
+        can-drop(event) => {
+            root.can-accept-drop(event)
+        }
+
+        dropped(event) => {
+            root.drop-received(event)
+        }
+    }
+
+    // Empty state card when no document is open in this pane
+    if (!root.has-doc): VerticalLayout {
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 360px;
+                border-radius: KiteTheme.radius-lg;
+                background: KiteTheme.elevated-bg;
+                border-width: 1px;
+                border-color: KiteTheme.hairline-strong;
+
+                VerticalLayout {
+                    padding: 28px;
+                    spacing: 14px;
+                    alignment: center;
+
+                    Text {
+                        text: "KitePDF";
+                        color: KiteTheme.accent;
+                        font-family: KiteTheme.font-sans;
+                        font-size: 20px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                    }
+
+                    Text {
+                        text: "Low-power iGPU PDF reader & sketch studio";
+                        color: KiteTheme.text-secondary;
+                        font-family: KiteTheme.font-sans;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 36px;
+                            width: 168px;
+                            border-radius: KiteTheme.radius-md;
+                            background: empty-open-touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent;
+
+                            Text {
+                                text: "Open PDF Document";
+                                color: #ffffff;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            empty-open-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.pane-focused(root.pane-id);
+                                    root.open-pdf-requested();
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "Ctrl+O Open  ·  Ctrl+B Outline  ·  Ctrl+\\ Split  ·  F11 Zen";
+                        color: KiteTheme.text-muted;
+                        font-family: KiteTheme.font-mono;
+                        font-size: 10px;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // Document canvas (page paper cards + 512x512 RGBA8 tiles)
+    if (root.has-doc): Rectangle {
+        width: 100%;
+        height: 100%;
+
+        // Paper cards
+        for page in root.pages: Rectangle {
+            x: page.x;
+            y: page.y - root.scroll-y;
+            width: page.width;
+            height: page.height;
+            background: KiteTheme.paper-bg;
+            border-width: 1px;
+            border-color: KiteTheme.paper-shadow;
+        }
+
+        // Rasterized 512x512 PDF tiles
+        for tile in root.tiles: Image {
+            source: tile.image;
+            x: tile.x;
+            y: tile.y - root.scroll-y;
+            width: tile.width;
+            height: tile.height;
+            image-fit: fill;
+        }
+
+        // Interaction layer: wheel scroll, pane focus, and optional Pin Lasso selection
+        canvas-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: root.lasso-active ? crosshair : default;
+
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    root.pane-focused(root.pane-id);
+                    if (root.lasso-active) {
+                        root.lasso-start-x = self.mouse-x;
+                        root.lasso-start-y = self.mouse-y;
+                        root.lasso-curr-x = self.mouse-x;
+                        root.lasso-curr-y = self.mouse-y;
+                        root.lasso-dragging = true;
+                    }
+                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left && root.lasso-dragging) {
+                    root.lasso-dragging = false;
+                    let lx = min(root.lasso-start-x, root.lasso-curr-x);
+                    let ly = min(root.lasso-start-y, root.lasso-curr-y);
+                    let lw = abs(root.lasso-curr-x - root.lasso-start-x);
+                    let lh = abs(root.lasso-curr-y - root.lasso-start-y);
+                    if (lw > 12px && lh > 12px) {
+                        root.lasso-completed(root.pane-id, lx, ly, lw, lh);
+                    }
+                }
+            }
+
+            moved => {
+                if (root.lasso-dragging && self.pressed) {
+                    root.lasso-curr-x = clamp(self.mouse-x, 0px, root.width);
+                    root.lasso-curr-y = clamp(self.mouse-y, 0px, root.height);
+                }
+            }
+
+            scroll-event(event) => {
+                if (event.delta-y != 0px) {
+                    let max-scroll = max(0px, root.content-height - root.height);
+                    let next-scroll = clamp(root.scroll-y - event.delta-y, 0px, max-scroll);
+                    root.scroll-y = next-scroll;
+                    root.scroll-changed(root.pane-id, next-scroll);
+                    return accept;
+                }
+                reject
+            }
+        }
+
+        // Exam-Mode Pin Lasso selection rectangle
+        if (root.lasso-dragging): Rectangle {
+            x: min(root.lasso-start-x, root.lasso-curr-x);
+            y: min(root.lasso-start-y, root.lasso-curr-y);
+            width: abs(root.lasso-curr-x - root.lasso-start-x);
+            height: abs(root.lasso-curr-y - root.lasso-start-y);
+            background: KiteTheme.accent-soft;
+            border-width: 1.5px;
+            border-color: KiteTheme.accent;
+            border-radius: 3px;
+        }
+
+        // Minimalist macOS-style vertical scrollbar indicator
+        if (root.content-height > root.height && root.height > 20px): Rectangle {
+            property <length> thumb-h: max(28px, (root.height / root.content-height) * (root.height - 16px));
+            property <length> max-scroll: max(1px, root.content-height - root.height);
+            property <length> track-travel: max(1px, root.height - 16px - thumb-h);
+
+            x: parent.width - 8px;
+            y: 8px + (root.scroll-y / max-scroll) * track-travel;
+            width: 4px;
+            height: thumb-h;
+            border-radius: 2px;
+            background: KiteTheme.text-muted;
+            opacity: 0.55;
+        }
+    }
+
+    // Active split-pane focus indicator
+    if (root.split-active && root.is-active): Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 2px;
+        background: KiteTheme.accent;
+    }
+
+    // Drop target highlight
+    if (drop-zone.has-drag): Rectangle {
+        width: 100%;
+        height: 100%;
+        background: KiteTheme.accent-soft;
+        border-width: 2px;
+        border-color: KiteTheme.accent;
+    }
+}

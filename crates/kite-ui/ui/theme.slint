@@ -1,0 +1,91 @@
+// KitePDF macOS-Inspired Minimalist & Vivid Design Tokens
+// Unified across Linux and Windows without relying on deprecated native styles.
+
+export struct UiTab {
+    tab-id: int,
+    title: string,
+    dirty: bool,
+    active: bool,
+    page-count: int,
+}
+
+export struct UiOutlineItem {
+    title: string,
+    page-index: int,
+    depth: int,
+}
+
+export struct UiSearchHit {
+    page-index: int,
+    snippet: string,
+}
+
+export struct UiPageCard {
+    page-index: int,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+export struct UiTile {
+    image: image,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+export struct UiPinSnippet {
+    id: int,
+    title: string,
+    image: image,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    opacity: float,
+}
+
+export global KiteTheme {
+    in-out property <bool> dark-mode: true;
+
+    // Layered neutral surfaces (frosted/translucent look)
+    out property <color> canvas-bg: dark-mode ? #141519 : #eef0f4;
+    out property <color> chrome-bg: dark-mode ? #1c1e24e8 : #f7f8fae8;
+    out property <color> sidebar-bg: dark-mode ? #181a20e0 : #f2f4f8e0;
+    out property <color> elevated-bg: dark-mode ? #252831f2 : #fffffff5;
+    out property <color> hover-bg: dark-mode ? #ffffff12 : #0000000a;
+    out property <color> active-tab-bg: dark-mode ? #2c303c : #ffffff;
+    out property <color> paper-bg: #ffffff;
+    out property <color> paper-shadow: dark-mode ? #00000070 : #00000024;
+    out property <color> scrim-bg: dark-mode ? #0a0b0d88 : #181a1f44;
+
+    // Crisp 1px hairline borders
+    out property <color> hairline: dark-mode ? #ffffff14 : #00000014;
+    out property <color> hairline-strong: dark-mode ? #ffffff26 : #00000024;
+    out property <color> focus-ring: dark-mode ? #0a84ff88 : #007aff66;
+
+    // Typography
+    out property <color> text-primary: dark-mode ? #f2f4f8 : #181a1f;
+    out property <color> text-secondary: dark-mode ? #9ba3b4 : #5c6370;
+    out property <color> text-muted: dark-mode ? #687082 : #8d95a5;
+    out property <string> font-sans: "Roboto";
+    out property <string> font-mono: "JetBrains Mono";
+
+    // Vivid accents
+    out property <color> accent: dark-mode ? #0a84ff : #007aff;
+    out property <color> accent-hover: dark-mode ? #3399ff : #0066d6;
+    out property <color> accent-soft: dark-mode ? #0a84ff26 : #007aff1f;
+    out property <color> success: #30d158;
+    out property <color> warning: #ff9f0a;
+    out property <color> danger: #ff453a;
+
+    // Radii, sizing & motion
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 10px;
+    out property <length> radius-lg: 14px;
+    out property <length> tab-height: 30px;
+    out property <length> toolbar-height: 44px;
+    out property <duration> anim-fast: 140ms;
+}

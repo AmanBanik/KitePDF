@@ -1,0 +1,318 @@
+import { KiteTheme, UiOutlineItem, UiSearchHit } from "theme.slint";
+
+export component Sidebar inherits Rectangle {
+    in property <bool> open: false;
+    in property <int> active-section: 0;
+    in property <[UiOutlineItem]> outline-items;
+    in-out property <string> search-query: "";
+    in property <[UiSearchHit]> search-hits;
+
+    callback select-section(int);
+    callback jump-to-page(int);
+    callback run-search(string);
+    callback close-sidebar();
+
+    public function focus-search() {
+        search-input.focus();
+    }
+
+    width: root.open ? 268px : 0px;
+    background: KiteTheme.sidebar-bg;
+    clip: true;
+
+    animate width { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    VerticalLayout {
+        visible: root.open;
+        padding: 10px;
+        spacing: 10px;
+
+        // Top section switcher + close button
+        HorizontalLayout {
+            spacing: 6px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 30px;
+                border-radius: KiteTheme.radius-sm;
+                background: KiteTheme.hover-bg;
+
+                HorizontalLayout {
+                    padding: 2px;
+                    spacing: 2px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 4px;
+                        background: root.active-section == 0 ? KiteTheme.active-tab-bg : transparent;
+                        Text {
+                            text: "Outline";
+                            color: root.active-section == 0 ? KiteTheme.text-primary : KiteTheme.text-secondary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-section(0); }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 4px;
+                        background: root.active-section == 1 ? KiteTheme.active-tab-bg : transparent;
+                        Text {
+                            text: "Search";
+                            color: root.active-section == 1 ? KiteTheme.text-primary : KiteTheme.text-secondary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-section(1); }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 28px;
+                height: 30px;
+                border-radius: KiteTheme.radius-sm;
+                background: close-sb-touch.has-hover ? KiteTheme.hover-bg : transparent;
+                Text {
+                    text: "×";
+                    color: KiteTheme.text-secondary;
+                    font-size: 15px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                close-sb-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close-sidebar(); }
+                }
+            }
+        }
+
+        // Body container holding Outline and Search sections
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            // Outline section
+            Rectangle {
+                visible: root.active-section == 0;
+                width: 100%;
+                height: 100%;
+
+                if (root.outline-items.length == 0): VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "No outline bookmarks";
+                        color: KiteTheme.text-muted;
+                        font-family: KiteTheme.font-sans;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                }
+
+                if (root.outline-items.length > 0): Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-height: outline-col.preferred-height;
+
+                    outline-col := VerticalLayout {
+                        width: 100%;
+                        spacing: 2px;
+
+                        for item in root.outline-items: Rectangle {
+                            height: 28px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: outline-touch.has-hover ? KiteTheme.hover-bg : transparent;
+
+                            HorizontalLayout {
+                                padding-left: 8px + item.depth * 12px;
+                                padding-right: 8px;
+                                spacing: 6px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: item.title;
+                                    color: KiteTheme.text-primary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+
+                                if (item.page-index >= 0): Text {
+                                    text: (item.page-index + 1);
+                                    color: KiteTheme.text-muted;
+                                    font-family: KiteTheme.font-mono;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            outline-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    if (item.page-index >= 0) {
+                                        root.jump-to-page(item.page-index);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Search section
+            VerticalLayout {
+                visible: root.active-section == 1;
+                width: 100%;
+                height: 100%;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 32px;
+                        border-radius: KiteTheme.radius-sm;
+                        background: KiteTheme.active-tab-bg;
+                        border-width: 1px;
+                        border-color: search-input.has-focus ? KiteTheme.focus-ring : KiteTheme.hairline-strong;
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+
+                            search-input := TextInput {
+                                text <=> root.search-query;
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                single-line: true;
+
+                                accepted => {
+                                    root.run-search(self.text);
+                                }
+                            }
+                        }
+
+                        if (root.search-query == "" && !search-input.has-focus): Text {
+                            x: 9px;
+                            y: 0px;
+                            height: 100%;
+                            text: "Search document...";
+                            color: KiteTheme.text-muted;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 40px;
+                        height: 32px;
+                        border-radius: KiteTheme.radius-sm;
+                        background: go-touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent;
+
+                        Text {
+                            text: "Find";
+                            color: #ffffff;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        go-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.run-search(root.search-query); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    if (root.search-hits.length == 0): VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: root.search-query == "" ? "Type query & press Enter" : "No matches found";
+                            color: KiteTheme.text-muted;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    if (root.search-hits.length > 0): Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-height: hits-col.preferred-height;
+
+                        hits-col := VerticalLayout {
+                            width: 100%;
+                            spacing: 4px;
+
+                            for hit in root.search-hits: Rectangle {
+                                min-height: 44px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: hit-touch.has-hover ? KiteTheme.hover-bg : transparent;
+                                border-width: 1px;
+                                border-color: KiteTheme.hairline;
+
+                                VerticalLayout {
+                                    padding: 7px;
+                                    spacing: 3px;
+
+                                    Text {
+                                        text: "Page " + (hit.page-index + 1);
+                                        color: KiteTheme.accent;
+                                        font-family: KiteTheme.font-mono;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: hit.snippet;
+                                        color: KiteTheme.text-secondary;
+                                        font-family: KiteTheme.font-sans;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                hit-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.jump-to-page(hit.page-index); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Right 1px hairline border
+    if (root.open): Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: 100%;
+        background: KiteTheme.hairline;
+    }
+}

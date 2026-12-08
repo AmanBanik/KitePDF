@@ -1,0 +1,322 @@
+import {
+    KiteTheme,
+    UiOutlineItem,
+    UiPageCard,
+    UiPinSnippet,
+    UiSearchHit,
+    UiTab,
+    UiTile,
+} from "theme.slint";
+import { TabBar } from "tab_bar.slint";
+import { FloatingToolbar } from "toolbar.slint";
+import { Sidebar } from "sidebar.slint";
+import { SplitPane } from "split_pane.slint";
+import { PinSnippetOverlay } from "pin_snippet.slint";
+
+export {
+    KiteTheme,
+    UiOutlineItem,
+    UiPageCard,
+    UiPinSnippet,
+    UiSearchHit,
+    UiTab,
+    UiTile,
+}
+
+export component MainWindow inherits Window {
+    title: "KitePDF";
+    preferred-width: 1280px;
+    preferred-height: 840px;
+    min-width: 720px;
+    min-height: 520px;
+    background: KiteTheme.canvas-bg;
+
+    in-out property <bool> dark-mode: true;
+    in property <[UiTab]> tabs;
+    in property <bool> sidebar-open: false;
+    in-out property <int> sidebar-section: 0;
+    in property <[UiOutlineItem]> outline-items;
+    in-out property <string> search-query: "";
+    in property <[UiSearchHit]> search-hits;
+
+    in property <bool> zen-mode: false;
+    in property <bool> split-active: false;
+    in property <int> split-orientation: 0;
+    in-out property <float> split-ratio: 0.5;
+    in property <int> active-pane-id: 0;
+
+    in property <int> current-page: 1;
+    in property <int> page-count: 0;
+    in property <string> zoom-label: "100%";
+    in property <int> reading-mode: 0;
+    in property <int> preset: 0;
+    in property <bool> lasso-active: false;
+    in property <string> status-banner: "";
+
+    in property <bool> primary-has-doc: false;
+    in property <length> primary-content-height: 0px;
+    in-out property <length> primary-scroll-y: 0px;
+    in property <[UiPageCard]> primary-pages;
+    in property <[UiTile]> primary-tiles;
+
+    in property <bool> secondary-has-doc: false;
+    in property <length> secondary-content-height: 0px;
+    in-out property <length> secondary-scroll-y: 0px;
+    in property <[UiPageCard]> secondary-pages;
+    in property <[UiTile]> secondary-tiles;
+
+    in property <[UiPinSnippet]> pins;
+
+    // Callbacks wired to Rust workspace & PDF engine
+    callback select-tab(int);
+    callback close-tab(int);
+    callback reorder-tab(int, int);
+    callback open-pdf();
+    callback toggle-split();
+    callback toggle-sidebar();
+    callback toggle-theme();
+    callback toggle-zen();
+
+    callback select-sidebar-section(int);
+    callback jump-to-page(int);
+    callback run-search(string);
+
+    callback prev-page();
+    callback next-page();
+    callback zoom-in();
+    callback zoom-out();
+    callback zoom-reset();
+    callback zoom-fit-width();
+    callback zoom-fit-page();
+    callback set-reading-mode(int);
+    callback rotate-cw();
+    callback set-preset(int);
+    callback toggle-lasso();
+    callback print-doc();
+
+    callback pane-focused(int);
+    callback scroll-changed(int, length);
+    callback viewport-resized(int, length, length);
+    callback split-ratio-changed(float);
+    callback lasso-completed(int, length, length, length, length);
+    callback can-accept-drop(DropEvent) -> DragAction;
+    callback drop-received(DropEvent) -> DragAction;
+
+    callback move-pin(int, length, length);
+    callback resize-pin(int, length, length);
+    callback set-pin-opacity(int, float);
+    callback close-pin(int);
+
+    changed dark-mode => {
+        KiteTheme.dark-mode = root.dark-mode;
+    }
+
+    key-handler := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        KeyBinding {
+            keys: @keys(Control + "o");
+            activated => { root.open-pdf(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "b");
+            activated => { root.toggle-sidebar(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "f");
+            activated => {
+                if (!root.sidebar-open) {
+                    root.toggle-sidebar();
+                }
+                root.sidebar-section = 1;
+                root.select-sidebar-section(1);
+                sidebar.focus-search();
+            }
+        }
+        KeyBinding {
+            keys: @keys(Control + "\\");
+            activated => { root.toggle-split(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "p");
+            activated => { root.print-doc(); }
+        }
+        KeyBinding {
+            keys: @keys(F11);
+            activated => { root.toggle-zen(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "=");
+            activated => { root.zoom-in(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "+");
+            activated => { root.zoom-in(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "-");
+            activated => { root.zoom-out(); }
+        }
+
+        key-pressed(event) => {
+            if (event.text == Key.Tab && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                root.toggle-zen();
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                if (root.lasso-active) {
+                    root.toggle-lasso();
+                    return accept;
+                }
+                if (root.zen-mode) {
+                    root.toggle-zen();
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+
+            // Top tab bar (hidden in Zen mode)
+            if (!root.zen-mode): TabBar {
+                tabs: root.tabs;
+                split-active: root.split-active;
+                sidebar-open: root.sidebar-open;
+                dark-mode: root.dark-mode;
+
+                select-tab(id) => { root.select-tab(id); }
+                close-tab(id) => { root.close-tab(id); }
+                reorder-tab(from, to) => { root.reorder-tab(from, to); }
+                open-pdf => { root.open-pdf(); }
+                toggle-split => { root.toggle-split(); }
+                toggle-sidebar => { root.toggle-sidebar(); }
+                toggle-theme => { root.toggle-theme(); }
+            }
+
+            // Main workspace row: collapsible sidebar + reading canvas
+            HorizontalLayout {
+                vertical-stretch: 1;
+
+                sidebar := Sidebar {
+                    open: root.sidebar-open && !root.zen-mode;
+                    active-section: root.sidebar-section;
+                    outline-items: root.outline-items;
+                    search-query <=> root.search-query;
+                    search-hits: root.search-hits;
+
+                    select-section(sec) => {
+                        root.sidebar-section = sec;
+                        root.select-sidebar-section(sec);
+                    }
+                    jump-to-page(pg) => { root.jump-to-page(pg); }
+                    run-search(q) => { root.run-search(q); }
+                    close-sidebar => { root.toggle-sidebar(); }
+                }
+
+                // Canvas container holding SplitPane + Floating Toolbar + Exam-Mode Pin Overlay
+                canvas-area := Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    SplitPane {
+                        width: 100%;
+                        height: 100%;
+                        split-active: root.split-active;
+                        split-orientation: root.split-orientation;
+                        split-ratio <=> root.split-ratio;
+                        active-pane-id: root.active-pane-id;
+                        lasso-active: root.lasso-active;
+
+                        primary-has-doc: root.primary-has-doc;
+                        primary-content-height: root.primary-content-height;
+                        primary-scroll-y <=> root.primary-scroll-y;
+                        primary-pages: root.primary-pages;
+                        primary-tiles: root.primary-tiles;
+
+                        secondary-has-doc: root.secondary-has-doc;
+                        secondary-content-height: root.secondary-content-height;
+                        secondary-scroll-y <=> root.secondary-scroll-y;
+                        secondary-pages: root.secondary-pages;
+                        secondary-tiles: root.secondary-tiles;
+
+                        pane-focused(id) => { root.pane-focused(id); }
+                        scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
+                        viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
+                        split-ratio-changed(r) => { root.split-ratio-changed(r); }
+                        lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
+                        open-pdf-requested => { root.open-pdf(); }
+                        can-accept-drop(ev) => { root.can-accept-drop(ev) }
+                        drop-received(ev) => { root.drop-received(ev) }
+                    }
+
+                    // Exam-Mode Pin Snippet floating cards
+                    PinSnippetOverlay {
+                        width: 100%;
+                        height: 100%;
+                        pins: root.pins;
+
+                        move-pin(id, dx, dy) => { root.move-pin(id, dx, dy); }
+                        resize-pin(id, dw, dh) => { root.resize-pin(id, dw, dh); }
+                        set-pin-opacity(id, op) => { root.set-pin-opacity(id, op); }
+                        close-pin(id) => { root.close-pin(id); }
+                    }
+
+                    // Subtle status notification pill (e.g. error/print/pin feedback)
+                    if (root.status-banner != ""): Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: 12px;
+                        width: banner-txt.preferred-width + 24px;
+                        height: 28px;
+                        border-radius: KiteTheme.radius-md;
+                        background: KiteTheme.elevated-bg;
+                        border-width: 1px;
+                        border-color: KiteTheme.hairline-strong;
+
+                        banner-txt := Text {
+                            text: root.status-banner;
+                            color: KiteTheme.text-primary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Floating contextual toolbar (auto-hides in Zen mode)
+                    FloatingToolbar {
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - self.height - 14px;
+                        visible-bar: !root.zen-mode && root.page-count > 0;
+                        current-page: root.current-page;
+                        page-count: root.page-count;
+                        zoom-label: root.zoom-label;
+                        reading-mode: root.reading-mode;
+                        preset: root.preset;
+                        lasso-active: root.lasso-active;
+                        zen-mode: root.zen-mode;
+                        dark-mode: root.dark-mode;
+
+                        prev-page => { root.prev-page(); }
+                        next-page => { root.next-page(); }
+                        zoom-out => { root.zoom-out(); }
+                        zoom-in => { root.zoom-in(); }
+                        zoom-reset => { root.zoom-reset(); }
+                        zoom-fit-width => { root.zoom-fit-width(); }
+                        zoom-fit-page => { root.zoom-fit-page(); }
+                        set-reading-mode(m) => { root.set-reading-mode(m); }
+                        rotate-cw => { root.rotate-cw(); }
+                        set-preset(p) => { root.set-preset(p); }
+                        toggle-lasso => { root.toggle-lasso(); }
+                        print-doc => { root.print-doc(); }
+                        toggle-theme => { root.toggle-theme(); }
+                        toggle-zen => { root.toggle-zen(); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -9,13 +9,30 @@ allow = [
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "ISC",
     "Unicode-3.0",
     "Zlib",
     "MPL-2.0",
     "CC0-1.0",
+    "Unlicense",
 ]
-# Explicitly disallows AGPL/GPL crates (e.g., accidental MuPDF inclusion)
+# Explicitly disallows AGPL/GPL crates (e.g., accidental MuPDF inclusion).
+# Slint crates are scoped explicitly to their Royalty-Free 2.0 license below.
+exceptions = [
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "slint" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "slint-build" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "slint-macros" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-backend-selector" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-backend-winit" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-common" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-compiler" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-core" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-core-macros" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-renderer-femtovg" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-renderer-skia" },
+    { allow = ["LicenseRef-Slint-Royalty-free-2.0"], name = "i-slint-renderer-software" },
+]
 
 [bans]
 multiple-versions = "warn"

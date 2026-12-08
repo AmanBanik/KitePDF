@@ -1,0 +1,239 @@
+import { KiteTheme, UiPinSnippet } from "theme.slint";
+
+export component PinSnippetOverlay inherits Rectangle {
+    in property <[UiPinSnippet]> pins;
+
+    callback move-pin(int, length, length);
+    callback resize-pin(int, length, length);
+    callback set-pin-opacity(int, float);
+    callback close-pin(int);
+
+    background: transparent;
+
+    for pin in root.pins: Rectangle {
+        x: clamp(pin.x, 0px, max(0px, root.width - pin.width));
+        y: clamp(pin.y, 0px, max(0px, root.height - pin.height));
+        width: max(120px, pin.width);
+        height: max(88px, pin.height);
+        opacity: clamp(pin.opacity, 0.2, 1.0);
+        border-radius: KiteTheme.radius-md;
+        background: KiteTheme.elevated-bg;
+        border-width: 1px;
+        border-color: KiteTheme.accent;
+        clip: true;
+
+        VerticalLayout {
+            // Draggable header bar
+            Rectangle {
+                height: 28px;
+                background: KiteTheme.chrome-bg;
+
+                header-drag := TouchArea {
+                    property <length> last-x: 0px;
+                    property <length> last-y: 0px;
+                    mouse-cursor: grab;
+
+                    pointer-event(event) => {
+                        if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                            self.last-x = self.mouse-x;
+                            self.last-y = self.mouse-y;
+                        }
+                    }
+
+                    moved => {
+                        if (self.pressed) {
+                            let dx = self.mouse-x - self.last-x;
+                            let dy = self.mouse-y - self.last-y;
+                            if (abs(dx) >= 1px || abs(dy) >= 1px) {
+                                root.move-pin(pin.id, dx, dy);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 6px;
+                    spacing: 6px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 16px;
+                            border-radius: 4px;
+                            background: KiteTheme.accent-soft;
+                            HorizontalLayout {
+                                padding-left: 5px;
+                                padding-right: 5px;
+                                Text {
+                                    text: "PIN";
+                                    color: KiteTheme.accent;
+                                    font-family: KiteTheme.font-mono;
+                                    font-size: 9px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: pin.title;
+                        color: KiteTheme.text-primary;
+                        font-family: KiteTheme.font-sans;
+                        font-size: 11px;
+                        font-weight: 600;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    // Compact opacity slider (0.2..1.0)
+                    VerticalLayout {
+                        alignment: center;
+                        opacity-track := Rectangle {
+                            width: 58px;
+                            height: 14px;
+                            background: transparent;
+
+                            Rectangle {
+                                y: 5px;
+                                width: parent.width;
+                                height: 4px;
+                                border-radius: 2px;
+                                background: KiteTheme.hairline-strong;
+                            }
+
+                            Rectangle {
+                                property <float> norm: clamp((pin.opacity - 0.2) / 0.8, 0.0, 1.0);
+                                y: 5px;
+                                width: parent.width * norm;
+                                height: 4px;
+                                border-radius: 2px;
+                                background: KiteTheme.accent;
+                            }
+
+                            Rectangle {
+                                property <float> norm: clamp((pin.opacity - 0.2) / 0.8, 0.0, 1.0);
+                                x: clamp(parent.width * norm - 5px, 0px, parent.width - 10px);
+                                y: 2px;
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: #ffffff;
+                                border-width: 1px;
+                                border-color: KiteTheme.accent;
+                            }
+
+                            TouchArea {
+                                mouse-cursor: pointer;
+
+                                function update-opacity(mx: length) {
+                                    let ratio = clamp(mx / opacity-track.width, 0.0, 1.0);
+                                    root.set-pin-opacity(pin.id, 0.2 + ratio * 0.8);
+                                }
+
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                                        self.update-opacity(self.mouse-x);
+                                    }
+                                }
+
+                                moved => {
+                                    if (self.pressed) {
+                                        self.update-opacity(self.mouse-x);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Close pin button
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 4px;
+                            background: close-pin-touch.has-hover ? KiteTheme.hover-bg : transparent;
+
+                            Text {
+                                text: "×";
+                                color: close-pin-touch.has-hover ? KiteTheme.danger : KiteTheme.text-secondary;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            close-pin-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.close-pin(pin.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Header hairline
+            Rectangle {
+                height: 1px;
+                background: KiteTheme.hairline;
+            }
+
+            // High-DPI cropped snippet image on paper surface
+            Rectangle {
+                vertical-stretch: 1;
+                background: KiteTheme.paper-bg;
+                clip: true;
+
+                Image {
+                    source: pin.image;
+                    width: 100%;
+                    height: 100%;
+                    image-fit: contain;
+                }
+            }
+        }
+
+        // Bottom-right resize grip
+        Rectangle {
+            x: parent.width - 14px;
+            y: parent.height - 14px;
+            width: 14px;
+            height: 14px;
+            border-radius: 3px;
+            background: resize-touch.has-hover || resize-touch.pressed ? KiteTheme.accent-soft : transparent;
+
+            Text {
+                text: "◢";
+                color: KiteTheme.text-muted;
+                font-size: 9px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            resize-touch := TouchArea {
+                property <length> last-x: 0px;
+                property <length> last-y: 0px;
+                mouse-cursor: nwse-resize;
+
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                        self.last-x = self.mouse-x;
+                        self.last-y = self.mouse-y;
+                    }
+                }
+
+                moved => {
+                    if (self.pressed) {
+                        let dw = self.mouse-x - self.last-x;
+                        let dh = self.mouse-y - self.last-y;
+                        if (abs(dw) >= 1px || abs(dh) >= 1px) {
+                            root.resize-pin(pin.id, dw, dh);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
