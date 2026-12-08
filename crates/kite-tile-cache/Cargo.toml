@@ -1,0 +1,18 @@
+[package]
+name = "kite-tile-cache"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bounded 512x512 sliding-window FIFO tile cache and priority queue for KitePDF"
+
+[lints]
+workspace = true
+
+[dependencies]
+kite-core-types.workspace = true
+
+[dev-dependencies]
+dhat.workspace = true
+proptest.workspace = true

@@ -1,0 +1,30 @@
+[package]
+name = "kite-pdf-engine"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PDFium FFI rasterizer, worker pool, text/search, and outline extraction for KitePDF"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+image.workspace = true
+kite-core-types.workspace = true
+kite-tile-cache.workspace = true
+pdfium-render.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+sha2.workspace = true
+tar.workspace = true
+
+[dev-dependencies]
+dhat.workspace = true
+lopdf.workspace = true
+proptest.workspace = true

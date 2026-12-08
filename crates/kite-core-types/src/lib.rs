@@ -1,0 +1,328 @@
+#![forbid(unsafe_code)]
+
+//! Shared domain types, tile geometry contracts, and typed errors for `KitePDF`.
+//!
+//! All pure-Rust crates (`kite-tile-cache`, `kite-sketch`, `kite-crypto`, `kite-utils`,
+//! `kite-ml`) and the FFI boundary (`kite-pdf-engine`) communicate strictly through these
+//! contracts so parallel modules stay decoupled.
+
+use thiserror::Error;
+
+/// Standard tile edge length in device/screen pixels.
+pub const TILE_SIZE_PX: u32 = 512;
+
+/// Byte footprint of a full `512x512` RGBA8 tile (`1 MiB`).
+pub const TILE_BYTES_RGBA8: usize = 512 * 512 * 4;
+
+/// Default bounded tile-pool RAM/VRAM cap (`48 MiB` = 48 full tiles).
+pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+
+/// Minimum user-configurable tile cache budget (`32 MiB`).
+pub const MIN_CACHE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum user-configurable tile cache budget (`128 MiB`).
+pub const MAX_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Default sliding-window radius around the visible page range (`viewport ± 2 pages`).
+pub const DEFAULT_WINDOW_RADIUS: u32 = 2;
+
+/// Minimum supported zoom percentage (`10%`).
+pub const MIN_ZOOM_PCT: u16 = 10;
+
+/// Maximum supported zoom percentage (`600%`).
+pub const MAX_ZOOM_PCT: u16 = 600;
+
+/// Opaque session-unique identifier for an opened PDF document.
+pub type DocId = u64;
+
+/// Zero-based page index within a document.
+pub type PageIndex = u32;
+
+/// Unique cache key identifying a single `512x512` tile at a quantized zoom scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TileKey {
+    /// Owning document identifier.
+    pub doc_id: DocId,
+    /// Zero-based page index.
+    pub page_index: PageIndex,
+    /// Zero-based horizontal tile coordinate on the page at `zoom_pct`.
+    pub tile_x: u16,
+    /// Zero-based vertical tile coordinate on the page at `zoom_pct`.
+    pub tile_y: u16,
+    /// Quantized zoom percentage (e.g., `100` for `100%`, up to `600`).
+    pub zoom_pct: u16,
+}
+
+/// Decoded RGBA8 pixel payload for a single tile (up to `512x512 px`).
+///
+/// Edge tiles on the right or bottom boundary of a page may be smaller than `512x512`
+/// to avoid wasting memory on padding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileBitmap {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl TileBitmap {
+    /// Constructs a validated RGBA8 tile bitmap.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::InvalidBitmapDimensions`] if `width` or `height` is zero,
+    /// exceeds [`TILE_SIZE_PX`], or `rgba.len() != width * height * 4`.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, EngineError> {
+        if width == 0 || height == 0 || width > TILE_SIZE_PX || height > TILE_SIZE_PX {
+            return Err(EngineError::InvalidBitmapDimensions {
+                width,
+                height,
+                actual_bytes: rgba.len(),
+            });
+        }
+        let expected_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4));
+        if expected_bytes != Some(rgba.len()) {
+            return Err(EngineError::InvalidBitmapDimensions {
+                width,
+                height,
+                actual_bytes: rgba.len(),
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    /// Returns the tile width in pixels (`1..=512`).
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the tile height in pixels (`1..=512`).
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the raw RGBA8 pixel slice (`width * height * 4` bytes).
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    /// Consumes the bitmap and returns its underlying RGBA8 pixel buffer.
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.rgba
+    }
+
+    /// Returns the exact heap byte footprint of the pixel buffer.
+    pub fn byte_len(&self) -> usize {
+        self.rgba.len()
+    }
+}
+
+/// Configuration for [`crate`] tile pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheConfig {
+    /// Hard upper bound on resident RGBA8 tile bytes.
+    pub max_bytes: usize,
+    /// Number of pages retained on either side of the visible viewport.
+    pub window_radius: u32,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_CACHE_BUDGET_BYTES,
+            window_radius: DEFAULT_WINDOW_RADIUS,
+        }
+    }
+}
+
+impl CacheConfig {
+    /// Builds a user-tunable configuration, clamping `budget_mib` to `32..=128 MiB`.
+    pub fn from_user_mib(budget_mib: usize, window_radius: u32) -> Self {
+        let requested_bytes = budget_mib.saturating_mul(1024 * 1024);
+        let max_bytes = requested_bytes.clamp(MIN_CACHE_BUDGET_BYTES, MAX_CACHE_BUDGET_BYTES);
+        Self {
+            max_bytes,
+            window_radius,
+        }
+    }
+}
+
+/// Document-type rendering preset controlling `PDFium` hinting and resampling.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RenderPreset {
+    /// Crisp subpixel/grayscale text hinting and sharp vector curves for LaTeX/academic PDFs.
+    #[default]
+    TypedAcademic,
+    /// High-quality image resampling preserving slide graphics and embedded color profiles.
+    PresentationGraphics,
+    /// Balanced base rasterization suitable for downstream pure-Rust scan enhancement.
+    ScannedNotes,
+}
+
+/// Scheduling priority for queued tile rasterization jobs.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TilePriority {
+    /// Currently intersects the active viewport; rasterized immediately.
+    Visible = 0,
+    /// Lies within `±1` page of the viewport.
+    PrefetchNear = 1,
+    /// Lies within `±2` pages of the viewport.
+    PrefetchOuter = 2,
+}
+
+/// Work descriptor submitted to the background PDF rasterization worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RenderRequest {
+    /// Target tile coordinates and zoom scale.
+    pub key: TileKey,
+    /// Queue priority relative to the current viewport.
+    pub priority: TilePriority,
+    /// Rendering optimization preset.
+    pub preset: RenderPreset,
+}
+
+/// Physical dimensions and intrinsic rotation of a PDF page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageMetrics {
+    /// Zero-based page index.
+    pub page_index: PageIndex,
+    /// Effective display width in PostScript points (`1 pt = 1/72 in`).
+    pub width_pt: f32,
+    /// Effective display height in PostScript points (`1 pt = 1/72 in`).
+    pub height_pt: f32,
+    /// Intrinsic page rotation in degrees (`0`, `90`, `180`, `270`).
+    pub rotation_deg: u16,
+}
+
+/// Axis-aligned rectangle in top-down PDF points (`(0, 0)` at top-left of the page).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageRectPt {
+    /// Left edge in points.
+    pub left: f32,
+    /// Top edge in points.
+    pub top: f32,
+    /// Right edge in points.
+    pub right: f32,
+    /// Bottom edge in points.
+    pub bottom: f32,
+}
+
+/// Extracted character together with its bounding box in top-down PDF points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextCharBox {
+    /// Decoded Unicode scalar value.
+    pub ch: char,
+    /// Character bounding rectangle in top-down page points.
+    pub bounds_pt: PageRectPt,
+}
+
+/// A full-text search match on a specific page with highlight boxes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSearchHit {
+    /// Zero-based page index containing the match.
+    pub page_index: PageIndex,
+    /// Context snippet surrounding the matched query.
+    pub snippet: String,
+    /// Bounding boxes covering the matched characters on the page.
+    pub rects_pt: Vec<PageRectPt>,
+}
+
+/// Hierarchical bookmark / outline tree entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineNode {
+    /// Display title of the bookmark.
+    pub title: String,
+    /// Destination zero-based page index, if resolved.
+    pub page_index: Option<PageIndex>,
+    /// Nested child outline entries.
+    pub children: Vec<OutlineNode>,
+}
+
+/// High-level document metadata extracted on open.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DocumentMetadata {
+    /// Document title, if present.
+    pub title: Option<String>,
+    /// Document author, if present.
+    pub author: Option<String>,
+    /// Document subject, if present.
+    pub subject: Option<String>,
+    /// Creator application, if present.
+    pub creator: Option<String>,
+    /// PDF producer, if present.
+    pub producer: Option<String>,
+    /// Total number of pages in the document.
+    pub page_count: u32,
+}
+
+/// Typed errors returned across `KitePDF`'s core engine and tile cache boundaries.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum EngineError {
+    /// Provided tile dimensions or pixel buffer length violated [`TILE_SIZE_PX`] invariants.
+    #[error("invalid tile bitmap ({width}x{height}, {actual_bytes} bytes)")]
+    InvalidBitmapDimensions {
+        /// Width passed to [`TileBitmap::new`].
+        width: u32,
+        /// Height passed to [`TileBitmap::new`].
+        height: u32,
+        /// Byte length of the pixel buffer.
+        actual_bytes: usize,
+    },
+
+    /// Requested zoom scale fell outside `[MIN_ZOOM_PCT, MAX_ZOOM_PCT]`.
+    #[error("unsupported zoom percentage {zoom_pct}% (allowed {MIN_ZOOM_PCT}..={MAX_ZOOM_PCT}%)")]
+    UnsupportedZoom {
+        /// Requested zoom percentage.
+        zoom_pct: u16,
+    },
+
+    /// Page index exceeded `page_count`.
+    #[error("page index {page_index} out of bounds (total pages: {page_count})")]
+    InvalidPageIndex {
+        /// Requested zero-based page index.
+        page_index: PageIndex,
+        /// Document page count.
+        page_count: u32,
+    },
+
+    /// Document requires a password or the supplied password was rejected.
+    #[error("document is encrypted or password was rejected")]
+    EncryptedDocument,
+
+    /// `PDFium` dynamic library could not be located or loaded.
+    #[error("failed to load PDFium library: {reason}")]
+    PdfiumLoad {
+        /// Diagnostic failure description.
+        reason: String,
+    },
+
+    /// Input bytes or file did not represent a valid or non-corrupt PDF.
+    #[error("malformed or unreadable PDF document: {reason}")]
+    MalformedDocument {
+        /// Underlying parser or `PDFium` diagnostic message.
+        reason: String,
+    },
+
+    /// Requested document handle is no longer registered in the engine.
+    #[error("unknown document id {doc_id}")]
+    UnknownDocument {
+        /// Missing document identifier.
+        doc_id: DocId,
+    },
+
+    /// Background worker channel closed unexpectedly.
+    #[error("PDF worker thread is unavailable")]
+    WorkerDisconnected,
+
+    /// Underlying filesystem I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
