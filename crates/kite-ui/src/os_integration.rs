@@ -1,7 +1,7 @@
 //! CLI argument parser and user-scoped OS default-PDF-viewer registration
 //! for Linux (XDG `.desktop` + `xdg-mime`) and Windows (`HKCU\Software\Classes`).
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
