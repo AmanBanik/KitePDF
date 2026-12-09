@@ -9,7 +9,10 @@ use kite_core_types::{
     DocId, DocumentMetadata, OutlineNode, PageIndex, PageMetrics, PinSnippetSpec, ReadingMode,
     RenderPreset, SplitOrientation, ZoomMode, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
 };
+use kite_sketch::SketchDocument;
 use serde::{Deserialize, Serialize};
+
+use crate::sketch_bridge::UndoRedoStack;
 
 /// Minimum allowed split ratio for either reading pane.
 const MIN_SPLIT_RATIO: f32 = 0.2;
@@ -68,6 +71,12 @@ pub struct TabDocument {
     pub reading_mode: ReadingMode,
     /// Document rendering optimization preset.
     pub preset: RenderPreset,
+    /// Sketch-Vector annotations belonging to this document tab.
+    pub annotations: SketchDocument,
+    /// Per-tab undo/redo snapshot history for annotation edits.
+    pub undo_redo: UndoRedoStack,
+    /// Backing raw PDF bytes when opened from memory without a filesystem path.
+    pub source_bytes: Option<Vec<u8>>,
     /// Whether the document has unsaved edits or annotations.
     pub dirty: bool,
 }
@@ -191,6 +200,9 @@ impl WorkspaceState {
             rotation_steps_cw: 0,
             reading_mode: ReadingMode::default(),
             preset: RenderPreset::default(),
+            annotations: SketchDocument::new(),
+            undo_redo: UndoRedoStack::new(),
+            source_bytes: None,
             dirty: false,
         };
 
@@ -284,6 +296,12 @@ impl WorkspaceState {
     pub fn active_tab_doc(&self) -> Option<&TabDocument> {
         let active_id = self.active_tab?;
         self.tabs.iter().find(|t| t.tab_id == active_id)
+    }
+
+    /// Returns a mutable reference to the currently active tab document, if any.
+    pub fn active_tab_doc_mut(&mut self) -> Option<&mut TabDocument> {
+        let active_id = self.active_tab?;
+        self.tabs.iter_mut().find(|t| t.tab_id == active_id)
     }
 
     /// Returns a reference to the tab assigned to `pane`, if any.

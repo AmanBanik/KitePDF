@@ -1,0 +1,538 @@
+//! End-to-end ISO 32000 PDF `/AP` roundtrip and `PDFium` rasterization verification
+//! for all `kite-sketch` annotation primitives, fill styles, and embedded fonts.
+
+use kite_core_types::{PageRectPt, Point2D, RenderPreset, Rgba8, TileKey, TilePriority};
+use kite_pdf_engine::{PdfEngine, PdfEngineConfig};
+use kite_sketch::pdf_export::{
+    import_annotations_from_pdf_bytes, save_annotations_to_pdf_bytes, KITE_META_KEY,
+};
+use kite_sketch::{
+    ArrowHeadStyle, FillStyle, InkSample, SketchDocument, SketchElement, SketchFontFamily,
+    SketchKind, SketchStyle,
+};
+use lopdf::{dictionary, Document, Object};
+
+fn make_multipage_synthetic_pdf(page_count: usize) -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let page_tree_id = doc.new_object_id();
+    let mut kid_refs = Vec::with_capacity(page_count);
+
+    for _ in 0..page_count {
+        let content_id = doc.add_object(lopdf::Stream::new(dictionary! {}, Vec::new()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(page_tree_id),
+            "MediaBox" => Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(595.0),
+                Object::Real(842.0),
+            ]),
+            "Resources" => dictionary! {},
+            "Contents" => Object::Reference(content_id),
+        });
+        kid_refs.push(Object::Reference(page_id));
+    }
+
+    let pages_dict = dictionary! {
+        "Type" => "Pages",
+        "Count" => Object::Integer(i64::try_from(kid_refs.len()).unwrap_or(0)),
+        "Kids" => Object::Array(kid_refs),
+    };
+    doc.objects
+        .insert(page_tree_id, Object::Dictionary(pages_dict));
+
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(page_tree_id),
+    });
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let mut out = Vec::new();
+    let res = doc.save_to(&mut out);
+    assert!(res.is_ok(), "synthetic multi-page PDF must serialize");
+    out
+}
+
+fn add_page0_stroke_and_arrow_elements(doc: &mut SketchDocument) {
+    // 1. Ink (blue)
+    doc.add_element(SketchElement {
+        id: 1,
+        page_index: 0,
+        seed: 1001,
+        kind: SketchKind::Ink {
+            samples: vec![
+                InkSample {
+                    point: Point2D { x: 40.0, y: 60.0 },
+                    pressure: 0.4,
+                    timestamp_ms: 0,
+                },
+                InkSample {
+                    point: Point2D { x: 110.0, y: 85.0 },
+                    pressure: 0.9,
+                    timestamp_ms: 14,
+                },
+                InkSample {
+                    point: Point2D { x: 190.0, y: 65.0 },
+                    pressure: 0.6,
+                    timestamp_ms: 28,
+                },
+            ],
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(15, 98, 254, 255),
+            stroke_width_pt: 5.0,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 2. Line with Single arrow (red)
+    doc.add_element(SketchElement {
+        id: 2,
+        page_index: 0,
+        seed: 1002,
+        kind: SketchKind::Line {
+            start: Point2D { x: 45.0, y: 150.0 },
+            end: Point2D { x: 260.0, y: 180.0 },
+            arrow: ArrowHeadStyle::Single,
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(220, 38, 38, 255),
+            stroke_width_pt: 4.0,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 3. Line with Double arrow (green)
+    doc.add_element(SketchElement {
+        id: 3,
+        page_index: 0,
+        seed: 1003,
+        kind: SketchKind::Line {
+            start: Point2D { x: 50.0, y: 240.0 },
+            end: Point2D { x: 280.0, y: 290.0 },
+            arrow: ArrowHeadStyle::Double,
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(22, 163, 74, 255),
+            stroke_width_pt: 4.0,
+            ..SketchStyle::default()
+        },
+    });
+}
+
+fn add_page1_filled_shape_elements(doc: &mut SketchDocument) {
+    // 4. Rectangle with FillStyle::None (navy)
+    doc.add_element(SketchElement {
+        id: 4,
+        page_index: 1,
+        seed: 2001,
+        kind: SketchKind::Rectangle {
+            bounds: PageRectPt {
+                left: 40.0,
+                top: 40.0,
+                right: 190.0,
+                bottom: 130.0,
+            },
+            corner_radius_pt: 0.0,
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(30, 41, 59, 255),
+            fill: None,
+            fill_style: FillStyle::None,
+            stroke_width_pt: 3.0,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 5. Rounded Rectangle with FillStyle::Solid (amber/orange fill)
+    doc.add_element(SketchElement {
+        id: 5,
+        page_index: 1,
+        seed: 2002,
+        kind: SketchKind::Rectangle {
+            bounds: PageRectPt {
+                left: 230.0,
+                top: 40.0,
+                right: 400.0,
+                bottom: 140.0,
+            },
+            corner_radius_pt: 12.0,
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(180, 83, 9, 255),
+            fill: Some(Rgba8::new(245, 158, 11, 210)),
+            fill_style: FillStyle::Solid,
+            stroke_width_pt: 3.0,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 6. Ellipse with FillStyle::Hachure (purple)
+    doc.add_element(SketchElement {
+        id: 6,
+        page_index: 1,
+        seed: 2003,
+        kind: SketchKind::Ellipse {
+            bounds: PageRectPt {
+                left: 45.0,
+                top: 180.0,
+                right: 215.0,
+                bottom: 290.0,
+            },
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(107, 33, 168, 255),
+            fill: Some(Rgba8::new(147, 51, 234, 220)),
+            fill_style: FillStyle::Hachure,
+            stroke_width_pt: 2.5,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 7. Diamond with FillStyle::CrossHatch (teal)
+    doc.add_element(SketchElement {
+        id: 7,
+        page_index: 1,
+        seed: 2004,
+        kind: SketchKind::Diamond {
+            bounds: PageRectPt {
+                left: 250.0,
+                top: 180.0,
+                right: 410.0,
+                bottom: 320.0,
+            },
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(15, 118, 110, 255),
+            fill: Some(Rgba8::new(13, 148, 136, 220)),
+            fill_style: FillStyle::CrossHatch,
+            stroke_width_pt: 2.5,
+            ..SketchStyle::default()
+        },
+    });
+}
+
+fn add_page2_text_elements(doc: &mut SketchDocument) {
+    // 8. Callout with PatrickHand-Regular + Solid fill
+    doc.add_element(SketchElement {
+        id: 8,
+        page_index: 2,
+        seed: 3001,
+        kind: SketchKind::Callout {
+            bounds: PageRectPt {
+                left: 50.0,
+                top: 60.0,
+                right: 290.0,
+                bottom: 165.0,
+            },
+            tail: Some(Point2D { x: 160.0, y: 215.0 }),
+            text: String::from("Hand-lettered Callout: a^2 + b^2 = c^2"),
+            font: SketchFontFamily::HandLettered,
+            font_size_pt: 15.0,
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(30, 58, 138, 255),
+            fill: Some(Rgba8::new(191, 219, 254, 200)),
+            fill_style: FillStyle::Solid,
+            stroke_width_pt: 2.5,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 9. FreeText with Roboto-Regular
+    doc.add_element(SketchElement {
+        id: 9,
+        page_index: 2,
+        seed: 3002,
+        kind: SketchKind::FreeText {
+            bounds: PageRectPt {
+                left: 50.0,
+                top: 250.0,
+                right: 360.0,
+                bottom: 340.0,
+            },
+            text: String::from("Roboto FreeText annotation — verify /ToUnicode"),
+            font: SketchFontFamily::Roboto,
+            font_size_pt: 16.0,
+        },
+        style: SketchStyle {
+            stroke: Rgba8::new(185, 28, 28, 255),
+            fill: None,
+            fill_style: FillStyle::None,
+            ..SketchStyle::default()
+        },
+    });
+}
+
+fn build_comprehensive_sketch_doc() -> SketchDocument {
+    let mut doc = SketchDocument::new();
+    add_page0_stroke_and_arrow_elements(&mut doc);
+    add_page1_filled_shape_elements(&mut doc);
+    add_page2_text_elements(&mut doc);
+    doc
+}
+
+fn render_tile_zero(
+    engine: &PdfEngine,
+    doc_id: u64,
+    page_index: u32,
+) -> kite_core_types::TileBitmap {
+    let res = engine.get_or_render_tile(kite_pdf_engine::RenderRequest {
+        key: TileKey {
+            doc_id,
+            page_index,
+            tile_x: 0,
+            tile_y: 0,
+            zoom_pct: 100,
+        },
+        priority: TilePriority::Visible,
+        preset: RenderPreset::TypedAcademic,
+    });
+    assert!(
+        res.is_ok(),
+        "PDFium must render page {page_index}: {:?}",
+        res.as_ref().err()
+    );
+    match res {
+        Ok(tile) => tile,
+        Err(err) => unreachable!("asserted Ok above: {err}"),
+    }
+}
+
+fn count_matching_pixels(rgba: &[u8], predicate: impl Fn(u8, u8, u8) -> bool) -> usize {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| predicate(px[0], px[1], px[2]))
+        .count()
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "PDFium C FFI unsupported under Miri")]
+fn multipage_pdf_ap_roundtrip_and_pdfium_color_channel_verification() {
+    let base_pdf = make_multipage_synthetic_pdf(3);
+    let original = build_comprehensive_sketch_doc();
+
+    let saved_res = save_annotations_to_pdf_bytes(&base_pdf, &original);
+    assert!(
+        saved_res.is_ok(),
+        "save_annotations_to_pdf_bytes failed: {:?}",
+        saved_res.as_ref().err()
+    );
+    let Ok(saved_bytes) = saved_res else {
+        return;
+    };
+
+    // 1. Exact lossless /KiteMeta roundtrip verification.
+    let imported_res = import_annotations_from_pdf_bytes(&saved_bytes);
+    assert!(
+        imported_res.is_ok(),
+        "import_annotations_from_pdf_bytes failed: {:?}",
+        imported_res.as_ref().err()
+    );
+    assert_eq!(
+        imported_res.ok(),
+        Some(original),
+        "restored SketchDocument must exactly match elements, seeds, styles, and text"
+    );
+
+    // 2. Rasterize all 3 annotated pages with PDFium and verify expected color channels.
+    let engine_res = PdfEngine::new(PdfEngineConfig::default());
+    assert!(
+        engine_res.is_ok(),
+        "PdfEngine must initialize in verification environment: {:?}",
+        engine_res.as_ref().err()
+    );
+    let Ok(engine) = engine_res else {
+        return;
+    };
+
+    let open_res = engine.open_bytes(saved_bytes.clone(), None);
+    assert!(
+        open_res.is_ok(),
+        "PdfEngine must open saved annotated PDF: {:?}",
+        open_res.as_ref().err()
+    );
+    let Ok((doc_id, _, _)) = open_res else {
+        return;
+    };
+
+    // Page 0: blue ink + red single arrow + green double arrow.
+    let tile0 = render_tile_zero(&engine, doc_id, 0);
+    let blue_px = count_matching_pixels(tile0.rgba(), |r, g, b| {
+        b > r.saturating_add(40) && b > g.saturating_add(20)
+    });
+    let red_px = count_matching_pixels(tile0.rgba(), |r, g, b| {
+        r > g.saturating_add(40) && r > b.saturating_add(40)
+    });
+    let green_px = count_matching_pixels(tile0.rgba(), |r, g, b| {
+        g > r.saturating_add(30) && g > b.saturating_add(20)
+    });
+    assert!(
+        blue_px > 100,
+        "expected visible blue ink pixels on page 0, got {blue_px}"
+    );
+    assert!(
+        red_px > 50,
+        "expected visible red arrow pixels on page 0, got {red_px}"
+    );
+    assert!(
+        green_px > 50,
+        "expected visible green double-arrow pixels on page 0, got {green_px}"
+    );
+
+    // Page 1: navy rect + amber/orange solid rect + purple hachure ellipse + teal crosshatch diamond.
+    let tile1 = render_tile_zero(&engine, doc_id, 1);
+    let amber_px = count_matching_pixels(tile1.rgba(), |r, g, b| r > 200 && g > 130 && b < 140);
+    let purple_px = count_matching_pixels(tile1.rgba(), |r, g, b| {
+        r > g.saturating_add(25) && b > g.saturating_add(40)
+    });
+    let teal_px = count_matching_pixels(tile1.rgba(), |r, g, b| {
+        g > r.saturating_add(30) && b > r.saturating_add(25)
+    });
+    assert!(
+        amber_px > 500,
+        "expected visible amber solid-filled rect pixels on page 1, got {amber_px}"
+    );
+    assert!(
+        purple_px > 100,
+        "expected visible purple hachure ellipse pixels on page 1, got {purple_px}"
+    );
+    assert!(
+        teal_px > 100,
+        "expected visible teal crosshatch diamond pixels on page 1, got {teal_px}"
+    );
+
+    // Page 2: tinted callout (HandLettered) + crimson FreeText (Roboto).
+    let tile2 = render_tile_zero(&engine, doc_id, 2);
+    let callout_blue_px =
+        count_matching_pixels(tile2.rgba(), |r, _g, b| b > r.saturating_add(20) && b > 180);
+    let freetext_red_px = count_matching_pixels(tile2.rgba(), |r, g, b| {
+        r > g.saturating_add(40) && r > b.saturating_add(40)
+    });
+    assert!(
+        callout_blue_px > 500,
+        "expected visible callout pixels on page 2, got {callout_blue_px}"
+    );
+    assert!(
+        freetext_red_px > 40,
+        "expected visible Roboto FreeText glyph pixels on page 2, got {freetext_red_px}"
+    );
+
+    let _ = engine.close_document(doc_id);
+
+    // 3. Re-saving onto the already-annotated PDF replaces `/KiteMeta` annotations cleanly
+    //    without duplicating them and preserves third-party annotations.
+    verify_resave_replaces_without_duplication(&saved_bytes);
+}
+
+fn verify_resave_replaces_without_duplication(previously_saved_bytes: &[u8]) {
+    let load_res = Document::load_mem(previously_saved_bytes);
+    assert!(
+        load_res.is_ok(),
+        "previously saved PDF should load: {:?}",
+        load_res.as_ref().err()
+    );
+    let Ok(mut pdf_doc) = load_res else {
+        return;
+    };
+    let page0_id = pdf_doc.get_pages()[&1];
+    let third_party_id = pdf_doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => Object::Array(vec![12.into(), 12.into(), 80.into(), 32.into()]),
+        "Contents" => Object::string_literal("External TOC Link"),
+    });
+    if let Ok(arr_ref) = pdf_doc
+        .get_dictionary(page0_id)
+        .and_then(|p| p.get(b"Annots"))
+        .and_then(Object::as_reference)
+    {
+        if let Ok(arr) = pdf_doc
+            .get_object_mut(arr_ref)
+            .and_then(Object::as_array_mut)
+        {
+            arr.push(Object::Reference(third_party_id));
+        }
+    } else if let Ok(page_dict) = pdf_doc.get_dictionary_mut(page0_id) {
+        let mut arr = page_dict
+            .get(b"Annots")
+            .and_then(Object::as_array)
+            .cloned()
+            .unwrap_or_default();
+        arr.push(Object::Reference(third_party_id));
+        page_dict.set("Annots", Object::Array(arr));
+    }
+
+    let mut with_link_bytes = Vec::new();
+    assert!(
+        pdf_doc.save_to(&mut with_link_bytes).is_ok(),
+        "PDF with third-party link must serialize"
+    );
+
+    // Re-save with only 1 annotation on page 0.
+    let mut replacement = SketchDocument::new();
+    replacement.add_element(SketchElement {
+        id: 999,
+        page_index: 0,
+        seed: 777,
+        kind: SketchKind::Diamond {
+            bounds: PageRectPt {
+                left: 100.0,
+                top: 100.0,
+                right: 220.0,
+                bottom: 200.0,
+            },
+        },
+        style: SketchStyle::default(),
+    });
+
+    let resaved_res = save_annotations_to_pdf_bytes(&with_link_bytes, &replacement);
+    assert!(
+        resaved_res.is_ok(),
+        "re-saving annotations must succeed: {:?}",
+        resaved_res.as_ref().err()
+    );
+    let Ok(resaved_bytes) = resaved_res else {
+        return;
+    };
+
+    let reimported = import_annotations_from_pdf_bytes(&resaved_bytes);
+    assert_eq!(
+        reimported.ok(),
+        Some(replacement),
+        "re-import after re-save must return only the updated annotations"
+    );
+
+    let reload_res = Document::load_mem(&resaved_bytes);
+    assert!(
+        reload_res.is_ok(),
+        "resaved PDF must load: {:?}",
+        reload_res.as_ref().err()
+    );
+    let Ok(reloaded) = reload_res else {
+        return;
+    };
+    let pages = reloaded.get_pages();
+
+    let p0_annots = reloaded.get_page_annotations(pages[&1]).unwrap_or_default();
+    assert_eq!(
+        p0_annots.len(),
+        2,
+        "page 0 must contain exactly 1 third-party /Link + 1 replacement /KiteMeta annot"
+    );
+    let kite_count_p0 = p0_annots.iter().filter(|d| d.has(KITE_META_KEY)).count();
+    assert_eq!(kite_count_p0, 1, "no duplicate /KiteMeta annots on page 0");
+
+    let p1_annots = reloaded.get_page_annotations(pages[&2]).unwrap_or_default();
+    let p2_annots = reloaded.get_page_annotations(pages[&3]).unwrap_or_default();
+    assert!(
+        p1_annots.is_empty(),
+        "old /KiteMeta annots on page 1 must be stripped"
+    );
+    assert!(
+        p2_annots.is_empty(),
+        "old /KiteMeta annots on page 2 must be stripped"
+    );
+}

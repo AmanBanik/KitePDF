@@ -1,0 +1,701 @@
+//! Bridge between `kite-sketch` deterministic Sketch-Vector geometry, Slint UI
+//! vector overlays, per-tab undo/redo history, and ISO 32000 PDF `/AP` saves.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use kite_core_types::{PageIndex, PageRectPt, Point2D, Rgba8};
+use kite_sketch::{
+    build_render_plan, pdf_export, ArrowHeadStyle, ElementId, InkSample, SketchDocument,
+    SketchElement, SketchFontFamily, SketchKind, SketchStyle, VectorOp,
+};
+
+use crate::compositor::PageLayoutRect;
+use crate::stylus::SketchTool;
+use crate::UiError;
+
+/// Default maximum number of undo/redo snapshots retained per open tab.
+const DEFAULT_UNDO_HISTORY_LIMIT: usize = 64;
+
+/// Viewport-positioned vector path ready for Slint `Path` rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiSketchPath {
+    /// SVG path command string (`M`, `L`, `C`, `Z`) in viewport-local pixel coordinates.
+    pub path_data: String,
+    /// Stroke color (alpha already modulated by element opacity).
+    pub stroke_color: Rgba8,
+    /// Stroke width in logical viewport pixels (`0.0` when fill-only).
+    pub stroke_width_px: f32,
+    /// Optional interior fill color (alpha already modulated by element opacity).
+    pub fill_color: Option<Rgba8>,
+    /// Original element opacity multiplier in `0.0..=1.0`.
+    pub opacity: f32,
+}
+
+/// Viewport-positioned text annotation label ready for Slint `Text` rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiSketchText {
+    /// Annotation text string.
+    pub text: String,
+    /// Left edge in viewport-local pixels.
+    pub x_px: f32,
+    /// Top edge in viewport-local pixels.
+    pub y_px: f32,
+    /// Layout box width in viewport-local pixels.
+    pub width_px: f32,
+    /// Layout box height in viewport-local pixels.
+    pub height_px: f32,
+    /// Font size in viewport-local pixels.
+    pub font_size_px: f32,
+    /// Embedded typography family (`HandLettered` or `Roboto`).
+    pub font_family: SketchFontFamily,
+    /// Text color (alpha already modulated by element opacity).
+    pub color: Rgba8,
+    /// Original element opacity multiplier in `0.0..=1.0`.
+    pub opacity: f32,
+}
+
+/// Complete vector and text overlay payload for one reading pane.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PaneSketchOverlay {
+    /// Committed annotation vector paths visible in the pane.
+    pub paths: Vec<UiSketchPath>,
+    /// Committed annotation text labels visible in the pane.
+    pub texts: Vec<UiSketchText>,
+}
+
+/// Optional active drawing preview rendered on top of committed annotations.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveSketchPreview<'a> {
+    /// Active freehand ink stroke `(page_index, samples, predicted_tip_pt, style)`.
+    pub live_ink: Option<(PageIndex, &'a [InkSample], Option<Point2D>, &'a SketchStyle)>,
+    /// Active shape drag preview `(tool, page_index, start_pt, current_pt, style, seed)`.
+    pub live_shape: Option<(
+        SketchTool,
+        PageIndex,
+        Point2D,
+        Point2D,
+        &'a SketchStyle,
+        u64,
+    )>,
+}
+
+/// Converts a top-down PDF page coordinate (`pt`) on `layout` into viewport-local pixels.
+pub fn page_pt_to_viewport_px(
+    layout: &PageLayoutRect,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+    pt: Point2D,
+) -> Point2D {
+    let scale = layout.scale_px_per_pt.max(0.01);
+    let sx = pt.x * scale;
+    let sy = pt.y * scale;
+    let (dx, dy) = match rotation_steps_cw % 4 {
+        1 => (layout.width_px - sy, sx),
+        2 => (layout.width_px - sx, layout.height_px - sy),
+        3 => (sy, layout.height_px - sx),
+        _ => (sx, sy),
+    };
+    Point2D {
+        x: layout.x_px + dx,
+        y: layout.y_px - scroll_y_px + dy,
+    }
+}
+
+/// Maps a viewport-local pixel coordinate `(vp_x_px, vp_y_px)` to `(page_index, page_pt)`.
+///
+/// Returns `None` if the point lies outside every laid-out page card.
+pub fn viewport_px_to_page_pt(
+    layouts: &[PageLayoutRect],
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+    horiz_px: f32,
+    vert_px: f32,
+) -> Option<(PageIndex, Point2D)> {
+    if !horiz_px.is_finite() || !vert_px.is_finite() {
+        return None;
+    }
+    let safe_scroll = if scroll_y_px.is_finite() {
+        scroll_y_px.max(0.0)
+    } else {
+        0.0
+    };
+    let canvas_x = horiz_px;
+    let canvas_y = vert_px + safe_scroll;
+
+    let layout = layouts.iter().find(|r| {
+        canvas_x >= r.x_px
+            && canvas_x <= r.x_px + r.width_px
+            && canvas_y >= r.y_px
+            && canvas_y <= r.y_px + r.height_px
+    })?;
+
+    let dx = (canvas_x - layout.x_px).clamp(0.0, layout.width_px);
+    let dy = (canvas_y - layout.y_px).clamp(0.0, layout.height_px);
+    let scale = layout.scale_px_per_pt.max(0.01);
+
+    let (raw_px_x, raw_px_y) = match rotation_steps_cw % 4 {
+        1 => (dy, layout.width_px - dx),
+        2 => (layout.width_px - dx, layout.height_px - dy),
+        3 => (layout.height_px - dy, dx),
+        _ => (dx, dy),
+    };
+
+    Some((
+        layout.page_index,
+        Point2D {
+            x: raw_px_x / scale,
+            y: raw_px_y / scale,
+        },
+    ))
+}
+
+/// Builds viewport-positioned [`UiSketchPath`] and [`UiSketchText`] overlays for all
+/// visible pages in `layouts`, optionally appending a live ink/shape preview + 1-frame
+/// predicted tip segment.
+pub fn build_pane_sketch_overlays(
+    doc: &SketchDocument,
+    layouts: &[PageLayoutRect],
+    scroll_y_px: f32,
+    viewport_h_px: f32,
+    rotation_steps_cw: u8,
+    live_preview: Option<LiveSketchPreview<'_>>,
+) -> (PaneSketchOverlay, Vec<UiSketchPath>) {
+    if layouts.is_empty() || !viewport_h_px.is_finite() || viewport_h_px <= 0.0 {
+        return (PaneSketchOverlay::default(), Vec::new());
+    }
+
+    let safe_scroll = if scroll_y_px.is_finite() {
+        scroll_y_px.max(0.0)
+    } else {
+        0.0
+    };
+    let vis_top = (safe_scroll - 200.0).max(0.0);
+    let vis_bottom = safe_scroll + viewport_h_px + 200.0;
+
+    let mut overlay = PaneSketchOverlay::default();
+    let mut live_paths = Vec::new();
+
+    for layout in layouts {
+        if layout.y_px + layout.height_px <= vis_top || layout.y_px >= vis_bottom {
+            continue;
+        }
+
+        for element in doc.elements_on_page(layout.page_index) {
+            append_element_to_overlay(
+                element,
+                layout,
+                safe_scroll,
+                rotation_steps_cw,
+                &mut overlay,
+            );
+        }
+
+        if let Some(preview) = live_preview {
+            append_live_preview_for_page(
+                preview,
+                layout,
+                safe_scroll,
+                rotation_steps_cw,
+                &mut live_paths,
+            );
+        }
+    }
+
+    (overlay, live_paths)
+}
+
+fn append_live_preview_for_page(
+    preview: LiveSketchPreview<'_>,
+    layout: &PageLayoutRect,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+    out_paths: &mut Vec<UiSketchPath>,
+) {
+    if let Some((page_index, samples, predicted_tip, style)) = preview.live_ink {
+        if page_index == layout.page_index && !samples.is_empty() {
+            let temp_element = SketchElement {
+                id: 0,
+                page_index,
+                seed: 1,
+                kind: SketchKind::Ink {
+                    samples: samples.to_vec(),
+                },
+                style: style.clone(),
+            };
+            let mut temp_overlay = PaneSketchOverlay::default();
+            append_element_to_overlay(
+                &temp_element,
+                layout,
+                scroll_y_px,
+                rotation_steps_cw,
+                &mut temp_overlay,
+            );
+            out_paths.extend(temp_overlay.paths);
+
+            // Append 1-frame predicted nib lead segment so ink stays glued to the stylus tip.
+            if let (Some(last), Some(tip)) = (samples.last(), predicted_tip) {
+                let dx = tip.x - last.point.x;
+                let dy = tip.y - last.point.y;
+                if (dx * dx + dy * dy) > 0.01 {
+                    let p0 =
+                        page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, last.point);
+                    let p1 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, tip);
+                    let opacity = style.opacity.clamp(0.0, 1.0);
+                    let mut path_data = String::with_capacity(40);
+                    let _ = write!(
+                        path_data,
+                        "M {:.2} {:.2} L {:.2} {:.2}",
+                        p0.x, p0.y, p1.x, p1.y
+                    );
+                    out_paths.push(UiSketchPath {
+                        path_data,
+                        stroke_color: modulate_alpha(style.stroke, opacity),
+                        stroke_width_px: (style.stroke_width_pt * layout.scale_px_per_pt).max(0.75),
+                        fill_color: None,
+                        opacity,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some((tool, page_index, start_pt, current_pt, style, seed)) = preview.live_shape {
+        if page_index == layout.page_index {
+            if let Some(temp_element) =
+                build_shape_element(0, page_index, seed, tool, start_pt, current_pt, style)
+            {
+                let mut temp_overlay = PaneSketchOverlay::default();
+                append_element_to_overlay(
+                    &temp_element,
+                    layout,
+                    scroll_y_px,
+                    rotation_steps_cw,
+                    &mut temp_overlay,
+                );
+                out_paths.extend(temp_overlay.paths);
+            }
+        }
+    }
+}
+
+/// Constructs a [`SketchElement`] from a shape drag `(start_pt, end_pt)` and [`SketchTool`].
+pub fn build_shape_element(
+    id: ElementId,
+    page_index: PageIndex,
+    seed: u64,
+    tool: SketchTool,
+    start_pt: Point2D,
+    end_pt: Point2D,
+    style: &SketchStyle,
+) -> Option<SketchElement> {
+    let bounds = PageRectPt {
+        left: start_pt.x.min(end_pt.x),
+        top: start_pt.y.min(end_pt.y),
+        right: start_pt.x.max(end_pt.x).max(start_pt.x.min(end_pt.x) + 1.0),
+        bottom: start_pt.y.max(end_pt.y).max(start_pt.y.min(end_pt.y) + 1.0),
+    };
+    let kind = match tool {
+        SketchTool::Arrow => SketchKind::Line {
+            start: start_pt,
+            end: end_pt,
+            arrow: ArrowHeadStyle::Single,
+        },
+        SketchTool::Box => SketchKind::Rectangle {
+            bounds,
+            corner_radius_pt: 4.0,
+        },
+        SketchTool::Diamond => SketchKind::Diamond { bounds },
+        SketchTool::Ellipse => SketchKind::Ellipse { bounds },
+        _ => return None,
+    };
+
+    Some(SketchElement {
+        id,
+        page_index,
+        seed,
+        kind,
+        style: style.clone(),
+    })
+}
+
+fn append_element_to_overlay(
+    element: &SketchElement,
+    layout: &PageLayoutRect,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+    overlay: &mut PaneSketchOverlay,
+) {
+    let plan = build_render_plan(element);
+    let opacity = element.style.opacity.clamp(0.0, 1.0);
+    let scale = layout.scale_px_per_pt.max(0.01);
+
+    for vpath in &plan.paths {
+        if vpath.ops.is_empty() {
+            continue;
+        }
+        let mut svg = String::with_capacity(vpath.ops.len() * 24);
+        for (idx, op) in vpath.ops.iter().enumerate() {
+            if idx > 0 {
+                svg.push(' ');
+            }
+            match *op {
+                VectorOp::MoveTo(pt) => {
+                    let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
+                    let _ = write!(svg, "M {:.2} {:.2}", p.x, p.y);
+                }
+                VectorOp::LineTo(pt) => {
+                    let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
+                    let _ = write!(svg, "L {:.2} {:.2}", p.x, p.y);
+                }
+                VectorOp::CubicTo { c1, c2, to } => {
+                    let p1 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c1);
+                    let p2 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c2);
+                    let p3 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, to);
+                    let _ = write!(
+                        svg,
+                        "C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                        p1.x, p1.y, p2.x, p2.y, p3.x, p3.y
+                    );
+                }
+                VectorOp::Close => {
+                    svg.push('Z');
+                }
+                _ => {}
+            }
+        }
+
+        let (stroke_color, stroke_width_px) = match vpath.stroke {
+            Some((c, w_pt)) => (c, (w_pt * scale).max(0.5)),
+            None => (Rgba8::new(0, 0, 0, 0), 0.0),
+        };
+
+        overlay.paths.push(UiSketchPath {
+            path_data: svg,
+            stroke_color,
+            stroke_width_px,
+            fill_color: vpath.fill,
+            opacity,
+        });
+    }
+
+    if let Some(text_plan) = &plan.text {
+        let top_left = page_pt_to_viewport_px(
+            layout,
+            scroll_y_px,
+            rotation_steps_cw,
+            Point2D {
+                x: text_plan.bounds_pt.left,
+                y: text_plan.bounds_pt.top,
+            },
+        );
+        let bottom_right = page_pt_to_viewport_px(
+            layout,
+            scroll_y_px,
+            rotation_steps_cw,
+            Point2D {
+                x: text_plan.bounds_pt.right,
+                y: text_plan.bounds_pt.bottom,
+            },
+        );
+        let x_px = top_left.x.min(bottom_right.x);
+        let y_px = top_left.y.min(bottom_right.y);
+        let width_px = (bottom_right.x - top_left.x).abs().max(24.0);
+        let height_px = (bottom_right.y - top_left.y).abs().max(16.0);
+
+        let raw_text = match &element.kind {
+            SketchKind::FreeText { text, .. } | SketchKind::Callout { text, .. } => text.clone(),
+            _ => String::new(),
+        };
+        if !raw_text.is_empty() {
+            overlay.texts.push(UiSketchText {
+                text: raw_text,
+                x_px,
+                y_px,
+                width_px,
+                height_px,
+                font_size_px: (text_plan.font_size_pt * scale).max(6.0),
+                font_family: text_plan.font,
+                color: text_plan.color,
+                opacity,
+            });
+        }
+    }
+}
+
+fn modulate_alpha(color: Rgba8, opacity: f32) -> Rgba8 {
+    let scaled = (f32::from(color.a) * opacity.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scaled is finite and clamped to 0.0..=255.0"
+    )]
+    let a = scaled as u8;
+    Rgba8::new(color.r, color.g, color.b, a)
+}
+
+/// Bounded per-tab snapshot undo/redo stack for [`SketchDocument`] edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoRedoStack {
+    undo_stack: Vec<SketchDocument>,
+    redo_stack: Vec<SketchDocument>,
+    max_depth: usize,
+}
+
+impl Default for UndoRedoStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UndoRedoStack {
+    /// Creates an empty [`UndoRedoStack`] with a bounded 64-step history.
+    pub fn new() -> Self {
+        Self::with_max_depth(DEFAULT_UNDO_HISTORY_LIMIT)
+    }
+
+    /// Creates an empty [`UndoRedoStack`] retaining up to `max_depth` snapshots.
+    pub fn with_max_depth(max_depth: usize) -> Self {
+        Self {
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            max_depth: max_depth.max(1),
+        }
+    }
+
+    /// Records `snapshot` prior to mutating the active [`SketchDocument`] and clears redo history.
+    pub fn push_snapshot(&mut self, snapshot: &SketchDocument) {
+        if self.undo_stack.len() >= self.max_depth {
+            let overflow = self.undo_stack.len() + 1 - self.max_depth;
+            self.undo_stack.drain(0..overflow);
+        }
+        self.undo_stack.push(snapshot.clone());
+        self.redo_stack.clear();
+    }
+
+    /// Reverts `current` to the previous snapshot, pushing `current` onto the redo stack.
+    ///
+    /// Returns `true` if an undo step was applied.
+    pub fn undo(&mut self, current: &mut SketchDocument) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(current.clone());
+        *current = prev;
+        true
+    }
+
+    /// Re-applies the next snapshot from the redo stack, pushing `current` onto the undo stack.
+    ///
+    /// Returns `true` if a redo step was applied.
+    pub fn redo(&mut self, current: &mut SketchDocument) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        if self.undo_stack.len() >= self.max_depth {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(current.clone());
+        *current = next;
+        true
+    }
+
+    /// Returns `true` when at least one undo snapshot is available.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns `true` when at least one redo snapshot is available.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Clears all stored undo and redo snapshots.
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+}
+
+/// Saves `annotations` embedded as portable ISO 32000 `/AP` streams + `/KiteMeta`
+/// into `output_path` from either `source_bytes` or `source_pdf_path`.
+///
+/// # Errors
+/// Returns [`UiError::NoSourcePdf`] if neither `source_bytes` nor `source_pdf_path` is provided,
+/// [`UiError::Sketch`] if PDF annotation serialization fails, or [`UiError::Io`] on write failure.
+pub fn save_tab_annotations_to_path(
+    source_pdf_path: Option<&Path>,
+    source_bytes: Option<&[u8]>,
+    output_path: &Path,
+    annotations: &SketchDocument,
+) -> Result<(), UiError> {
+    if let Some(bytes) = source_bytes {
+        let saved_bytes = pdf_export::save_annotations_to_pdf_bytes(bytes, annotations)?;
+        std::fs::write(output_path, saved_bytes)?;
+        return Ok(());
+    }
+
+    if let Some(input_path) = source_pdf_path {
+        pdf_export::save_annotations_to_pdf_file(input_path, output_path, annotations)?;
+        return Ok(());
+    }
+
+    Err(UiError::NoSourcePdf)
+}
+
+#[cfg(test)]
+mod tests {
+    use kite_core_types::ReadingMode;
+    use kite_sketch::FillStyle;
+
+    use super::*;
+
+    fn test_layout() -> PageLayoutRect {
+        PageLayoutRect {
+            page_index: 0,
+            x_px: 100.0,
+            y_px: 20.0,
+            width_px: 595.0,
+            height_px: 842.0,
+            scale_px_per_pt: 1.0,
+        }
+    }
+
+    #[test]
+    fn builds_viewport_sketch_overlays_and_predicted_ink_tip() {
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 9,
+            kind: SketchKind::Rectangle {
+                bounds: PageRectPt {
+                    left: 10.0,
+                    top: 15.0,
+                    right: 110.0,
+                    bottom: 65.0,
+                },
+                corner_radius_pt: 0.0,
+            },
+            style: SketchStyle {
+                stroke: Rgba8::new(10, 132, 255, 255),
+                fill: Some(Rgba8::new(10, 132, 255, 40)),
+                fill_style: FillStyle::Solid,
+                stroke_width_pt: 2.0,
+                ..SketchStyle::default()
+            },
+        });
+        doc.add_element(SketchElement {
+            id: 2,
+            page_index: 0,
+            seed: 10,
+            kind: SketchKind::FreeText {
+                bounds: PageRectPt {
+                    left: 30.0,
+                    top: 100.0,
+                    right: 200.0,
+                    bottom: 140.0,
+                },
+                text: String::from("Theorem 2"),
+                font: SketchFontFamily::HandLettered,
+                font_size_pt: 14.0,
+            },
+            style: SketchStyle::default(),
+        });
+
+        let layout = test_layout();
+        let samples = [
+            InkSample {
+                point: Point2D { x: 20.0, y: 20.0 },
+                pressure: 0.6,
+                timestamp_ms: 0,
+            },
+            InkSample {
+                point: Point2D { x: 40.0, y: 30.0 },
+                pressure: 0.8,
+                timestamp_ms: 10,
+            },
+        ];
+        let live_style = SketchStyle::default();
+        let preview = LiveSketchPreview {
+            live_ink: Some((0, &samples, Some(Point2D { x: 52.0, y: 36.0 }), &live_style)),
+            live_shape: None,
+        };
+
+        let (overlay, live_paths) =
+            build_pane_sketch_overlays(&doc, &[layout], 5.0, 600.0, 0, Some(preview));
+
+        assert!(!overlay.paths.is_empty(), "rect paths emitted");
+        assert_eq!(overlay.texts.len(), 1, "free text emitted");
+        assert_eq!(overlay.texts[0].text, "Theorem 2");
+        assert!(
+            (overlay.texts[0].x_px - 130.0).abs() < 0.1,
+            "page x offset applied"
+        );
+        assert!(
+            (overlay.texts[0].y_px - 115.0).abs() < 0.1,
+            "page y minus scroll applied"
+        );
+        assert!(
+            live_paths.len() >= 2,
+            "live ink stroke and 1-frame predicted tip segment emitted"
+        );
+    }
+
+    #[test]
+    fn coordinate_roundtrip_handles_rotation_and_scroll() {
+        let layouts = vec![PageLayoutRect {
+            page_index: 0,
+            x_px: 50.0,
+            y_px: 100.0,
+            width_px: 842.0,
+            height_px: 595.0,
+            scale_px_per_pt: 1.0,
+        }];
+        let orig = Point2D { x: 120.0, y: 80.0 };
+        let vp = page_pt_to_viewport_px(&layouts[0], 40.0, 1, orig);
+        let mapped = viewport_px_to_page_pt(&layouts, 40.0, 1, vp.x, vp.y);
+        assert!(mapped.is_some(), "point inside rotated page maps back");
+        let (pg, pt) = mapped.unwrap_or((99, Point2D { x: 0.0, y: 0.0 }));
+        assert_eq!(pg, 0);
+        assert!((pt.x - orig.x).abs() < 0.1, "x roundtrips under 90deg");
+        assert!((pt.y - orig.y).abs() < 0.1, "y roundtrips under 90deg");
+        let _ = ReadingMode::Continuous;
+    }
+
+    #[test]
+    fn undo_redo_stack_restores_and_clears_redo_on_new_edit() {
+        let mut stack = UndoRedoStack::with_max_depth(3);
+        let mut doc = SketchDocument::new();
+
+        stack.push_snapshot(&doc);
+        doc.add_element(SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 1,
+            kind: SketchKind::Line {
+                start: Point2D { x: 0.0, y: 0.0 },
+                end: Point2D { x: 10.0, y: 10.0 },
+                arrow: ArrowHeadStyle::Single,
+            },
+            style: SketchStyle::default(),
+        });
+        assert_eq!(doc.elements.len(), 1);
+        assert!(stack.can_undo());
+        assert!(!stack.can_redo());
+
+        assert!(stack.undo(&mut doc), "undo restores empty doc");
+        assert_eq!(doc.elements.len(), 0, "document is empty after undo");
+        assert!(stack.can_redo());
+
+        assert!(stack.redo(&mut doc), "redo restores line");
+        assert_eq!(doc.elements.len(), 1);
+
+        // New edit clears redo stack after an undo
+        assert!(stack.undo(&mut doc));
+        stack.push_snapshot(&doc);
+        assert!(!stack.can_redo(), "new snapshot clears redo history");
+    }
+}

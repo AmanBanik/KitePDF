@@ -6,14 +6,19 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 use kite_core_types::{
-    EngineError, OutlineNode, PageIndex, PageRectPt, PinSnippetSpec, ReadingMode, RenderPreset,
-    TextSearchHit, ZoomMode, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
+    EngineError, OutlineNode, PageIndex, PageRectPt, PinSnippetSpec, Point2D, ReadingMode,
+    RenderPreset, Rgba8, TextSearchHit, ZoomMode, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
 };
 use kite_pdf_engine::{PdfEngine, PdfEngineConfig};
-use slint::language::DragAction;
-use slint::{Image, ModelRc, SharedString, VecModel};
+use kite_sketch::{
+    FillStyle, SketchDocument, SketchElement, SketchError, SketchFontFamily, SketchKind,
+    SketchStyle,
+};
+use slint::language::{DragAction, PointerEvent, PointerEventButton, PointerEventKind};
+use slint::{Color, Image, ModelRc, SharedString, VecModel};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -22,6 +27,8 @@ pub mod dialogs;
 pub mod gpu;
 pub mod os_integration;
 pub mod print;
+pub mod sketch_bridge;
+pub mod stylus;
 pub mod workspace;
 
 pub use slint::ComponentHandle;
@@ -40,18 +47,26 @@ mod slint_generated {
 }
 
 pub use slint_generated::{
-    KiteTheme, MainWindow, UiOutlineItem, UiPageCard, UiPinSnippet, UiSearchHit, UiTab, UiTile,
+    KiteTheme, MainWindow, UiOutlineItem, UiPageCard, UiPinSnippet, UiSearchHit, UiSketchPath,
+    UiSketchText, UiTab, UiTile,
 };
 
 use crate::compositor::{
     capture_pin_snippet, compose_visible_tiles_with_rotation, compute_page_layouts, PageLayoutRect,
 };
-use crate::dialogs::pick_open_pdfs;
+use crate::dialogs::{pick_open_pdfs, pick_save_pdf};
 use crate::gpu::{
     low_power_wgpu_settings, probe_low_power_adapters, select_low_power_backend, DamageScheduler,
 };
 use crate::os_integration::{CliArgs, OsIntegrationError};
 use crate::print::{print_document, PrintError, PrintRequest};
+use crate::sketch_bridge::{
+    build_pane_sketch_overlays, build_shape_element, save_tab_annotations_to_path,
+    viewport_px_to_page_pt, LiveSketchPreview,
+};
+use crate::stylus::{
+    PointerKind, PointerPhase, PointerSample, SketchTool, StylusAction, StylusRouter,
+};
 use crate::workspace::{
     load_session, save_session, PaneId, PinSnippetItem, TabDocument, TabId, WorkspaceState,
 };
@@ -84,9 +99,35 @@ pub enum UiError {
     #[error("invalid Exam-Mode Pin Snippet region")]
     InvalidPinRegion,
 
+    /// Sketch-Vector geometry, font subsetting, or ISO 32000 PDF `/AP` export failure.
+    #[error("Sketch annotation error: {0}")]
+    Sketch(#[from] SketchError),
+
+    /// Attempted to save annotations for a tab with neither a disk path nor PDF bytes.
+    #[error("no source PDF available for saving annotations")]
+    NoSourcePdf,
+
     /// Filesystem I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+const SKETCH_COLORS: [Rgba8; 5] = [
+    Rgba8::new(30, 41, 59, 255),
+    Rgba8::new(10, 132, 255, 255),
+    Rgba8::new(239, 68, 68, 255),
+    Rgba8::new(16, 185, 129, 255),
+    Rgba8::new(245, 158, 11, 255),
+];
+
+const SKETCH_STROKE_WIDTHS_PT: [f32; 3] = [1.5, 2.5, 4.5];
+
+struct PendingTextAnnotation {
+    pane: PaneId,
+    page_index: PageIndex,
+    anchor_pt: Point2D,
+    viewport_x_px: f32,
+    viewport_y_px: f32,
 }
 
 struct AppController {
@@ -100,6 +141,18 @@ struct AppController {
     search_hits: Vec<TextSearchHit>,
     lasso_active: bool,
     next_pin_id: u64,
+    next_element_id: u64,
+    stylus: StylusRouter,
+    stroke_color_idx: usize,
+    fill_style_idx: usize,
+    stroke_width_idx: usize,
+    sketch_seed: u64,
+    last_pointer_kind: PointerKind,
+    active_pointer_pane: PaneId,
+    radial_pane: PaneId,
+    pre_erase_snapshot: Option<(TabId, SketchDocument)>,
+    pending_text: Option<PendingTextAnnotation>,
+    start_instant: Instant,
     status_banner: String,
     damage: DamageScheduler,
     session_path: Option<PathBuf>,
@@ -118,20 +171,87 @@ impl AppController {
             search_hits: Vec::new(),
             lasso_active: false,
             next_pin_id: 1,
+            next_element_id: 1,
+            stylus: StylusRouter::new(),
+            stroke_color_idx: 1,
+            fill_style_idx: 0,
+            stroke_width_idx: 1,
+            sketch_seed: 1,
+            last_pointer_kind: PointerKind::Mouse,
+            active_pointer_pane: PaneId::Primary,
+            radial_pane: PaneId::Primary,
+            pre_erase_snapshot: None,
+            pending_text: None,
+            start_instant: Instant::now(),
             status_banner: String::new(),
             damage: DamageScheduler::new(),
             session_path: default_session_path(),
         }
     }
 
+    fn current_sketch_style(&self) -> SketchStyle {
+        let stroke = SKETCH_COLORS[self.stroke_color_idx % SKETCH_COLORS.len()];
+        let stroke_width_pt =
+            SKETCH_STROKE_WIDTHS_PT[self.stroke_width_idx % SKETCH_STROKE_WIDTHS_PT.len()];
+        let (fill_style, fill) = match self.fill_style_idx % 4 {
+            1 => (
+                FillStyle::Solid,
+                Some(Rgba8::new(stroke.r, stroke.g, stroke.b, 56)),
+            ),
+            2 => (
+                FillStyle::Hachure,
+                Some(Rgba8::new(stroke.r, stroke.g, stroke.b, 165)),
+            ),
+            3 => (
+                FillStyle::CrossHatch,
+                Some(Rgba8::new(stroke.r, stroke.g, stroke.b, 165)),
+            ),
+            _ => (FillStyle::None, None),
+        };
+        SketchStyle {
+            stroke,
+            fill,
+            fill_style,
+            stroke_width_pt,
+            roughness: 1.0,
+            bowing: 1.0,
+            opacity: 1.0,
+        }
+    }
+
+    fn timestamp_ms(&self) -> u64 {
+        u64::try_from(self.start_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn open_pdf_path(&mut self, path: &Path) -> Result<TabId, UiError> {
         let (doc_id, metadata, pages) = self.engine.open_file(path, None)?;
         let outline = self.engine.outline_tree(doc_id).unwrap_or_default();
+        let imported_annotations = match std::fs::read(path) {
+            Ok(bytes) => match kite_sketch::pdf_export::import_annotations_from_pdf_bytes(&bytes) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "no KiteMeta annotations imported");
+                    SketchDocument::new()
+                }
+            },
+            Err(_) => SketchDocument::new(),
+        };
+        let max_imported_id = imported_annotations
+            .elements
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0);
+        if max_imported_id >= self.next_element_id {
+            self.next_element_id = max_imported_id.saturating_add(1);
+        }
+
         let tab_id =
             self.workspace
                 .open_tab(doc_id, Some(path.to_path_buf()), &metadata, pages, outline);
         if let Some(tab) = self.workspace.tabs.iter_mut().find(|t| t.tab_id == tab_id) {
             tab.preset = self.default_preset;
+            tab.annotations = imported_annotations;
         }
         self.search_hits.clear();
         self.status_banner.clear();
@@ -189,17 +309,76 @@ impl AppController {
             warn!(path = %path.display(), error = %err, "failed to save session snapshot");
         }
     }
+}
 
-    fn sync_pane_and_compose(
-        &mut self,
+#[derive(Default)]
+struct ComposedPaneData {
+    has_doc: bool,
+    content_height: f32,
+    scroll_y: f32,
+    pages: Vec<UiPageCard>,
+    tiles: Vec<UiTile>,
+    sketch_paths: Vec<UiSketchPath>,
+    sketch_texts: Vec<UiSketchText>,
+    live_paths: Vec<UiSketchPath>,
+}
+
+impl AppController {
+    fn compose_pane_overlays(
+        &self,
         pane: PaneId,
-    ) -> (bool, f32, f32, Vec<UiPageCard>, Vec<UiTile>) {
+        tab: &TabDocument,
+        layouts: &[PageLayoutRect],
+        clamped_scroll: f32,
+        viewport_h_px: f32,
+    ) -> (Vec<UiSketchPath>, Vec<UiSketchText>, Vec<UiSketchPath>) {
+        let active_style = self.current_sketch_style();
+        let show_live = self.active_pointer_pane == pane;
+        let live_ink = if show_live {
+            self.stylus
+                .active_ink_stroke()
+                .map(|(pg, samples, tip)| (pg, samples, tip, &active_style))
+        } else {
+            None
+        };
+        let live_shape = if show_live {
+            self.stylus
+                .active_shape_preview()
+                .map(|(tool, pg, s, e)| (tool, pg, s, e, &active_style, self.sketch_seed))
+        } else {
+            None
+        };
+        let live_preview = if live_ink.is_some() || live_shape.is_some() {
+            Some(LiveSketchPreview {
+                live_ink,
+                live_shape,
+            })
+        } else {
+            None
+        };
+
+        let (sketch_overlay, live_paths_raw) = build_pane_sketch_overlays(
+            &tab.annotations,
+            layouts,
+            clamped_scroll,
+            viewport_h_px,
+            tab.rotation_steps_cw,
+            live_preview,
+        );
+        (
+            sketch_overlay.paths.iter().map(bridge_path_to_ui).collect(),
+            sketch_overlay.texts.iter().map(bridge_text_to_ui).collect(),
+            live_paths_raw.iter().map(bridge_path_to_ui).collect(),
+        )
+    }
+
+    fn sync_pane_and_compose(&mut self, pane: PaneId) -> ComposedPaneData {
         let pane_idx = pane_to_index(pane);
         let (vp_w, vp_h) = self.pane_viewports[pane_idx];
         let Some(tab) = self.workspace.tab_for_pane(pane).cloned() else {
             self.pane_layouts[pane_idx].clear();
             self.pane_content_heights[pane_idx] = 0.0;
-            return (false, 0.0, 0.0, Vec::new(), Vec::new());
+            return ComposedPaneData::default();
         };
 
         let (layouts, total_h) = compute_page_layouts(
@@ -220,7 +399,7 @@ impl AppController {
 
         let vis_top = (clamped_scroll - 200.0).max(0.0);
         let vis_bottom = clamped_scroll + vp_h + 200.0;
-        let ui_pages: Vec<UiPageCard> = layouts
+        let pages: Vec<UiPageCard> = layouts
             .iter()
             .filter(|r| r.y_px + r.height_px > vis_top && r.y_px < vis_bottom)
             .map(|r| UiPageCard {
@@ -247,7 +426,7 @@ impl AppController {
             Vec::new()
         });
 
-        let ui_tiles: Vec<UiTile> = composed
+        let tiles: Vec<UiTile> = composed
             .into_iter()
             .map(|t| UiTile {
                 image: t.image,
@@ -258,9 +437,21 @@ impl AppController {
             })
             .collect();
 
+        let (sketch_paths, sketch_texts, live_paths) =
+            self.compose_pane_overlays(pane, &tab, &layouts, clamped_scroll, vp_h);
+
         self.pane_layouts[pane_idx] = layouts;
         self.pane_content_heights[pane_idx] = total_h;
-        (true, total_h, clamped_scroll, ui_pages, ui_tiles)
+        ComposedPaneData {
+            has_doc: true,
+            content_height: total_h,
+            scroll_y: clamped_scroll,
+            pages,
+            tiles,
+            sketch_paths,
+            sketch_texts,
+            live_paths,
+        }
     }
 
     fn sync_ui(&mut self, window: &MainWindow) {
@@ -293,27 +484,61 @@ impl AppController {
         window.set_lasso_active(self.lasso_active);
         window.set_status_banner(SharedString::from(self.status_banner.as_str()));
 
-        let (p_has, p_h, p_sy, p_pages, p_tiles) = self.sync_pane_and_compose(PaneId::Primary);
-        window.set_primary_has_doc(p_has);
-        window.set_primary_content_height(p_h);
-        window.set_primary_scroll_y(p_sy);
-        window.set_primary_pages(ModelRc::from(Rc::new(VecModel::from(p_pages))));
-        window.set_primary_tiles(ModelRc::from(Rc::new(VecModel::from(p_tiles))));
+        window.set_active_tool(self.stylus.active_tool.to_index());
+        window.set_stroke_color_idx(usize_to_i32_saturating(self.stroke_color_idx));
+        window.set_fill_style(usize_to_i32_saturating(self.fill_style_idx));
+        window.set_stroke_width_idx(usize_to_i32_saturating(self.stroke_width_idx));
+        window.set_sketch_seed(u64_to_i32_saturating(self.sketch_seed));
+        window.set_radial_open(self.stylus.radial_menu.open);
+        let (rx, ry) = self.radial_menu_canvas_coords();
+        window.set_radial_center_x(rx);
+        window.set_radial_center_y(ry);
+        window.set_radial_active_tool(self.stylus.radial_menu.active_tool.to_index());
+        if let Some(ref pending) = self.pending_text {
+            window.set_text_editor_open(true);
+            window.set_text_editor_x(pending.viewport_x_px);
+            window.set_text_editor_y(pending.viewport_y_px);
+        } else {
+            window.set_text_editor_open(false);
+        }
+
+        let primary = self.sync_pane_and_compose(PaneId::Primary);
+        window.set_primary_has_doc(primary.has_doc);
+        window.set_primary_content_height(primary.content_height);
+        window.set_primary_scroll_y(primary.scroll_y);
+        window.set_primary_pages(ModelRc::from(Rc::new(VecModel::from(primary.pages))));
+        window.set_primary_tiles(ModelRc::from(Rc::new(VecModel::from(primary.tiles))));
+        window
+            .set_primary_sketch_paths(ModelRc::from(Rc::new(VecModel::from(primary.sketch_paths))));
+        window
+            .set_primary_sketch_texts(ModelRc::from(Rc::new(VecModel::from(primary.sketch_texts))));
+        window.set_primary_live_paths(ModelRc::from(Rc::new(VecModel::from(primary.live_paths))));
 
         if self.workspace.split.enabled {
-            let (s_has, s_h, s_sy, s_pages, s_tiles) =
-                self.sync_pane_and_compose(PaneId::Secondary);
-            window.set_secondary_has_doc(s_has);
-            window.set_secondary_content_height(s_h);
-            window.set_secondary_scroll_y(s_sy);
-            window.set_secondary_pages(ModelRc::from(Rc::new(VecModel::from(s_pages))));
-            window.set_secondary_tiles(ModelRc::from(Rc::new(VecModel::from(s_tiles))));
+            let secondary = self.sync_pane_and_compose(PaneId::Secondary);
+            window.set_secondary_has_doc(secondary.has_doc);
+            window.set_secondary_content_height(secondary.content_height);
+            window.set_secondary_scroll_y(secondary.scroll_y);
+            window.set_secondary_pages(ModelRc::from(Rc::new(VecModel::from(secondary.pages))));
+            window.set_secondary_tiles(ModelRc::from(Rc::new(VecModel::from(secondary.tiles))));
+            window.set_secondary_sketch_paths(ModelRc::from(Rc::new(VecModel::from(
+                secondary.sketch_paths,
+            ))));
+            window.set_secondary_sketch_texts(ModelRc::from(Rc::new(VecModel::from(
+                secondary.sketch_texts,
+            ))));
+            window.set_secondary_live_paths(ModelRc::from(Rc::new(VecModel::from(
+                secondary.live_paths,
+            ))));
         } else {
             window.set_secondary_has_doc(false);
             window.set_secondary_content_height(0.0);
             window.set_secondary_scroll_y(0.0);
             window.set_secondary_pages(ModelRc::from(Rc::new(VecModel::default())));
             window.set_secondary_tiles(ModelRc::from(Rc::new(VecModel::default())));
+            window.set_secondary_sketch_paths(ModelRc::from(Rc::new(VecModel::default())));
+            window.set_secondary_sketch_texts(ModelRc::from(Rc::new(VecModel::default())));
+            window.set_secondary_live_paths(ModelRc::from(Rc::new(VecModel::default())));
         }
 
         self.sync_active_tab_panel(window);
@@ -325,6 +550,19 @@ impl AppController {
         });
     }
 
+    fn radial_menu_canvas_coords(&self) -> (f32, f32) {
+        let mut x = self.stylus.radial_menu.center_x_px;
+        let mut y = self.stylus.radial_menu.center_y_px;
+        if self.workspace.split.enabled && self.radial_pane == PaneId::Secondary {
+            let (pw, ph) = self.pane_viewports[0];
+            match self.workspace.split.orientation {
+                kite_core_types::SplitOrientation::Horizontal => x += pw + 5.0,
+                kite_core_types::SplitOrientation::Vertical | _ => y += ph + 5.0,
+            }
+        }
+        (x, y)
+    }
+
     fn sync_active_tab_panel(&self, window: &MainWindow) {
         if let Some(active) = self
             .workspace
@@ -334,6 +572,8 @@ impl AppController {
             window.set_current_page(u32_to_i32_saturating(active.current_page + 1));
             window.set_page_count(u32_to_i32_saturating(active.page_count));
             window.set_zoom_label(SharedString::from(format_zoom_label(active)));
+            window.set_can_undo(active.undo_redo.can_undo());
+            window.set_can_redo(active.undo_redo.can_redo());
             window.set_reading_mode(match active.reading_mode {
                 ReadingMode::Continuous => 0,
                 ReadingMode::SinglePage => 1,
@@ -352,6 +592,8 @@ impl AppController {
             window.set_current_page(0);
             window.set_page_count(0);
             window.set_zoom_label(SharedString::from("100%"));
+            window.set_can_undo(false);
+            window.set_can_redo(false);
             window.set_outline_items(ModelRc::from(Rc::new(VecModel::default())));
         }
 
@@ -947,7 +1189,196 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
                 ctrl.lasso_active = !ctrl.lasso_active;
+                if ctrl.lasso_active {
+                    ctrl.stylus.set_active_tool(SketchTool::Lasso);
+                } else if ctrl.stylus.active_tool == SketchTool::Lasso {
+                    ctrl.stylus.set_active_tool(SketchTool::Browse);
+                }
             }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_save_pdf(move || {
+            save_active_tab_pdf(&ctrl_rc);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_select_tool(move |tool_id| {
+            if let Some(tool) = SketchTool::from_index(tool_id) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.stylus.set_active_tool(tool);
+                ctrl.lasso_active = tool == SketchTool::Lasso;
+                if tool != SketchTool::Text {
+                    ctrl.pending_text = None;
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_select_color(move |color_idx| {
+            if let Ok(idx) = usize::try_from(color_idx) {
+                ctrl_rc.borrow_mut().stroke_color_idx = idx % SKETCH_COLORS.len();
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_cycle_fill_style(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.fill_style_idx = (ctrl.fill_style_idx + 1) % 4;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_cycle_stroke_width(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.stroke_width_idx = (ctrl.stroke_width_idx + 1) % SKETCH_STROKE_WIDTHS_PT.len();
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_reroll_seed(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.sketch_seed = ctrl.sketch_seed.wrapping_add(1).max(1);
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_undo(move || {
+            undo_active_tab(&ctrl_rc);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_redo(move || {
+            redo_active_tab(&ctrl_rc);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_radial_select_tool(move |tool_id| {
+            if let Some(tool) = SketchTool::from_index(tool_id) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.stylus.set_active_tool(tool);
+                ctrl.stylus.close_radial_menu();
+                ctrl.lasso_active = tool == SketchTool::Lasso;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_radial_dismiss(move || {
+            ctrl_rc.borrow_mut().stylus.close_radial_menu();
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_pointer_input(move |pane_id, event, x_px, y_px| {
+            let _ =
+                handle_slint_pointer_event(&ctrl_rc, index_to_pane(pane_id), &event, x_px, y_px);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_pointer_moved(move |pane_id, x_px, y_px, pressed| {
+            let state = if pressed {
+                MoveButtonState::Pressed
+            } else {
+                MoveButtonState::Hovering
+            };
+            if handle_slint_pointer_move(&ctrl_rc, index_to_pane(pane_id), x_px, y_px, state) {
+                if let Some(win) = weak.upgrade() {
+                    ctrl_rc.borrow_mut().sync_ui(&win);
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_commit_text_annotation(move |pane_id, text| {
+            commit_pending_text(&ctrl_rc, index_to_pane(pane_id), text.as_str());
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_cancel_text_annotation(move || {
+            ctrl_rc.borrow_mut().pending_text = None;
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
             }
@@ -1283,6 +1714,415 @@ fn u32_to_i32_saturating(val: u32) -> i32 {
 
 fn u64_to_i32_saturating(val: u64) -> i32 {
     i32::try_from(val).unwrap_or(i32::MAX)
+}
+
+fn usize_to_i32_saturating(val: usize) -> i32 {
+    i32::try_from(val).unwrap_or(i32::MAX)
+}
+
+fn rgba8_to_slint_color(c: Rgba8) -> Color {
+    Color::from_argb_u8(c.a, c.r, c.g, c.b)
+}
+
+fn bridge_path_to_ui(p: &crate::sketch_bridge::UiSketchPath) -> UiSketchPath {
+    UiSketchPath {
+        commands: SharedString::from(p.path_data.as_str()),
+        stroke_color: rgba8_to_slint_color(p.stroke_color),
+        stroke_width: p.stroke_width_px,
+        has_stroke: p.stroke_width_px > 0.0 && p.stroke_color.a > 0,
+        fill_color: p
+            .fill_color
+            .map_or_else(|| Color::from_argb_u8(0, 0, 0, 0), rgba8_to_slint_color),
+        has_fill: p.fill_color.is_some_and(|c| c.a > 0),
+    }
+}
+
+fn bridge_text_to_ui(t: &crate::sketch_bridge::UiSketchText) -> UiSketchText {
+    UiSketchText {
+        text: SharedString::from(t.text.as_str()),
+        x: t.x_px,
+        y: t.y_px,
+        width: t.width_px,
+        height: t.height_px,
+        font_size: t.font_size_px,
+        hand_lettered: t.font_family == SketchFontFamily::HandLettered,
+        color: rgba8_to_slint_color(t.color),
+    }
+}
+
+fn save_active_tab_pdf(ctrl_rc: &Rc<RefCell<AppController>>) {
+    let snapshot = {
+        let ctrl = ctrl_rc.borrow();
+        let pane = ctrl.workspace.split.active_pane;
+        ctrl.workspace.tab_for_pane(pane).cloned()
+    };
+    let Some(tab) = snapshot else {
+        return;
+    };
+    let default_name = tab
+        .path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or(tab.title.as_str());
+    let Some(output_path) = pick_save_pdf(default_name) else {
+        return;
+    };
+
+    let res = save_tab_annotations_to_path(
+        tab.path.as_deref(),
+        tab.source_bytes.as_deref(),
+        &output_path,
+        &tab.annotations,
+    );
+    let mut ctrl = ctrl_rc.borrow_mut();
+    match res {
+        Ok(()) => {
+            if let Some(t) = ctrl
+                .workspace
+                .tabs
+                .iter_mut()
+                .find(|t| t.tab_id == tab.tab_id)
+            {
+                t.path = Some(output_path.clone());
+                t.dirty = false;
+            }
+            let file_label = output_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("PDF");
+            ctrl.status_banner = format!("Saved annotations to {file_label}");
+        }
+        Err(err) => {
+            ctrl.status_banner = format!("Save failed: {err}");
+        }
+    }
+}
+
+fn undo_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let pane = ctrl.workspace.split.active_pane;
+    let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) else {
+        return;
+    };
+    if tab.undo_redo.undo(&mut tab.annotations) {
+        tab.dirty = true;
+        ctrl.status_banner.clear();
+    }
+}
+
+fn redo_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let pane = ctrl.workspace.split.active_pane;
+    let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) else {
+        return;
+    };
+    if tab.undo_redo.redo(&mut tab.annotations) {
+        tab.dirty = true;
+        ctrl.status_banner.clear();
+    }
+}
+
+fn classify_slint_pointer_kind(event: &PointerEvent) -> PointerKind {
+    if event.touch_finger_id > 0 {
+        return PointerKind::Touch;
+    }
+    match event.button {
+        PointerEventButton::Right | PointerEventButton::Other => PointerKind::PenBarrel,
+        PointerEventButton::Back => PointerKind::PenEraser,
+        _ => PointerKind::Mouse,
+    }
+}
+
+fn handle_slint_pointer_event(
+    ctrl_rc: &Rc<RefCell<AppController>>,
+    pane: PaneId,
+    event: &PointerEvent,
+    x_px: f32,
+    y_px: f32,
+) -> bool {
+    let phase = match event.kind {
+        PointerEventKind::Down => PointerPhase::Down,
+        PointerEventKind::Up => PointerPhase::Up,
+        PointerEventKind::Cancel => PointerPhase::Cancel,
+        // `on_pointer_moved` handles continuous motion/hover samples cleanly.
+        PointerEventKind::Move | _ => return false,
+    };
+
+    let kind = classify_slint_pointer_kind(event);
+    let mut ctrl = ctrl_rc.borrow_mut();
+    ctrl.last_pointer_kind = kind;
+    ctrl.active_pointer_pane = pane;
+
+    if phase == PointerPhase::Down && kind == PointerKind::PenBarrel {
+        ctrl.radial_pane = pane;
+    }
+
+    dispatch_pointer_sample(&mut ctrl, pane, kind, phase, x_px, y_px)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveButtonState {
+    Pressed,
+    Hovering,
+}
+
+fn handle_slint_pointer_move(
+    ctrl_rc: &Rc<RefCell<AppController>>,
+    pane: PaneId,
+    x_px: f32,
+    y_px: f32,
+    state: MoveButtonState,
+) -> bool {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    if state == MoveButtonState::Hovering {
+        if ctrl.stylus.radial_menu.open {
+            ctrl.active_pointer_pane = pane;
+            let _ = dispatch_pointer_sample(
+                &mut ctrl,
+                pane,
+                PointerKind::Mouse,
+                PointerPhase::Hover,
+                x_px,
+                y_px,
+            );
+            return true;
+        }
+        return false;
+    }
+
+    let kind = ctrl.last_pointer_kind;
+    ctrl.active_pointer_pane = pane;
+    let _ = dispatch_pointer_sample(&mut ctrl, pane, kind, PointerPhase::Move, x_px, y_px);
+    true
+}
+
+fn dispatch_pointer_sample(
+    ctrl: &mut AppController,
+    pane: PaneId,
+    kind: PointerKind,
+    phase: PointerPhase,
+    x_px: f32,
+    y_px: f32,
+) -> bool {
+    let pane_idx = pane_to_index(pane);
+    let ts = ctrl.timestamp_ms();
+    let Some(tab_meta) = ctrl.workspace.tab_for_pane(pane).map(|t| {
+        (
+            t.tab_id,
+            t.scroll_y_px,
+            t.rotation_steps_cw,
+            t.annotations.clone(),
+        )
+    }) else {
+        return false;
+    };
+    let (tab_id, scroll_y_px, rotation_steps_cw, initial_doc) = tab_meta;
+    let mapped = viewport_px_to_page_pt(
+        &ctrl.pane_layouts[pane_idx],
+        scroll_y_px,
+        rotation_steps_cw,
+        x_px,
+        y_px,
+    );
+
+    if phase == PointerPhase::Down
+        && (kind == PointerKind::PenEraser || ctrl.stylus.active_tool == SketchTool::Eraser)
+    {
+        ctrl.pre_erase_snapshot = Some((tab_id, initial_doc));
+    }
+
+    let sample = PointerSample {
+        kind,
+        phase,
+        viewport_x_px: x_px,
+        viewport_y_px: y_px,
+        page_index: mapped.map(|(pg, _)| pg),
+        page_pt: mapped.map(|(_, pt)| pt),
+        pressure: if kind == PointerKind::PenNib {
+            0.72
+        } else {
+            0.65
+        },
+        timestamp_ms: ts,
+    };
+
+    let style = ctrl.current_sketch_style();
+    let eraser_radius_pt = (style.stroke_width_pt * 4.5).max(8.0);
+    let action = {
+        let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) else {
+            return false;
+        };
+        ctrl.stylus
+            .handle_pointer(sample, &mut tab.annotations, eraser_radius_pt)
+    };
+
+    let focus_text = apply_stylus_action(ctrl, pane, tab_id, &style, action);
+
+    if phase == PointerPhase::Up || phase == PointerPhase::Cancel {
+        ctrl.pre_erase_snapshot = None;
+    }
+
+    focus_text
+}
+
+fn apply_stylus_action(
+    ctrl: &mut AppController,
+    pane: PaneId,
+    tab_id: TabId,
+    style: &SketchStyle,
+    action: StylusAction,
+) -> bool {
+    let pane_idx = pane_to_index(pane);
+    let seed = ctrl.sketch_seed;
+    let next_id = ctrl.next_element_id;
+
+    match action {
+        StylusAction::TouchPan { dy_px, .. } => {
+            let max_scroll =
+                (ctrl.pane_content_heights[pane_idx] - ctrl.pane_viewports[pane_idx].1).max(0.0);
+            if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                tab.scroll_y_px = (tab.scroll_y_px - dy_px).clamp(0.0, max_scroll);
+            }
+        }
+        StylusAction::TouchPinchZoom { scale_factor, .. } => {
+            let (vp_w, vp_h) = ctrl.pane_viewports[pane_idx];
+            if let Some(curr) = ctrl
+                .workspace
+                .tab_for_pane(pane)
+                .map(|t| t.effective_zoom_pct)
+            {
+                let scaled = (f32::from(curr) * scale_factor).round();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped to MIN_ZOOM_PCT..=MAX_ZOOM_PCT"
+                )]
+                let next_pct =
+                    scaled.clamp(f32::from(MIN_ZOOM_PCT), f32::from(MAX_ZOOM_PCT)) as u16;
+                ctrl.workspace
+                    .set_pane_zoom(pane, ZoomMode::CustomPct(next_pct), vp_w, vp_h);
+            }
+        }
+        StylusAction::InkStrokeCommitted {
+            page_index,
+            samples,
+        } => {
+            commit_sketch_element(
+                ctrl,
+                pane,
+                SketchElement {
+                    id: next_id,
+                    page_index,
+                    seed,
+                    kind: SketchKind::Ink { samples },
+                    style: style.clone(),
+                },
+            );
+        }
+        StylusAction::ShapeCommitted {
+            tool,
+            page_index,
+            start_pt,
+            end_pt,
+        } => {
+            if let Some(element) =
+                build_shape_element(next_id, page_index, seed, tool, start_pt, end_pt, style)
+            {
+                commit_sketch_element(ctrl, pane, element);
+            }
+        }
+        StylusAction::TextPlacementRequested {
+            page_index,
+            anchor_pt,
+            viewport_x_px,
+            viewport_y_px,
+        } => {
+            ctrl.pending_text = Some(PendingTextAnnotation {
+                pane,
+                page_index,
+                anchor_pt,
+                viewport_x_px,
+                viewport_y_px,
+            });
+            return true;
+        }
+        StylusAction::Erased { erased_count, .. } => {
+            if erased_count > 0 {
+                if let Some((snap_tab_id, pre_doc)) = ctrl.pre_erase_snapshot.take() {
+                    if snap_tab_id == tab_id {
+                        if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                            tab.undo_redo.push_snapshot(&pre_doc);
+                        }
+                    }
+                }
+                if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                    tab.dirty = true;
+                }
+            }
+        }
+        StylusAction::RadialMenuUpdated(state) => {
+            ctrl.lasso_active = state.active_tool == SketchTool::Lasso && !state.open;
+        }
+        StylusAction::None
+        | StylusAction::SuppressedPalmTouch
+        | StylusAction::InkStrokeUpdated { .. }
+        | StylusAction::ShapePreviewUpdated { .. }
+        | StylusAction::LassoCompleted { .. } => {}
+    }
+
+    false
+}
+
+fn commit_sketch_element(ctrl: &mut AppController, pane: PaneId, element: SketchElement) {
+    if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+        tab.undo_redo.push_snapshot(&tab.annotations);
+        tab.annotations.add_element(element);
+        tab.dirty = true;
+    }
+    ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
+}
+
+fn commit_pending_text(ctrl_rc: &Rc<RefCell<AppController>>, pane: PaneId, raw_text: &str) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let Some(pending) = ctrl.pending_text.take() else {
+        return;
+    };
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let target_pane = pending.pane;
+    let _ = pane;
+    let style = ctrl.current_sketch_style();
+    let seed = ctrl.sketch_seed;
+    let next_id = ctrl.next_element_id;
+    let char_count = u16::try_from(trimmed.chars().count().min(200)).unwrap_or(200);
+    let est_width = (f32::from(char_count) * 9.5).clamp(96.0, 320.0);
+    let bounds = PageRectPt {
+        left: pending.anchor_pt.x,
+        top: pending.anchor_pt.y,
+        right: pending.anchor_pt.x + est_width,
+        bottom: pending.anchor_pt.y + 44.0,
+    };
+
+    if let Some(tab) = ctrl.workspace.tab_for_pane_mut(target_pane) {
+        tab.undo_redo.push_snapshot(&tab.annotations);
+        tab.annotations.add_element(SketchElement {
+            id: next_id,
+            page_index: pending.page_index,
+            seed,
+            kind: SketchKind::FreeText {
+                bounds,
+                text: trimmed.to_owned(),
+                font: SketchFontFamily::HandLettered,
+                font_size_pt: 14.0,
+            },
+            style,
+        });
+        tab.dirty = true;
+    }
+    ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
 }
 
 fn default_session_path() -> Option<PathBuf> {

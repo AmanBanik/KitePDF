@@ -319,6 +319,87 @@ pub struct PinSnippetSpec {
     pub opacity: f32,
 }
 
+/// Two-dimensional point in top-down PDF page points (`(0, 0)` at top-left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point2D {
+    /// Horizontal coordinate in points.
+    pub x: f32,
+    /// Vertical coordinate in points.
+    pub y: f32,
+}
+
+/// Unpremultiplied 8-bit RGBA color value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rgba8 {
+    /// Red channel (`0..=255`).
+    pub r: u8,
+    /// Green channel (`0..=255`).
+    pub g: u8,
+    /// Blue channel (`0..=255`).
+    pub b: u8,
+    /// Alpha channel (`0..=255`).
+    pub a: u8,
+}
+
+impl Rgba8 {
+    /// Constructs an RGBA color from components.
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Returns normalized floating-point RGBA channels in `0.0..=1.0`.
+    pub fn to_f32_array(self) -> [f32; 4] {
+        [
+            f32::from(self.r) / 255.0,
+            f32::from(self.g) / 255.0,
+            f32::from(self.b) / 255.0,
+            f32::from(self.a) / 255.0,
+        ]
+    }
+}
+
+/// Hardware pointer source for 2-in-1 touch/stylus separation and palm rejection.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PointerKind {
+    /// Standard mouse pointer.
+    #[default]
+    Mouse,
+    /// Finger touch contact (kinetic pan / pinch-zoom when stylus is inactive).
+    Touch,
+    /// Active stylus nib (immediate low-latency ink / shape drawing).
+    PenNib,
+    /// Active stylus barrel button (contextual radial pie menu trigger).
+    PenBarrel,
+    /// Inverted stylus tail eraser (deletes intersecting strokes).
+    PenEraser,
+}
+
+/// Active interactive tool selected in the Sketch-Vector toolbar or radial pie menu.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SketchTool {
+    /// Navigation, scroll, and Exam-Mode Pin Lasso (non-annotating mode).
+    #[default]
+    Pan,
+    /// Pressure-sensitive freehand ink.
+    Ink,
+    /// Single- or double-headed sketchy arrow.
+    Arrow,
+    /// Sketchy rectangle or rounded box.
+    Box,
+    /// Sketchy diamond.
+    Diamond,
+    /// Sketchy ellipse.
+    Ellipse,
+    /// Hand-lettered or `Roboto` text callout.
+    Text,
+    /// Region lasso (Exam-Mode Pin Snippet or future selection OCR).
+    Lasso,
+    /// Stroke eraser.
+    Eraser,
+}
+
 /// Typed errors returned across `KitePDF`'s core engine and tile cache boundaries.
 #[non_exhaustive]
 #[derive(Debug, Error)]

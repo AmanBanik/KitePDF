@@ -1,0 +1,152 @@
+import { KiteTheme } from "theme.slint";
+
+struct RadialSliceItem {
+    tool-id: int,
+    short-code: string,
+    label: string,
+    angle: angle,
+}
+
+export component RadialPieMenu inherits Rectangle {
+    in property <bool> open: false;
+    in property <length> center-x: 0px;
+    in property <length> center-y: 0px;
+    in property <int> active-tool: 1;
+
+    callback select-tool(int);
+    callback dismiss();
+
+    property <length> menu-size: 216px;
+    property <length> half-size: 108px;
+    property <length> ring-radius: 70px;
+    property <[RadialSliceItem]> slices: [
+        { tool-id: 1, short-code: "~",   label: "Ink",     angle: -90deg },
+        { tool-id: 2, short-code: "->",  label: "Arrow",   angle: -45deg },
+        { tool-id: 3, short-code: "[]",  label: "Box",     angle: 0deg },
+        { tool-id: 4, short-code: "<>",  label: "Diamond", angle: 45deg },
+        { tool-id: 5, short-code: "()",  label: "Ellipse", angle: 90deg },
+        { tool-id: 6, short-code: "Aa",  label: "Text",    angle: 135deg },
+        { tool-id: 7, short-code: "[]+", label: "Lasso",   angle: 180deg },
+        { tool-id: 8, short-code: "Del", label: "Eraser",  angle: 225deg },
+    ];
+
+    visible: root.open;
+    background: transparent;
+
+    // Click-outside scrim to dismiss the radial menu cleanly
+    if (root.open): TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.dismiss(); }
+    }
+
+    if (root.open): Rectangle {
+        x: clamp(root.center-x - root.half-size, 12px, max(12px, root.width - root.menu-size - 12px));
+        y: clamp(root.center-y - root.half-size, 12px, max(12px, root.height - root.menu-size - 12px));
+        width: root.menu-size;
+        height: root.menu-size;
+        border-radius: root.half-size;
+        background: KiteTheme.elevated-bg;
+        border-width: 1px;
+        border-color: KiteTheme.hairline-strong;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: KiteTheme.paper-shadow;
+
+        // Absorb pointer presses inside the circular disc so scrim does not dismiss
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        // Crisp 8-sector hairline radial spokes
+        Path {
+            x: 0px;
+            y: 0px;
+            width: root.menu-size;
+            height: root.menu-size;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 216;
+            viewbox-height: 216;
+            fit: ImageFit.fill;
+            stroke: KiteTheme.hairline;
+            stroke-width: 1px;
+            commands: "M 108 108 L 70.6 17.6 M 108 108 L 145.4 17.6 M 108 108 L 198.4 70.6 M 108 108 L 198.4 145.4 M 108 108 L 145.4 198.4 M 108 108 L 70.6 198.4 M 108 108 L 17.6 145.4 M 108 108 L 17.6 70.6";
+        }
+
+        // 8 radial tool slices
+        for slice in root.slices: Rectangle {
+            property <bool> is-selected: root.active-tool == slice.tool-id;
+
+            width: 48px;
+            height: 36px;
+            x: root.half-size + root.ring-radius * cos(slice.angle) - self.width / 2;
+            y: root.half-size + root.ring-radius * sin(slice.angle) - self.height / 2;
+            border-radius: 10px;
+            background: is-selected
+                ? KiteTheme.accent-soft
+                : (slice-touch.has-hover ? KiteTheme.hover-bg : transparent);
+            border-width: is-selected ? 1px : 0px;
+            border-color: is-selected ? KiteTheme.accent : transparent;
+
+            animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+
+                Text {
+                    text: slice.short-code;
+                    color: is-selected ? KiteTheme.accent : KiteTheme.text-primary;
+                    font-family: KiteTheme.font-mono;
+                    font-size: 10px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: slice.label;
+                    color: is-selected ? KiteTheme.accent : KiteTheme.text-secondary;
+                    font-family: KiteTheme.font-sans;
+                    font-size: 9px;
+                    font-weight: is-selected ? 600 : 500;
+                    horizontal-alignment: center;
+                }
+            }
+
+            slice-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select-tool(slice.tool-id); }
+            }
+        }
+
+        // Inner hub (shows Pan/Browse toggle or dismiss)
+        Rectangle {
+            x: root.half-size - 24px;
+            y: root.half-size - 24px;
+            width: 48px;
+            height: 48px;
+            border-radius: 24px;
+            background: hub-touch.has-hover ? KiteTheme.hover-bg : KiteTheme.chrome-bg;
+            border-width: 1px;
+            border-color: root.active-tool == 0 ? KiteTheme.accent : KiteTheme.hairline-strong;
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "Pan";
+                    color: root.active-tool == 0 ? KiteTheme.accent : KiteTheme.text-secondary;
+                    font-family: KiteTheme.font-sans;
+                    font-size: 10px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+            }
+
+            hub-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select-tool(0); }
+            }
+        }
+    }
+}

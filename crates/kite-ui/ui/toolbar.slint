@@ -4,21 +4,23 @@ component PillButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
     in property <bool> mono: false;
-    in property <length> min-w: 28px;
+    in property <bool> enabled: true;
+    in property <length> min-w: 26px;
     callback clicked();
 
-    height: 28px;
+    height: 26px;
     min-width: root.min-w;
     border-radius: KiteTheme.radius-sm;
-    background: root.active ? KiteTheme.accent-soft : (touch.has-hover ? KiteTheme.hover-bg : transparent);
+    background: root.active ? KiteTheme.accent-soft : (touch.has-hover && root.enabled ? KiteTheme.hover-bg : transparent);
     border-width: root.active ? 1px : 0px;
     border-color: root.active ? KiteTheme.accent : transparent;
+    opacity: root.enabled ? 1.0 : 0.42;
 
     animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
+        padding-left: 7px;
+        padding-right: 7px;
         alignment: center;
 
         Text {
@@ -32,6 +34,37 @@ component PillButton inherits Rectangle {
     }
 
     touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+component ColorDot inherits Rectangle {
+    in property <color> swatch;
+    in property <bool> active: false;
+    callback clicked();
+
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    border-width: root.active ? 2px : 1px;
+    border-color: root.active ? KiteTheme.accent : KiteTheme.hairline-strong;
+    background: transparent;
+
+    Rectangle {
+        x: 3px;
+        y: 3px;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.swatch;
+    }
+
+    TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -41,7 +74,7 @@ component HairlineDivider inherits VerticalLayout {
     alignment: center;
     Rectangle {
         width: 1px;
-        height: 20px;
+        height: 18px;
         background: KiteTheme.hairline-strong;
     }
 }
@@ -56,6 +89,15 @@ export component FloatingToolbar inherits Rectangle {
     in property <bool> lasso-active: false;
     in property <bool> zen-mode: false;
     in property <bool> dark-mode: true;
+
+    // Sketch-Vector toolbar state
+    in property <int> active-tool: 0;
+    in property <int> stroke-color-idx: 0;
+    in property <int> fill-style: 0;
+    in property <int> stroke-width-idx: 1;
+    in property <int> sketch-seed: 1;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
 
     callback prev-page();
     callback next-page();
@@ -72,8 +114,18 @@ export component FloatingToolbar inherits Rectangle {
     callback toggle-theme();
     callback toggle-zen();
 
-    height: root.visible-bar ? KiteTheme.toolbar-height : 0px;
-    width: pill-row.preferred-width;
+    // Sketch-Vector & Save callbacks
+    callback select-tool(int);
+    callback select-color(int);
+    callback cycle-fill-style();
+    callback cycle-stroke-width();
+    callback reroll-seed();
+    callback undo();
+    callback redo();
+    callback save-pdf();
+
+    height: root.visible-bar ? 74px : 0px;
+    width: max(sketch-row.preferred-width, reader-row.preferred-width) + 20px;
     border-radius: KiteTheme.radius-lg;
     background: KiteTheme.elevated-bg;
     border-width: root.visible-bar ? 1px : 0px;
@@ -84,191 +136,343 @@ export component FloatingToolbar inherits Rectangle {
     animate height { duration: KiteTheme.anim-fast; easing: ease-out; }
     animate opacity { duration: KiteTheme.anim-fast; easing: ease-out; }
 
-    pill-row := HorizontalLayout {
+    VerticalLayout {
+        padding-top: 5px;
+        padding-bottom: 5px;
         padding-left: 10px;
         padding-right: 10px;
         spacing: 4px;
         alignment: center;
 
-        // Page navigation
-        VerticalLayout {
+        // Top row: Sketch-Vector studio tools, style pills, undo/redo, and portable PDF save
+        sketch-row := HorizontalLayout {
+            spacing: 4px;
             alignment: center;
-            PillButton {
-                label: "‹";
-                min-w: 24px;
-                clicked => { root.prev-page(); }
-            }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                height: 26px;
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Pan";
+                    active: root.active-tool == 0 && !root.lasso-active;
+                    clicked => { root.select-tool(0); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Ink";
+                    active: root.active-tool == 1;
+                    clicked => { root.select-tool(1); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Arrow";
+                    active: root.active-tool == 2;
+                    clicked => { root.select-tool(2); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Box";
+                    active: root.active-tool == 3;
+                    clicked => { root.select-tool(3); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Diam";
+                    active: root.active-tool == 4;
+                    clicked => { root.select-tool(4); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Oval";
+                    active: root.active-tool == 5;
+                    clicked => { root.select-tool(5); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Text";
+                    active: root.active-tool == 6;
+                    clicked => { root.select-tool(6); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Erase";
+                    active: root.active-tool == 8;
+                    clicked => { root.select-tool(8); }
+                }
+            }
+
+            HairlineDivider {}
+
+            // Color swatches
+            VerticalLayout {
+                alignment: center;
                 HorizontalLayout {
-                    padding-left: 4px;
-                    padding-right: 4px;
-                    Text {
-                        text: root.page-count > 0 ? (root.current-page + " / " + root.page-count) : "0 / 0";
-                        color: KiteTheme.text-primary;
-                        font-family: KiteTheme.font-mono;
-                        font-size: 11px;
-                        font-weight: 500;
-                        vertical-alignment: center;
-                    }
+                    spacing: 3px;
+                    ColorDot { swatch: #1e293b; active: root.stroke-color-idx == 0; clicked => { root.select-color(0); } }
+                    ColorDot { swatch: #0a84ff; active: root.stroke-color-idx == 1; clicked => { root.select-color(1); } }
+                    ColorDot { swatch: #ef4444; active: root.stroke-color-idx == 2; clicked => { root.select-color(2); } }
+                    ColorDot { swatch: #10b981; active: root.stroke-color-idx == 3; clicked => { root.select-color(3); } }
+                    ColorDot { swatch: #f59e0b; active: root.stroke-color-idx == 4; clicked => { root.select-color(4); } }
+                }
+            }
+
+            HairlineDivider {}
+
+            // Fill style, stroke width, and deterministic seed pills
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.fill-style == 0 ? "Fill:None" : (root.fill-style == 1 ? "Fill:Solid" : (root.fill-style == 2 ? "Fill:Hatch" : "Fill:Cross"));
+                    min-w: 66px;
+                    clicked => { root.cycle-fill-style(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.stroke-width-idx == 0 ? "1.5pt" : (root.stroke-width-idx == 1 ? "2.5pt" : "4.5pt");
+                    mono: true;
+                    min-w: 44px;
+                    clicked => { root.cycle-stroke-width(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Seed#" + root.sketch-seed;
+                    mono: true;
+                    min-w: 52px;
+                    clicked => { root.reroll-seed(); }
+                }
+            }
+
+            HairlineDivider {}
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Undo";
+                    enabled: root.can-undo;
+                    clicked => { root.undo(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Redo";
+                    enabled: root.can-redo;
+                    clicked => { root.redo(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Save";
+                    active: true;
+                    clicked => { root.save-pdf(); }
                 }
             }
         }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "›";
-                min-w: 24px;
-                clicked => { root.next-page(); }
-            }
+        // Subtle 1px horizontal divider separating Sketch-Vector controls from Reader controls
+        Rectangle {
+            height: 1px;
+            background: KiteTheme.hairline;
         }
 
-        HairlineDivider {}
-
-        // Zoom controls
-        VerticalLayout {
+        // Bottom row: Page navigation, Zoom, Reading mode, Render preset, Pin Lasso, Print, Zen
+        reader-row := HorizontalLayout {
+            spacing: 4px;
             alignment: center;
-            PillButton {
-                label: "−";
-                min-w: 24px;
-                clicked => { root.zoom-out(); }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "‹";
+                    min-w: 22px;
+                    clicked => { root.prev-page(); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: root.zoom-label;
-                mono: true;
-                min-w: 52px;
-                clicked => { root.zoom-reset(); }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 24px;
+                    HorizontalLayout {
+                        padding-left: 4px;
+                        padding-right: 4px;
+                        Text {
+                            text: root.page-count > 0 ? (root.current-page + " / " + root.page-count) : "0 / 0";
+                            color: KiteTheme.text-primary;
+                            font-family: KiteTheme.font-mono;
+                            font-size: 11px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "+";
-                min-w: 24px;
-                clicked => { root.zoom-in(); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "›";
+                    min-w: 22px;
+                    clicked => { root.next-page(); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Fit W";
-                clicked => { root.zoom-fit-width(); }
+            HairlineDivider {}
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "−";
+                    min-w: 22px;
+                    clicked => { root.zoom-out(); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Fit P";
-                clicked => { root.zoom-fit-page(); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.zoom-label;
+                    mono: true;
+                    min-w: 50px;
+                    clicked => { root.zoom-reset(); }
+                }
             }
-        }
 
-        HairlineDivider {}
-
-        // Reading modes: Continuous | Single | Spread
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Cont";
-                active: root.reading-mode == 0;
-                clicked => { root.set-reading-mode(0); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "+";
+                    min-w: 22px;
+                    clicked => { root.zoom-in(); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Single";
-                active: root.reading-mode == 1;
-                clicked => { root.set-reading-mode(1); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Fit W";
+                    clicked => { root.zoom-fit-width(); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Spread";
-                active: root.reading-mode == 2;
-                clicked => { root.set-reading-mode(2); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Fit P";
+                    clicked => { root.zoom-fit-page(); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "90°";
-                clicked => { root.rotate-cw(); }
+            HairlineDivider {}
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Cont";
+                    active: root.reading-mode == 0;
+                    clicked => { root.set-reading-mode(0); }
+                }
             }
-        }
 
-        HairlineDivider {}
-
-        // Render preset: Typed | Slides | Scanned
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Typed";
-                active: root.preset == 0;
-                clicked => { root.set-preset(0); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Single";
+                    active: root.reading-mode == 1;
+                    clicked => { root.set-reading-mode(1); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Slides";
-                active: root.preset == 1;
-                clicked => { root.set-preset(1); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Spread";
+                    active: root.reading-mode == 2;
+                    clicked => { root.set-reading-mode(2); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Scanned";
-                active: root.preset == 2;
-                clicked => { root.set-preset(2); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "90°";
+                    clicked => { root.rotate-cw(); }
+                }
             }
-        }
 
-        HairlineDivider {}
+            HairlineDivider {}
 
-        // Exam-Mode Pin Lasso, Print, Zen
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: root.lasso-active ? "Lasso On" : "Pin Lasso";
-                active: root.lasso-active;
-                clicked => { root.toggle-lasso(); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Typed";
+                    active: root.preset == 0;
+                    clicked => { root.set-preset(0); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Print";
-                clicked => { root.print-doc(); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Slides";
+                    active: root.preset == 1;
+                    clicked => { root.set-preset(1); }
+                }
             }
-        }
 
-        VerticalLayout {
-            alignment: center;
-            PillButton {
-                label: "Zen";
-                active: root.zen-mode;
-                clicked => { root.toggle-zen(); }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Scanned";
+                    active: root.preset == 2;
+                    clicked => { root.set-preset(2); }
+                }
+            }
+
+            HairlineDivider {}
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.lasso-active || root.active-tool == 7 ? "Lasso On" : "Pin Lasso";
+                    active: root.lasso-active || root.active-tool == 7;
+                    clicked => { root.toggle-lasso(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Print";
+                    clicked => { root.print-doc(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Zen";
+                    active: root.zen-mode;
+                    clicked => { root.toggle-zen(); }
+                }
             }
         }
     }

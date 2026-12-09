@@ -4,6 +4,7 @@ members = [
     "crates/kite-core-types",
     "crates/kite-tile-cache",
     "crates/kite-pdf-engine",
+    "crates/kite-sketch",
     "crates/kite-ui",
 ]
 
@@ -16,6 +17,7 @@ repository = "https://github.com/AmanBanik/KitePDF"
 [workspace.dependencies]
 kite-core-types = { path = "crates/kite-core-types", version = "0.1.0" }
 kite-pdf-engine = { path = "crates/kite-pdf-engine", version = "0.1.0" }
+kite-sketch = { path = "crates/kite-sketch", version = "0.1.0" }
 kite-tile-cache = { path = "crates/kite-tile-cache", version = "0.1.0" }
 
 clap = { version = "4.6.10", features = ["derive"] }
@@ -27,11 +29,13 @@ lopdf = { version = "0.48.0", default-features = false }
 pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_8179", "image_025", "thread_safe"] }
 proptest = "1.12.0"
 rfd = "0.18.0"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+skrifa = "0.44.0"
 slint = { version = "1.19.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30", "backend-winit"] }
 slint-build = "1.19.1"
+subsetter = { version = "0.2.6", default-features = false }
 tar = "0.4.46"
 thiserror = "2.0.21"
 tracing = "0.1.44"

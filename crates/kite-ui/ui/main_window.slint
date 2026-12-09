@@ -4,6 +4,8 @@ import {
     UiPageCard,
     UiPinSnippet,
     UiSearchHit,
+    UiSketchPath,
+    UiSketchText,
     UiTab,
     UiTile,
 } from "theme.slint";
@@ -12,6 +14,7 @@ import { FloatingToolbar } from "toolbar.slint";
 import { Sidebar } from "sidebar.slint";
 import { SplitPane } from "split_pane.slint";
 import { PinSnippetOverlay } from "pin_snippet.slint";
+import { RadialPieMenu } from "radial_menu.slint";
 
 export {
     KiteTheme,
@@ -19,6 +22,8 @@ export {
     UiPageCard,
     UiPinSnippet,
     UiSearchHit,
+    UiSketchPath,
+    UiSketchText,
     UiTab,
     UiTile,
 }
@@ -53,17 +58,42 @@ export component MainWindow inherits Window {
     in property <bool> lasso-active: false;
     in property <string> status-banner: "";
 
+    // Sketch-Vector toolbar & radial pie menu state
+    in property <int> active-tool: 0;
+    in property <int> stroke-color-idx: 0;
+    in property <int> fill-style: 0;
+    in property <int> stroke-width-idx: 1;
+    in property <int> sketch-seed: 1;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <bool> radial-open: false;
+    in property <length> radial-center-x: 0px;
+    in property <length> radial-center-y: 0px;
+    in property <int> radial-active-tool: 1;
+
+    // Inline FreeText composer state
+    in property <bool> text-editor-open: false;
+    in property <length> text-editor-x: 0px;
+    in property <length> text-editor-y: 0px;
+    in-out property <string> text-editor-value: "";
+
     in property <bool> primary-has-doc: false;
     in property <length> primary-content-height: 0px;
     in-out property <length> primary-scroll-y: 0px;
     in property <[UiPageCard]> primary-pages;
     in property <[UiTile]> primary-tiles;
+    in property <[UiSketchPath]> primary-sketch-paths;
+    in property <[UiSketchText]> primary-sketch-texts;
+    in property <[UiSketchPath]> primary-live-paths;
 
     in property <bool> secondary-has-doc: false;
     in property <length> secondary-content-height: 0px;
     in-out property <length> secondary-scroll-y: 0px;
     in property <[UiPageCard]> secondary-pages;
     in property <[UiTile]> secondary-tiles;
+    in property <[UiSketchPath]> secondary-sketch-paths;
+    in property <[UiSketchText]> secondary-sketch-texts;
+    in property <[UiSketchPath]> secondary-live-paths;
 
     in property <[UiPinSnippet]> pins;
 
@@ -72,6 +102,7 @@ export component MainWindow inherits Window {
     callback close-tab(int);
     callback reorder-tab(int, int);
     callback open-pdf();
+    callback save-pdf();
     callback toggle-split();
     callback toggle-sidebar();
     callback toggle-theme();
@@ -93,6 +124,21 @@ export component MainWindow inherits Window {
     callback set-preset(int);
     callback toggle-lasso();
     callback print-doc();
+
+    // Sketch-Vector & 2-in-1 Stylus callbacks
+    callback select-tool(int);
+    callback select-color(int);
+    callback cycle-fill-style();
+    callback cycle-stroke-width();
+    callback reroll-seed();
+    callback undo();
+    callback redo();
+    callback radial-select-tool(int);
+    callback radial-dismiss();
+    callback pointer-input(int, PointerEvent, length, length);
+    callback pointer-moved(int, length, length, bool);
+    callback commit-text-annotation(int, string);
+    callback cancel-text-annotation();
 
     callback pane-focused(int);
     callback scroll-changed(int, length);
@@ -118,6 +164,22 @@ export component MainWindow inherits Window {
         KeyBinding {
             keys: @keys(Control + "o");
             activated => { root.open-pdf(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "s");
+            activated => { root.save-pdf(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "z");
+            activated => { root.undo(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + Shift + "z");
+            activated => { root.redo(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + "y");
+            activated => { root.redo(); }
         }
         KeyBinding {
             keys: @keys(Control + "b");
@@ -165,6 +227,14 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
+                if (root.radial-open) {
+                    root.radial-dismiss();
+                    return accept;
+                }
+                if (root.text-editor-open) {
+                    root.cancel-text-annotation();
+                    return accept;
+                }
                 if (root.lasso-active) {
                     root.toggle-lasso();
                     return accept;
@@ -217,12 +287,12 @@ export component MainWindow inherits Window {
                     close-sidebar => { root.toggle-sidebar(); }
                 }
 
-                // Canvas container holding SplitPane + Floating Toolbar + Exam-Mode Pin Overlay
+                // Canvas container holding SplitPane + Pin Overlay + Radial Menu + Floating Toolbar
                 canvas-area := Rectangle {
                     horizontal-stretch: 1;
                     clip: true;
 
-                    SplitPane {
+                    split-pane := SplitPane {
                         width: 100%;
                         height: 100%;
                         split-active: root.split-active;
@@ -230,24 +300,39 @@ export component MainWindow inherits Window {
                         split-ratio <=> root.split-ratio;
                         active-pane-id: root.active-pane-id;
                         lasso-active: root.lasso-active;
+                        active-tool: root.active-tool;
+                        text-editor-open: root.text-editor-open;
+                        text-editor-x: root.text-editor-x;
+                        text-editor-y: root.text-editor-y;
+                        text-editor-value <=> root.text-editor-value;
 
                         primary-has-doc: root.primary-has-doc;
                         primary-content-height: root.primary-content-height;
                         primary-scroll-y <=> root.primary-scroll-y;
                         primary-pages: root.primary-pages;
                         primary-tiles: root.primary-tiles;
+                        primary-sketch-paths: root.primary-sketch-paths;
+                        primary-sketch-texts: root.primary-sketch-texts;
+                        primary-live-paths: root.primary-live-paths;
 
                         secondary-has-doc: root.secondary-has-doc;
                         secondary-content-height: root.secondary-content-height;
                         secondary-scroll-y <=> root.secondary-scroll-y;
                         secondary-pages: root.secondary-pages;
                         secondary-tiles: root.secondary-tiles;
+                        secondary-sketch-paths: root.secondary-sketch-paths;
+                        secondary-sketch-texts: root.secondary-sketch-texts;
+                        secondary-live-paths: root.secondary-live-paths;
 
                         pane-focused(id) => { root.pane-focused(id); }
                         scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
                         viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
                         split-ratio-changed(r) => { root.split-ratio-changed(r); }
                         lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
+                        pointer-input(id, ev, x, y) => { root.pointer-input(id, ev, x, y); }
+                        pointer-moved(id, x, y, p) => { root.pointer-moved(id, x, y, p); }
+                        commit-text-annotation(id, txt) => { root.commit-text-annotation(id, txt); }
+                        cancel-text-annotation => { root.cancel-text-annotation(); }
                         open-pdf-requested => { root.open-pdf(); }
                         can-accept-drop(ev) => { root.can-accept-drop(ev) }
                         drop-received(ev) => { root.drop-received(ev) }
@@ -265,7 +350,20 @@ export component MainWindow inherits Window {
                         close-pin(id) => { root.close-pin(id); }
                     }
 
-                    // Subtle status notification pill (e.g. error/print/pin feedback)
+                    // Contextual 2-in-1 stylus / right-click radial pie menu
+                    RadialPieMenu {
+                        width: 100%;
+                        height: 100%;
+                        open: root.radial-open;
+                        center-x: root.radial-center-x;
+                        center-y: root.radial-center-y;
+                        active-tool: root.radial-active-tool;
+
+                        select-tool(t) => { root.radial-select-tool(t); }
+                        dismiss => { root.radial-dismiss(); }
+                    }
+
+                    // Subtle status notification pill (e.g. error/save/print/pin feedback)
                     if (root.status-banner != ""): Rectangle {
                         x: (parent.width - self.width) / 2;
                         y: 12px;
@@ -299,6 +397,13 @@ export component MainWindow inherits Window {
                         lasso-active: root.lasso-active;
                         zen-mode: root.zen-mode;
                         dark-mode: root.dark-mode;
+                        active-tool: root.active-tool;
+                        stroke-color-idx: root.stroke-color-idx;
+                        fill-style: root.fill-style;
+                        stroke-width-idx: root.stroke-width-idx;
+                        sketch-seed: root.sketch-seed;
+                        can-undo: root.can-undo;
+                        can-redo: root.can-redo;
 
                         prev-page => { root.prev-page(); }
                         next-page => { root.next-page(); }
@@ -314,6 +419,14 @@ export component MainWindow inherits Window {
                         print-doc => { root.print-doc(); }
                         toggle-theme => { root.toggle-theme(); }
                         toggle-zen => { root.toggle-zen(); }
+                        select-tool(t) => { root.select-tool(t); }
+                        select-color(c) => { root.select-color(c); }
+                        cycle-fill-style => { root.cycle-fill-style(); }
+                        cycle-stroke-width => { root.cycle-stroke-width(); }
+                        reroll-seed => { root.reroll-seed(); }
+                        undo => { root.undo(); }
+                        redo => { root.redo(); }
+                        save-pdf => { root.save-pdf(); }
                     }
                 }
             }

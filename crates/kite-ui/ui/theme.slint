@@ -1,6 +1,9 @@
 // KitePDF macOS-Inspired Minimalist & Vivid Design Tokens
 // Unified across Linux and Windows without relying on deprecated native styles.
 
+import "../../../assets/fonts/PatrickHand-Regular.ttf";
+import "../../../assets/fonts/Roboto-Regular.ttf";
+
 export struct UiTab {
     tab-id: int,
     title: string,
@@ -47,6 +50,26 @@ export struct UiPinSnippet {
     opacity: float,
 }
 
+export struct UiSketchPath {
+    commands: string,
+    stroke-color: color,
+    stroke-width: length,
+    has-stroke: bool,
+    fill-color: color,
+    has-fill: bool,
+}
+
+export struct UiSketchText {
+    text: string,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    font-size: length,
+    hand-lettered: bool,
+    color: color,
+}
+
 export global KiteTheme {
     in-out property <bool> dark-mode: true;
 
@@ -71,6 +94,7 @@ export global KiteTheme {
     out property <color> text-secondary: dark-mode ? #9ba3b4 : #5c6370;
     out property <color> text-muted: dark-mode ? #687082 : #8d95a5;
     out property <string> font-sans: "Roboto";
+    out property <string> font-sketch: "Patrick Hand";
     out property <string> font-mono: "JetBrains Mono";
 
     // Vivid accents

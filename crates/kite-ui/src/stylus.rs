@@ -1,0 +1,1335 @@
+//! 2-in-1 touch/stylus pointer separation, palm rejection, 1-frame ink tip
+//! prediction, and contextual radial pie menu routing for `KitePDF`.
+
+use kite_core_types::{PageIndex, Point2D};
+use kite_sketch::{predict_next_ink_sample, InkSample, SketchDocument};
+
+/// Default lead time in milliseconds for 1-frame stylus nib prediction (~120 Hz frame).
+pub const INK_PREDICTION_LEAD_MS: u64 = 12;
+
+/// Inner deadzone radius in logical pixels where the radial pie menu ignores selection.
+pub const RADIAL_INNER_DEADZONE_PX: f32 = 18.0;
+
+/// Minimum pointer travel in page points before two consecutive ink samples are recorded.
+const MIN_INK_SAMPLE_DELTA_PT: f32 = 0.35;
+
+/// Palm-rejection hold duration in milliseconds after a stylus lifts off (`PointerPhase::Up`).
+const PALM_REJECTION_COOLDOWN_MS: u64 = 450;
+
+/// Minimum pointer drag distance in viewport pixels before a lasso rectangle commits.
+const MIN_LASSO_EXTENT_PX: f32 = 12.0;
+
+/// Hardware / logical pointer source classified by the UI input bridge.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerKind {
+    /// Standard mouse cursor input.
+    Mouse,
+    /// Capacitive finger touch input (used for pan/zoom unless palm-rejected).
+    Touch,
+    /// Active stylus nib input (immediate ink / shape / active tool).
+    PenNib,
+    /// Stylus barrel side-button input (toggles contextual radial pie menu).
+    PenBarrel,
+    /// Inverted stylus eraser tail (immediate stroke deletion).
+    PenEraser,
+}
+
+/// Interactive Sketch-Vector / navigation tool selectable from the toolbar or radial menu.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SketchTool {
+    /// Passive PDF reading & pane selection mode for mouse input.
+    #[default]
+    Browse,
+    /// Pressure-sensitive freehand Draft-Ink tool.
+    Ink,
+    /// Hand-drawn arrowed line tool.
+    Arrow,
+    /// Sketchy rectangle tool.
+    Box,
+    /// Sketchy diamond tool.
+    Diamond,
+    /// Sketchy ellipse tool.
+    Ellipse,
+    /// Freehand text annotation placement tool.
+    Text,
+    /// Exam-Mode Pin Snippet lasso selection tool.
+    Lasso,
+    /// Stroke & shape eraser tool.
+    Eraser,
+}
+
+impl SketchTool {
+    /// Maps a UI integer tool index (`0..=8`) to a [`SketchTool`].
+    pub fn from_index(idx: i32) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Browse),
+            1 => Some(Self::Ink),
+            2 => Some(Self::Arrow),
+            3 => Some(Self::Box),
+            4 => Some(Self::Diamond),
+            5 => Some(Self::Ellipse),
+            6 => Some(Self::Text),
+            7 => Some(Self::Lasso),
+            8 => Some(Self::Eraser),
+            _ => None,
+        }
+    }
+
+    /// Returns the UI integer index (`0..=8`) corresponding to this [`SketchTool`].
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::Browse => 0,
+            Self::Ink => 1,
+            Self::Arrow => 2,
+            Self::Box => 3,
+            Self::Diamond => 4,
+            Self::Ellipse => 5,
+            Self::Text => 6,
+            Self::Lasso => 7,
+            Self::Eraser => 8,
+        }
+    }
+
+    /// Returns the human-readable short label for toolbar and radial menu display.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Browse => "Pan",
+            Self::Ink => "Ink",
+            Self::Arrow => "Arrow",
+            Self::Box => "Box",
+            Self::Diamond => "Diamond",
+            Self::Ellipse => "Ellipse",
+            Self::Text => "Text",
+            Self::Lasso => "Lasso",
+            Self::Eraser => "Eraser",
+        }
+    }
+}
+
+/// Definition of a single sector in the 8-slice contextual radial pie menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadialSlice {
+    /// Zero-based sector index (`0..8`) clockwise starting at top (`-90°`).
+    pub index: usize,
+    /// Sketch tool activated by this slice.
+    pub tool: SketchTool,
+    /// Display label rendered inside the slice.
+    pub label: &'static str,
+    /// Compact glyph / abbreviation rendered above the label.
+    pub short_code: &'static str,
+    /// Center angle in degrees in screen coordinates (`0°` = right, `-90°` = top).
+    pub center_angle_deg: f32,
+}
+
+/// Ordered 8-slice radial pie menu definition (`Ink`, `Arrow`, `Box`, `Diamond`,
+/// `Ellipse`, `Text`, `Lasso`, `Eraser`) arranged clockwise from 12 o'clock.
+pub const RADIAL_SLICES: [RadialSlice; 8] = [
+    RadialSlice {
+        index: 0,
+        tool: SketchTool::Ink,
+        label: "Ink",
+        short_code: "~",
+        center_angle_deg: -90.0,
+    },
+    RadialSlice {
+        index: 1,
+        tool: SketchTool::Arrow,
+        label: "Arrow",
+        short_code: "->",
+        center_angle_deg: -45.0,
+    },
+    RadialSlice {
+        index: 2,
+        tool: SketchTool::Box,
+        label: "Box",
+        short_code: "[]",
+        center_angle_deg: 0.0,
+    },
+    RadialSlice {
+        index: 3,
+        tool: SketchTool::Diamond,
+        label: "Diamond",
+        short_code: "<>",
+        center_angle_deg: 45.0,
+    },
+    RadialSlice {
+        index: 4,
+        tool: SketchTool::Ellipse,
+        label: "Ellipse",
+        short_code: "()",
+        center_angle_deg: 90.0,
+    },
+    RadialSlice {
+        index: 5,
+        tool: SketchTool::Text,
+        label: "Text",
+        short_code: "Aa",
+        center_angle_deg: 135.0,
+    },
+    RadialSlice {
+        index: 6,
+        tool: SketchTool::Lasso,
+        label: "Lasso",
+        short_code: "[]+",
+        center_angle_deg: 180.0,
+    },
+    RadialSlice {
+        index: 7,
+        tool: SketchTool::Eraser,
+        label: "Eraser",
+        short_code: "Del",
+        center_angle_deg: 225.0,
+    },
+];
+
+/// Resolves a pointer displacement `(dx, dy)` from the radial pie menu center
+/// to the corresponding [`SketchTool`] slice, or `None` inside the inner deadzone.
+pub fn select_radial_slice(dx: f32, dy: f32) -> Option<SketchTool> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let dist_sq = dx * dx + dy * dy;
+    if dist_sq < RADIAL_INNER_DEADZONE_PX * RADIAL_INNER_DEADZONE_PX {
+        return None;
+    }
+
+    // `atan2(dy, dx)` returns 0 rad at +X (right) and -PI/2 at -Y (top).
+    // Shift by +90° so 0° sits at 12 o'clock (slice 0: Ink) and increases clockwise.
+    let deg_from_top = (dy.atan2(dx).to_degrees() + 90.0).rem_euclid(360.0);
+    let shifted = (deg_from_top + 22.5).rem_euclid(360.0);
+    let slice_f = (shifted / 45.0).floor().clamp(0.0, 7.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "slice_f is clamped to 0.0..=7.0 and floored"
+    )]
+    let idx = (slice_f as usize) % RADIAL_SLICES.len();
+    Some(RADIAL_SLICES[idx].tool)
+}
+
+/// State of the contextual stylus radial pie menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RadialMenuState {
+    /// Whether the radial pie menu is currently visible.
+    pub open: bool,
+    /// Horizontal center in viewport pixels.
+    pub center_x_px: f32,
+    /// Vertical center in viewport pixels.
+    pub center_y_px: f32,
+    /// Active or hovered tool highlighted in the pie menu.
+    pub active_tool: SketchTool,
+}
+
+impl Default for RadialMenuState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            center_x_px: 0.0,
+            center_y_px: 0.0,
+            active_tool: SketchTool::Ink,
+        }
+    }
+}
+
+/// Lifecycle phase of a pointer / stylus sample.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerPhase {
+    /// Hover movement without contact.
+    Hover,
+    /// Initial contact / button press.
+    Down,
+    /// Drag / motion while pressed.
+    Move,
+    /// Release / lift-off.
+    Up,
+    /// OS or windowing input cancellation.
+    Cancel,
+}
+
+/// Normalized pointer / stylus event delivered to [`StylusRouter`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointerSample {
+    /// Device / button classification.
+    pub kind: PointerKind,
+    /// Event phase (`Hover`, `Down`, `Move`, `Up`, `Cancel`).
+    pub phase: PointerPhase,
+    /// Pointer X coordinate in viewport-local pixels.
+    pub viewport_x_px: f32,
+    /// Pointer Y coordinate in viewport-local pixels.
+    pub viewport_y_px: f32,
+    /// PDF page under the cursor, if any.
+    pub page_index: Option<PageIndex>,
+    /// Pointer position mapped into top-down PDF page points, if over a page.
+    pub page_pt: Option<Point2D>,
+    /// Normalized contact pressure (`0.0..=1.0`).
+    pub pressure: f32,
+    /// Monotonic timestamp in milliseconds.
+    pub timestamp_ms: u64,
+}
+
+/// High-level action produced by [`StylusRouter::handle_pointer`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum StylusAction {
+    /// No state change or hover event.
+    None,
+    /// Touch input suppressed because stylus proximity/palm rejection is active.
+    SuppressedPalmTouch,
+    /// Capacitive touch pan delta in viewport pixels.
+    TouchPan {
+        /// Horizontal scroll delta in pixels.
+        dx_px: f32,
+        /// Vertical scroll delta in pixels.
+        dy_px: f32,
+    },
+    /// Capacitive touch pinch-zoom gesture.
+    TouchPinchZoom {
+        /// Multiplicative zoom factor (`>1.0` zooms in, `<1.0` zooms out).
+        scale_factor: f32,
+        /// Pinch focal center in viewport pixels.
+        center_px: Point2D,
+    },
+    /// Freehand ink stroke updated with 1-frame tip prediction.
+    InkStrokeUpdated {
+        /// Target PDF page index.
+        page_index: PageIndex,
+        /// Number of captured raw ink samples in the live stroke.
+        sample_count: usize,
+        /// 1-frame predicted nib tip position in page points.
+        predicted_tip_pt: Option<Point2D>,
+    },
+    /// Freehand ink stroke finished and ready to commit into [`SketchDocument`].
+    InkStrokeCommitted {
+        /// Target PDF page index.
+        page_index: PageIndex,
+        /// Ordered samples captured for the stroke.
+        samples: Vec<InkSample>,
+    },
+    /// Geometric primitive drag updated for live preview.
+    ShapePreviewUpdated {
+        /// Active geometric tool (`Arrow`, `Box`, `Diamond`, `Ellipse`).
+        tool: SketchTool,
+        /// Target PDF page index.
+        page_index: PageIndex,
+        /// Drag anchor in top-down page points.
+        start_pt: Point2D,
+        /// Current drag endpoint in top-down page points.
+        current_pt: Point2D,
+    },
+    /// Geometric primitive drag finished and ready to commit.
+    ShapeCommitted {
+        /// Active geometric tool (`Arrow`, `Box`, `Diamond`, `Ellipse`).
+        tool: SketchTool,
+        /// Target PDF page index.
+        page_index: PageIndex,
+        /// Drag anchor in top-down page points.
+        start_pt: Point2D,
+        /// Final drag endpoint in top-down page points.
+        end_pt: Point2D,
+    },
+    /// Text annotation placement requested at `(viewport_x_px, viewport_y_px)` on `page_index`.
+    TextPlacementRequested {
+        /// Target PDF page index.
+        page_index: PageIndex,
+        /// Anchor point in top-down page points.
+        anchor_pt: Point2D,
+        /// Viewport X coordinate for positioning the inline editor.
+        viewport_x_px: f32,
+        /// Viewport Y coordinate for positioning the inline editor.
+        viewport_y_px: f32,
+    },
+    /// Lasso selection completed in viewport pixels.
+    LassoCompleted {
+        /// Left edge in viewport pixels.
+        vp_x: f32,
+        /// Top edge in viewport pixels.
+        vp_y: f32,
+        /// Selection width in viewport pixels.
+        vp_w: f32,
+        /// Selection height in viewport pixels.
+        vp_h: f32,
+    },
+    /// Contextual radial pie menu opened, updated, or dismissed.
+    RadialMenuUpdated(RadialMenuState),
+    /// Eraser deleted intersecting annotations on `page_index`.
+    Erased {
+        /// Page index where deletions occurred.
+        page_index: PageIndex,
+        /// Number of elements removed.
+        erased_count: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum ActiveGesture {
+    TouchPan {
+        last_x_px: f32,
+        last_y_px: f32,
+    },
+    Ink {
+        page_index: PageIndex,
+        samples: Vec<InkSample>,
+        predicted_tip_pt: Option<Point2D>,
+    },
+    Shape {
+        tool: SketchTool,
+        page_index: PageIndex,
+        start_pt: Point2D,
+        current_pt: Point2D,
+    },
+    Lasso {
+        start_x_px: f32,
+        start_y_px: f32,
+        current_x_px: f32,
+        current_y_px: f32,
+    },
+    BarrelHold {
+        dragged_beyond_deadzone: bool,
+    },
+    Eraser {
+        erasing: bool,
+    },
+}
+
+/// Stateful 2-in-1 pointer router handling stylus/touch separation, palm rejection,
+/// 1-frame ink prediction, barrel radial pie menu, and eraser tail deletion.
+#[derive(Debug, Clone)]
+pub struct StylusRouter {
+    /// True while a stylus is hovering or actively contacting the digitizer (palm rejection).
+    pub pen_proximity_active: bool,
+    /// Contextual radial pie menu state.
+    pub radial_menu: RadialMenuState,
+    /// Currently selected Sketch-Vector or navigation tool.
+    pub active_tool: SketchTool,
+    last_pen_activity_ms: Option<u64>,
+    pen_contact_down: bool,
+    active_gesture: Option<ActiveGesture>,
+}
+
+impl Default for StylusRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StylusRouter {
+    /// Creates a new [`StylusRouter`] initialized in [`SketchTool::Browse`].
+    pub fn new() -> Self {
+        Self {
+            pen_proximity_active: false,
+            radial_menu: RadialMenuState::default(),
+            active_tool: SketchTool::Browse,
+            last_pen_activity_ms: None,
+            pen_contact_down: false,
+            active_gesture: None,
+        }
+    }
+
+    /// Selects `tool` as the active tool and synchronizes `radial_menu.active_tool`.
+    pub fn set_active_tool(&mut self, tool: SketchTool) {
+        self.active_tool = tool;
+        self.radial_menu.active_tool = tool;
+    }
+
+    /// Marks stylus proximity active (activating capacitive palm rejection).
+    pub fn enter_pen_proximity(&mut self) {
+        self.pen_proximity_active = true;
+    }
+
+    /// Clears stylus proximity state (e.g., on hardware proximity-leave events).
+    pub fn exit_pen_proximity(&mut self) {
+        self.pen_proximity_active = false;
+        self.pen_contact_down = false;
+        self.last_pen_activity_ms = None;
+    }
+
+    /// Dismisses the radial pie menu if open.
+    pub fn close_radial_menu(&mut self) {
+        self.radial_menu.open = false;
+        if matches!(self.active_gesture, Some(ActiveGesture::BarrelHold { .. })) {
+            self.active_gesture = None;
+        }
+    }
+
+    /// Selects a radial slice tool by index (`0..8`) and closes the radial pie menu.
+    pub fn select_radial_tool_by_index(&mut self, slice_index: usize) -> Option<SketchTool> {
+        let slice = RADIAL_SLICES.get(slice_index)?;
+        self.set_active_tool(slice.tool);
+        self.radial_menu.open = false;
+        self.active_gesture = None;
+        Some(slice.tool)
+    }
+
+    /// Returns the active live freehand ink stroke `(page_index, samples, predicted_tip_pt)` if drawing.
+    pub fn active_ink_stroke(&self) -> Option<(PageIndex, &[InkSample], Option<Point2D>)> {
+        match &self.active_gesture {
+            Some(ActiveGesture::Ink {
+                page_index,
+                samples,
+                predicted_tip_pt,
+            }) => Some((*page_index, samples.as_slice(), *predicted_tip_pt)),
+            _ => None,
+        }
+    }
+
+    /// Returns the active shape drag preview `(tool, page_index, start_pt, current_pt)` if dragging.
+    pub fn active_shape_preview(&self) -> Option<(SketchTool, PageIndex, Point2D, Point2D)> {
+        match &self.active_gesture {
+            Some(ActiveGesture::Shape {
+                tool,
+                page_index,
+                start_pt,
+                current_pt,
+            }) => Some((*tool, *page_index, *start_pt, *current_pt)),
+            _ => None,
+        }
+    }
+
+    /// Returns the active lasso rectangle `(x, y, w, h)` in viewport pixels if dragging.
+    pub fn active_lasso_rect_px(&self) -> Option<(f32, f32, f32, f32)> {
+        match &self.active_gesture {
+            Some(ActiveGesture::Lasso {
+                start_x_px,
+                start_y_px,
+                current_x_px,
+                current_y_px,
+            }) => {
+                let x = start_x_px.min(*current_x_px);
+                let y = start_y_px.min(*current_y_px);
+                let w = (*current_x_px - *start_x_px).abs();
+                let h = (*current_y_px - *start_y_px).abs();
+                Some((x, y, w, h))
+            }
+            _ => None,
+        }
+    }
+
+    /// Processes a pointer/stylus event and returns the resulting [`StylusAction`].
+    pub fn handle_pointer(
+        &mut self,
+        sample: PointerSample,
+        doc: &mut SketchDocument,
+        eraser_radius_pt: f32,
+    ) -> StylusAction {
+        match sample.kind {
+            PointerKind::PenNib | PointerKind::PenBarrel | PointerKind::PenEraser => {
+                self.update_pen_proximity(sample.phase, sample.timestamp_ms);
+            }
+            PointerKind::Touch => {
+                if self.is_palm_rejected(sample.timestamp_ms) {
+                    return StylusAction::SuppressedPalmTouch;
+                }
+            }
+            PointerKind::Mouse => {
+                if sample.phase == PointerPhase::Hover || sample.phase == PointerPhase::Down {
+                    // Explicit mouse interaction clears stale pen hover cooldown.
+                    if !self.pen_contact_down {
+                        self.pen_proximity_active = false;
+                    }
+                }
+            }
+        }
+
+        if sample.phase == PointerPhase::Cancel {
+            self.active_gesture = None;
+            return StylusAction::None;
+        }
+
+        match sample.kind {
+            PointerKind::Touch => self.handle_touch(sample),
+            PointerKind::PenBarrel => self.handle_barrel(sample),
+            PointerKind::PenEraser => self.handle_eraser(sample, doc, eraser_radius_pt),
+            PointerKind::PenNib => {
+                let effective_tool = match self.active_tool {
+                    // Picking up the pen nib always inks immediately even if mouse was in Browse.
+                    SketchTool::Browse => SketchTool::Ink,
+                    other => other,
+                };
+                self.handle_drawing_pointer(sample, effective_tool, doc, eraser_radius_pt)
+            }
+            PointerKind::Mouse => {
+                if self.radial_menu.open {
+                    return self.handle_mouse_with_radial_open(sample);
+                }
+                if self.active_tool == SketchTool::Browse {
+                    return StylusAction::None;
+                }
+                self.handle_drawing_pointer(sample, self.active_tool, doc, eraser_radius_pt)
+            }
+        }
+    }
+
+    /// Processes a capacitive touch pinch-zoom event while respecting stylus palm rejection.
+    pub fn handle_touch_pinch(
+        &mut self,
+        scale_factor: f32,
+        center_px: Point2D,
+        timestamp_ms: u64,
+    ) -> StylusAction {
+        if self.is_palm_rejected(timestamp_ms) {
+            return StylusAction::SuppressedPalmTouch;
+        }
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return StylusAction::None;
+        }
+        StylusAction::TouchPinchZoom {
+            scale_factor,
+            center_px,
+        }
+    }
+
+    fn update_pen_proximity(&mut self, phase: PointerPhase, timestamp_ms: u64) {
+        match phase {
+            PointerPhase::Hover | PointerPhase::Down | PointerPhase::Move => {
+                self.pen_proximity_active = true;
+                self.last_pen_activity_ms = Some(timestamp_ms);
+                if phase == PointerPhase::Down || phase == PointerPhase::Move {
+                    self.pen_contact_down = true;
+                }
+            }
+            PointerPhase::Up => {
+                self.pen_contact_down = false;
+                self.last_pen_activity_ms = Some(timestamp_ms);
+            }
+            PointerPhase::Cancel => {
+                self.pen_contact_down = false;
+                self.pen_proximity_active = false;
+                self.last_pen_activity_ms = None;
+            }
+        }
+    }
+
+    fn is_palm_rejected(&mut self, now_ms: u64) -> bool {
+        if !self.pen_proximity_active {
+            return false;
+        }
+        if self.pen_contact_down {
+            return true;
+        }
+        if let Some(last_ms) = self.last_pen_activity_ms {
+            if now_ms.saturating_sub(last_ms) <= PALM_REJECTION_COOLDOWN_MS {
+                return true;
+            }
+            // Cooldown elapsed after pen lift-off; allow touch pan/zoom again.
+            self.pen_proximity_active = false;
+            self.last_pen_activity_ms = None;
+            return false;
+        }
+        true
+    }
+
+    fn handle_touch(&mut self, sample: PointerSample) -> StylusAction {
+        match sample.phase {
+            PointerPhase::Down => {
+                self.active_gesture = Some(ActiveGesture::TouchPan {
+                    last_x_px: sample.viewport_x_px,
+                    last_y_px: sample.viewport_y_px,
+                });
+                StylusAction::None
+            }
+            PointerPhase::Move => {
+                if let Some(ActiveGesture::TouchPan {
+                    ref mut last_x_px,
+                    ref mut last_y_px,
+                }) = self.active_gesture
+                {
+                    let delta_horiz = sample.viewport_x_px - *last_x_px;
+                    let delta_vert = sample.viewport_y_px - *last_y_px;
+                    *last_x_px = sample.viewport_x_px;
+                    *last_y_px = sample.viewport_y_px;
+                    StylusAction::TouchPan {
+                        dx_px: delta_horiz,
+                        dy_px: delta_vert,
+                    }
+                } else {
+                    StylusAction::None
+                }
+            }
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Hover => {
+                if sample.phase == PointerPhase::Up {
+                    self.active_gesture = None;
+                }
+                StylusAction::None
+            }
+        }
+    }
+
+    fn handle_barrel(&mut self, sample: PointerSample) -> StylusAction {
+        match sample.phase {
+            PointerPhase::Down => {
+                if self.radial_menu.open {
+                    let dx = sample.viewport_x_px - self.radial_menu.center_x_px;
+                    let dy = sample.viewport_y_px - self.radial_menu.center_y_px;
+                    if let Some(tool) = select_radial_slice(dx, dy) {
+                        self.set_active_tool(tool);
+                    }
+                    self.radial_menu.open = false;
+                    self.active_gesture = None;
+                } else {
+                    self.radial_menu = RadialMenuState {
+                        open: true,
+                        center_x_px: sample.viewport_x_px,
+                        center_y_px: sample.viewport_y_px,
+                        active_tool: self.active_tool,
+                    };
+                    self.active_gesture = Some(ActiveGesture::BarrelHold {
+                        dragged_beyond_deadzone: false,
+                    });
+                }
+                StylusAction::RadialMenuUpdated(self.radial_menu)
+            }
+            PointerPhase::Move | PointerPhase::Hover => {
+                if !self.radial_menu.open {
+                    return StylusAction::None;
+                }
+                let dx = sample.viewport_x_px - self.radial_menu.center_x_px;
+                let dy = sample.viewport_y_px - self.radial_menu.center_y_px;
+                if let Some(tool) = select_radial_slice(dx, dy) {
+                    self.radial_menu.active_tool = tool;
+                    if let Some(ActiveGesture::BarrelHold {
+                        ref mut dragged_beyond_deadzone,
+                    }) = self.active_gesture
+                    {
+                        *dragged_beyond_deadzone = true;
+                    }
+                    return StylusAction::RadialMenuUpdated(self.radial_menu);
+                }
+                StylusAction::None
+            }
+            PointerPhase::Up => {
+                let dragged = matches!(
+                    self.active_gesture,
+                    Some(ActiveGesture::BarrelHold {
+                        dragged_beyond_deadzone: true
+                    })
+                );
+                self.active_gesture = None;
+                if self.radial_menu.open && dragged {
+                    let dx = sample.viewport_x_px - self.radial_menu.center_x_px;
+                    let dy = sample.viewport_y_px - self.radial_menu.center_y_px;
+                    if let Some(tool) = select_radial_slice(dx, dy) {
+                        self.set_active_tool(tool);
+                    }
+                    self.radial_menu.open = false;
+                    return StylusAction::RadialMenuUpdated(self.radial_menu);
+                }
+                StylusAction::None
+            }
+            PointerPhase::Cancel => {
+                self.active_gesture = None;
+                StylusAction::None
+            }
+        }
+    }
+
+    fn handle_mouse_with_radial_open(&mut self, sample: PointerSample) -> StylusAction {
+        let dx = sample.viewport_x_px - self.radial_menu.center_x_px;
+        let dy = sample.viewport_y_px - self.radial_menu.center_y_px;
+        match sample.phase {
+            PointerPhase::Move | PointerPhase::Hover => {
+                if let Some(tool) = select_radial_slice(dx, dy) {
+                    self.radial_menu.active_tool = tool;
+                    return StylusAction::RadialMenuUpdated(self.radial_menu);
+                }
+                StylusAction::None
+            }
+            PointerPhase::Down => {
+                if let Some(tool) = select_radial_slice(dx, dy) {
+                    self.set_active_tool(tool);
+                }
+                self.radial_menu.open = false;
+                StylusAction::RadialMenuUpdated(self.radial_menu)
+            }
+            PointerPhase::Up | PointerPhase::Cancel => StylusAction::None,
+        }
+    }
+
+    fn handle_eraser(
+        &mut self,
+        sample: PointerSample,
+        doc: &mut SketchDocument,
+        eraser_radius_pt: f32,
+    ) -> StylusAction {
+        match sample.phase {
+            PointerPhase::Down => {
+                self.active_gesture = Some(ActiveGesture::Eraser { erasing: true });
+                erase_at_sample(sample, doc, eraser_radius_pt)
+            }
+            PointerPhase::Move => {
+                if matches!(
+                    self.active_gesture,
+                    Some(ActiveGesture::Eraser { erasing: true })
+                ) {
+                    erase_at_sample(sample, doc, eraser_radius_pt)
+                } else {
+                    StylusAction::None
+                }
+            }
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Hover => {
+                if sample.phase == PointerPhase::Up {
+                    self.active_gesture = None;
+                }
+                StylusAction::None
+            }
+        }
+    }
+
+    fn handle_drawing_pointer(
+        &mut self,
+        sample: PointerSample,
+        tool: SketchTool,
+        doc: &mut SketchDocument,
+        eraser_radius_pt: f32,
+    ) -> StylusAction {
+        if tool == SketchTool::Eraser {
+            return self.handle_eraser(sample, doc, eraser_radius_pt);
+        }
+        if tool == SketchTool::Lasso {
+            return self.handle_lasso(sample);
+        }
+        if tool == SketchTool::Text {
+            if sample.phase == PointerPhase::Down {
+                if let (Some(page_index), Some(anchor_pt)) = (sample.page_index, sample.page_pt) {
+                    return StylusAction::TextPlacementRequested {
+                        page_index,
+                        anchor_pt,
+                        viewport_x_px: sample.viewport_x_px,
+                        viewport_y_px: sample.viewport_y_px,
+                    };
+                }
+            }
+            return StylusAction::None;
+        }
+        if tool == SketchTool::Ink {
+            return self.handle_ink(sample);
+        }
+        self.handle_shape(sample, tool)
+    }
+
+    fn handle_ink(&mut self, sample: PointerSample) -> StylusAction {
+        match sample.phase {
+            PointerPhase::Down => {
+                let (Some(page_index), Some(pt)) = (sample.page_index, sample.page_pt) else {
+                    return StylusAction::None;
+                };
+                let ink = InkSample {
+                    point: pt,
+                    pressure: clamp_pressure(sample.pressure),
+                    timestamp_ms: sample.timestamp_ms,
+                };
+                let samples = vec![ink];
+                let predicted_tip_pt = predict_next_ink_sample(&samples, INK_PREDICTION_LEAD_MS);
+                self.active_gesture = Some(ActiveGesture::Ink {
+                    page_index,
+                    samples,
+                    predicted_tip_pt,
+                });
+                StylusAction::InkStrokeUpdated {
+                    page_index,
+                    sample_count: 1,
+                    predicted_tip_pt,
+                }
+            }
+            PointerPhase::Move => {
+                let Some(ActiveGesture::Ink {
+                    page_index,
+                    ref mut samples,
+                    ref mut predicted_tip_pt,
+                }) = self.active_gesture
+                else {
+                    return StylusAction::None;
+                };
+                let Some(pt) = sample.page_pt else {
+                    return StylusAction::None;
+                };
+                if let Some(last) = samples.last() {
+                    let dx = pt.x - last.point.x;
+                    let dy = pt.y - last.point.y;
+                    if (dx * dx + dy * dy) < MIN_INK_SAMPLE_DELTA_PT * MIN_INK_SAMPLE_DELTA_PT {
+                        return StylusAction::None;
+                    }
+                }
+                samples.push(InkSample {
+                    point: pt,
+                    pressure: clamp_pressure(sample.pressure),
+                    timestamp_ms: sample.timestamp_ms,
+                });
+                *predicted_tip_pt = predict_next_ink_sample(samples, INK_PREDICTION_LEAD_MS);
+                StylusAction::InkStrokeUpdated {
+                    page_index,
+                    sample_count: samples.len(),
+                    predicted_tip_pt: *predicted_tip_pt,
+                }
+            }
+            PointerPhase::Up => {
+                let Some(ActiveGesture::Ink {
+                    page_index,
+                    mut samples,
+                    ..
+                }) = self.active_gesture.take()
+                else {
+                    return StylusAction::None;
+                };
+                if let Some(pt) = sample.page_pt {
+                    let should_push = samples.last().is_none_or(|last| {
+                        let dx = pt.x - last.point.x;
+                        let dy = pt.y - last.point.y;
+                        (dx * dx + dy * dy) > 0.01
+                    });
+                    if should_push {
+                        samples.push(InkSample {
+                            point: pt,
+                            pressure: clamp_pressure(sample.pressure),
+                            timestamp_ms: sample.timestamp_ms,
+                        });
+                    }
+                }
+                if samples.is_empty() {
+                    StylusAction::None
+                } else {
+                    StylusAction::InkStrokeCommitted {
+                        page_index,
+                        samples,
+                    }
+                }
+            }
+            PointerPhase::Hover | PointerPhase::Cancel => StylusAction::None,
+        }
+    }
+
+    fn handle_shape(&mut self, sample: PointerSample, tool: SketchTool) -> StylusAction {
+        match sample.phase {
+            PointerPhase::Down => {
+                let (Some(page_index), Some(pt)) = (sample.page_index, sample.page_pt) else {
+                    return StylusAction::None;
+                };
+                self.active_gesture = Some(ActiveGesture::Shape {
+                    tool,
+                    page_index,
+                    start_pt: pt,
+                    current_pt: pt,
+                });
+                StylusAction::ShapePreviewUpdated {
+                    tool,
+                    page_index,
+                    start_pt: pt,
+                    current_pt: pt,
+                }
+            }
+            PointerPhase::Move => {
+                let Some(ActiveGesture::Shape {
+                    tool: active_tool,
+                    page_index,
+                    start_pt,
+                    ref mut current_pt,
+                }) = self.active_gesture
+                else {
+                    return StylusAction::None;
+                };
+                if let Some(pt) = sample.page_pt {
+                    *current_pt = pt;
+                }
+                StylusAction::ShapePreviewUpdated {
+                    tool: active_tool,
+                    page_index,
+                    start_pt,
+                    current_pt: *current_pt,
+                }
+            }
+            PointerPhase::Up => {
+                let Some(ActiveGesture::Shape {
+                    tool: active_tool,
+                    page_index,
+                    start_pt,
+                    mut current_pt,
+                }) = self.active_gesture.take()
+                else {
+                    return StylusAction::None;
+                };
+                if let Some(pt) = sample.page_pt {
+                    current_pt = pt;
+                }
+                let dx = (current_pt.x - start_pt.x).abs();
+                let dy = (current_pt.y - start_pt.y).abs();
+                if dx < 2.0 && dy < 2.0 {
+                    return StylusAction::None;
+                }
+                StylusAction::ShapeCommitted {
+                    tool: active_tool,
+                    page_index,
+                    start_pt,
+                    end_pt: current_pt,
+                }
+            }
+            PointerPhase::Hover | PointerPhase::Cancel => StylusAction::None,
+        }
+    }
+
+    fn handle_lasso(&mut self, sample: PointerSample) -> StylusAction {
+        match sample.phase {
+            PointerPhase::Down => {
+                self.active_gesture = Some(ActiveGesture::Lasso {
+                    start_x_px: sample.viewport_x_px,
+                    start_y_px: sample.viewport_y_px,
+                    current_x_px: sample.viewport_x_px,
+                    current_y_px: sample.viewport_y_px,
+                });
+                StylusAction::None
+            }
+            PointerPhase::Move => {
+                if let Some(ActiveGesture::Lasso {
+                    ref mut current_x_px,
+                    ref mut current_y_px,
+                    ..
+                }) = self.active_gesture
+                {
+                    *current_x_px = sample.viewport_x_px;
+                    *current_y_px = sample.viewport_y_px;
+                }
+                StylusAction::None
+            }
+            PointerPhase::Up => {
+                let Some(ActiveGesture::Lasso {
+                    start_x_px,
+                    start_y_px,
+                    ..
+                }) = self.active_gesture.take()
+                else {
+                    return StylusAction::None;
+                };
+                let vp_x = start_x_px.min(sample.viewport_x_px);
+                let vp_y = start_y_px.min(sample.viewport_y_px);
+                let vp_w = (sample.viewport_x_px - start_x_px).abs();
+                let vp_h = (sample.viewport_y_px - start_y_px).abs();
+                if vp_w > MIN_LASSO_EXTENT_PX && vp_h > MIN_LASSO_EXTENT_PX {
+                    StylusAction::LassoCompleted {
+                        vp_x,
+                        vp_y,
+                        vp_w,
+                        vp_h,
+                    }
+                } else {
+                    StylusAction::None
+                }
+            }
+            PointerPhase::Hover | PointerPhase::Cancel => StylusAction::None,
+        }
+    }
+}
+
+fn erase_at_sample(
+    sample: PointerSample,
+    doc: &mut SketchDocument,
+    eraser_radius_pt: f32,
+) -> StylusAction {
+    let (Some(page_index), Some(pt)) = (sample.page_index, sample.page_pt) else {
+        return StylusAction::None;
+    };
+    let erased = doc.erase_intersecting(page_index, pt, eraser_radius_pt.max(2.0));
+    if erased.is_empty() {
+        StylusAction::None
+    } else {
+        StylusAction::Erased {
+            page_index,
+            erased_count: erased.len(),
+        }
+    }
+}
+
+fn clamp_pressure(pressure: f32) -> f32 {
+    if pressure.is_finite() {
+        pressure.clamp(0.05, 1.0)
+    } else {
+        0.5
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kite_core_types::Rgba8;
+    use kite_sketch::{SketchElement, SketchKind, SketchStyle};
+
+    use super::*;
+
+    fn sample_event(
+        kind: PointerKind,
+        phase: PointerPhase,
+        vp_x: f32,
+        vp_y: f32,
+        pt: Option<Point2D>,
+        timestamp_ms: u64,
+    ) -> PointerSample {
+        PointerSample {
+            kind,
+            phase,
+            viewport_x_px: vp_x,
+            viewport_y_px: vp_y,
+            page_index: pt.map(|_| 0),
+            page_pt: pt,
+            pressure: 0.75,
+            timestamp_ms,
+        }
+    }
+
+    #[test]
+    fn radial_slice_selection_maps_all_eight_sectors() {
+        assert_eq!(select_radial_slice(0.0, 0.0), None, "center deadzone");
+        assert_eq!(select_radial_slice(5.0, -5.0), None, "inside 18px radius");
+        assert_eq!(select_radial_slice(0.0, -48.0), Some(SketchTool::Ink));
+        assert_eq!(select_radial_slice(48.0, -48.0), Some(SketchTool::Arrow));
+        assert_eq!(select_radial_slice(48.0, 0.0), Some(SketchTool::Box));
+        assert_eq!(select_radial_slice(48.0, 48.0), Some(SketchTool::Diamond));
+        assert_eq!(select_radial_slice(0.0, 48.0), Some(SketchTool::Ellipse));
+        assert_eq!(select_radial_slice(-48.0, 48.0), Some(SketchTool::Text));
+        assert_eq!(select_radial_slice(-48.0, 0.0), Some(SketchTool::Lasso));
+        assert_eq!(select_radial_slice(-48.0, -48.0), Some(SketchTool::Eraser));
+    }
+
+    #[test]
+    fn palm_rejection_suppresses_touch_while_pen_is_in_proximity() {
+        let mut router = StylusRouter::new();
+        let mut doc = SketchDocument::new();
+
+        let _ = router.handle_pointer(
+            sample_event(
+                PointerKind::PenNib,
+                PointerPhase::Hover,
+                120.0,
+                120.0,
+                Some(Point2D { x: 100.0, y: 100.0 }),
+                10,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert!(router.pen_proximity_active, "pen hover activates proximity");
+
+        let touch_down = router.handle_pointer(
+            sample_event(
+                PointerKind::Touch,
+                PointerPhase::Down,
+                200.0,
+                200.0,
+                None,
+                20,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            touch_down,
+            StylusAction::SuppressedPalmTouch,
+            "palm rejected"
+        );
+
+        let pinch = router.handle_touch_pinch(1.25, Point2D { x: 200.0, y: 200.0 }, 25);
+        assert_eq!(pinch, StylusAction::SuppressedPalmTouch, "pinch rejected");
+
+        router.exit_pen_proximity();
+        let _ = router.handle_pointer(
+            sample_event(
+                PointerKind::Touch,
+                PointerPhase::Down,
+                200.0,
+                200.0,
+                None,
+                30,
+            ),
+            &mut doc,
+            8.0,
+        );
+        let pan = router.handle_pointer(
+            sample_event(
+                PointerKind::Touch,
+                PointerPhase::Move,
+                215.0,
+                230.0,
+                None,
+                40,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            pan,
+            StylusAction::TouchPan {
+                dx_px: 15.0,
+                dy_px: 30.0
+            },
+            "touch pan resumes once pen leaves proximity"
+        );
+    }
+
+    #[test]
+    fn pen_nib_captures_ink_with_prediction() {
+        let mut router = StylusRouter::new();
+        let mut doc = SketchDocument::new();
+
+        let a1 = router.handle_pointer(
+            sample_event(
+                PointerKind::PenNib,
+                PointerPhase::Down,
+                100.0,
+                100.0,
+                Some(Point2D { x: 50.0, y: 50.0 }),
+                100,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert!(
+            matches!(
+                a1,
+                StylusAction::InkStrokeUpdated {
+                    page_index: 0,
+                    sample_count: 1,
+                    predicted_tip_pt: Some(_)
+                }
+            ),
+            "first sample produces update"
+        );
+
+        let a2 = router.handle_pointer(
+            sample_event(
+                PointerKind::PenNib,
+                PointerPhase::Move,
+                120.0,
+                110.0,
+                Some(Point2D { x: 70.0, y: 60.0 }),
+                116,
+            ),
+            &mut doc,
+            8.0,
+        );
+        match a2 {
+            StylusAction::InkStrokeUpdated {
+                predicted_tip_pt: Some(tip),
+                sample_count,
+                ..
+            } => {
+                assert_eq!(sample_count, 2, "two samples captured");
+                assert!(tip.x > 70.0, "predicted tip leads along +x motion");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        let commit = router.handle_pointer(
+            sample_event(
+                PointerKind::PenNib,
+                PointerPhase::Up,
+                130.0,
+                115.0,
+                Some(Point2D { x: 80.0, y: 65.0 }),
+                132,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert!(
+            matches!(
+                commit,
+                StylusAction::InkStrokeCommitted { page_index: 0, .. }
+            ),
+            "pen up commits stroke"
+        );
+    }
+
+    #[test]
+    fn pen_barrel_toggles_and_selects_radial_menu() {
+        let mut router = StylusRouter::new();
+        let mut doc = SketchDocument::new();
+
+        let barrel_open = router.handle_pointer(
+            sample_event(
+                PointerKind::PenBarrel,
+                PointerPhase::Down,
+                300.0,
+                260.0,
+                None,
+                200,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert!(
+            matches!(barrel_open, StylusAction::RadialMenuUpdated(s) if s.open),
+            "barrel press opens radial menu"
+        );
+
+        // Hold-drag right into Box slice and release
+        let _ = router.handle_pointer(
+            sample_event(
+                PointerKind::PenBarrel,
+                PointerPhase::Move,
+                360.0,
+                260.0,
+                None,
+                216,
+            ),
+            &mut doc,
+            8.0,
+        );
+        let barrel_up = router.handle_pointer(
+            sample_event(
+                PointerKind::PenBarrel,
+                PointerPhase::Up,
+                360.0,
+                260.0,
+                None,
+                232,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert!(
+            matches!(barrel_up, StylusAction::RadialMenuUpdated(s) if !s.open && s.active_tool == SketchTool::Box),
+            "barrel release selects Box tool and closes menu"
+        );
+        assert_eq!(router.active_tool, SketchTool::Box, "router tool updated");
+    }
+
+    #[test]
+    fn pen_eraser_deletes_intersecting_stroke_immediately() {
+        let mut router = StylusRouter::new();
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 42,
+            kind: SketchKind::Line {
+                start: Point2D { x: 20.0, y: 20.0 },
+                end: Point2D { x: 120.0, y: 20.0 },
+                arrow: kite_sketch::ArrowHeadStyle::None,
+            },
+            style: SketchStyle {
+                stroke: Rgba8::new(10, 20, 30, 255),
+                ..SketchStyle::default()
+            },
+        });
+
+        let action = router.handle_pointer(
+            sample_event(
+                PointerKind::PenEraser,
+                PointerPhase::Down,
+                70.0,
+                20.0,
+                Some(Point2D { x: 70.0, y: 20.0 }),
+                50,
+            ),
+            &mut doc,
+            10.0,
+        );
+        assert_eq!(
+            action,
+            StylusAction::Erased {
+                page_index: 0,
+                erased_count: 1
+            },
+            "eraser tail deletes intersecting stroke"
+        );
+        assert!(doc.elements.is_empty(), "document is empty after erase");
+    }
+}

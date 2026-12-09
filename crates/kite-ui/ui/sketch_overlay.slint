@@ -1,0 +1,63 @@
+import { KiteTheme, UiSketchPath, UiSketchText } from "theme.slint";
+
+export component SketchOverlay inherits Rectangle {
+    in property <[UiSketchPath]> paths;
+    in property <[UiSketchText]> texts;
+    in property <[UiSketchPath]> live-paths;
+
+    background: transparent;
+    clip: true;
+
+    // Committed Sketch-Vector fills and hand-drawn strokes
+    for item in root.paths: Path {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: max(1.0, root.width / 1px);
+        viewbox-height: max(1.0, root.height / 1px);
+        fit: ImageFit.fill;
+        clip: false;
+        commands: item.commands;
+        stroke: item.has-stroke ? item.stroke-color : transparent;
+        stroke-width: item.has-stroke ? item.stroke-width : 0px;
+        stroke-line-cap: LineCap.round;
+        stroke-line-join: LineJoin.round;
+        fill: item.has-fill ? item.fill-color : transparent;
+    }
+
+    // Committed Sketch-Vector text annotations
+    for label in root.texts: Text {
+        x: label.x;
+        y: label.y;
+        width: label.width;
+        height: label.height;
+        text: label.text;
+        color: label.color;
+        font-family: label.hand-lettered ? KiteTheme.font-sketch : KiteTheme.font-sans;
+        font-size: label.font-size;
+        wrap: word-wrap;
+    }
+
+    // Active pointer/stylus stroke preview (including 1-frame nib prediction)
+    for live in root.live-paths: Path {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: max(1.0, root.width / 1px);
+        viewbox-height: max(1.0, root.height / 1px);
+        fit: ImageFit.fill;
+        clip: false;
+        commands: live.commands;
+        stroke: live.has-stroke ? live.stroke-color : transparent;
+        stroke-width: live.has-stroke ? live.stroke-width : 0px;
+        stroke-line-cap: LineCap.round;
+        stroke-line-join: LineJoin.round;
+        fill: live.has-fill ? live.fill-color : transparent;
+    }
+}
