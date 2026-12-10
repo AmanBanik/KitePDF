@@ -100,6 +100,9 @@ export component FloatingToolbar inherits Rectangle {
     in property <int> reading-mode: 0;
     in property <int> preset: 0;
     in property <bool> lasso-active: false;
+    in property <bool> ocr-lasso-active: false;
+    in property <bool> scan-clean: false;
+    in property <bool> page-dark-mode: false;
     in property <bool> zen-mode: false;
     in property <bool> dark-mode: true;
 
@@ -113,6 +116,7 @@ export component FloatingToolbar inherits Rectangle {
     in property <int> sketch-seed: 1;
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
+    in property <bool> can-math-snap: false;
 
     callback prev-page();
     callback next-page();
@@ -125,6 +129,10 @@ export component FloatingToolbar inherits Rectangle {
     callback rotate-cw();
     callback set-preset(int);
     callback toggle-lasso();
+    callback toggle-ocr-lasso();
+    callback toggle-scan-clean();
+    callback toggle-page-dark();
+    callback math-snap-stroke();
     callback print-doc();
     callback toggle-theme();
     callback toggle-zen();
@@ -311,6 +319,15 @@ export component FloatingToolbar inherits Rectangle {
 
             HairlineDivider {}
 
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Snap";
+                    enabled: root.can-math-snap;
+                    min-w: 40px;
+                    clicked => { root.math-snap-stroke(); }
+                }
+            }
             VerticalLayout {
                 alignment: center;
                 PillButton {
@@ -505,6 +522,33 @@ export component FloatingToolbar inherits Rectangle {
                     label: root.lasso-active || root.active-tool == 7 ? "Lasso On" : "Pin Lasso";
                     active: root.lasso-active || root.active-tool == 7;
                     clicked => { root.toggle-lasso(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.ocr-lasso-active ? "OCR Box" : "OCR";
+                    active: root.ocr-lasso-active;
+                    clicked => { root.toggle-ocr-lasso(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Clean";
+                    active: root.scan-clean;
+                    clicked => { root.toggle-scan-clean(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "PgDark";
+                    active: root.page-dark-mode;
+                    clicked => { root.toggle-page-dark(); }
                 }
             }
 

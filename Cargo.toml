@@ -6,6 +6,7 @@ members = [
     "crates/kite-pdf-engine",
     "crates/kite-sketch",
     "crates/kite-crypto",
+    "crates/kite-ml",
     "crates/kite-utils",
     "crates/kite-ui",
 ]
@@ -19,6 +20,7 @@ repository = "https://github.com/AmanBanik/KitePDF"
 [workspace.dependencies]
 kite-core-types = { path = "crates/kite-core-types", version = "0.1.0" }
 kite-crypto = { path = "crates/kite-crypto", version = "0.1.0" }
+kite-ml = { path = "crates/kite-ml", version = "0.1.0" }
 kite-pdf-engine = { path = "crates/kite-pdf-engine", version = "0.1.0" }
 kite-sketch = { path = "crates/kite-sketch", version = "0.1.0" }
 kite-tile-cache = { path = "crates/kite-tile-cache", version = "0.1.0" }
@@ -30,7 +32,10 @@ dhat = "0.3.3"
 flate2 = "1.1.11"
 getrandom = "0.4.4"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+imageproc = { version = "0.27.0", default-features = false }
 lopdf = { version = "0.48.0", default-features = false }
+ndarray = "0.17.2"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "api-20"] }
 pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_8179", "image_025", "thread_safe"] }
 proptest = "1.12.0"
 rfd = "0.18.0"
@@ -45,6 +50,7 @@ subtle = "2.6.1"
 tar = "0.4.46"
 thiserror = "2.0.21"
 tracing = "0.1.44"
+tract-onnx = { version = "0.23.11", default-features = false }
 zeroize = { version = "1.9.2", features = ["derive"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

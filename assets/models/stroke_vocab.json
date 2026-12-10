@@ -1,0 +1,213 @@
+{
+  "sequence_len": 64,
+  "channels": [
+    "dx",
+    "dy",
+    "pen_down",
+    "pen_up"
+  ],
+  "quantized_onnx": "stroke_math_snap.onnx",
+  "quantized_sha256": "838810b7328c86aec05dc448346550edda2daabf0378fd2aac7d738b020c21cf",
+  "symbols": [
+    {
+      "symbol": "0",
+      "latex": "0",
+      "category": "digit"
+    },
+    {
+      "symbol": "1",
+      "latex": "1",
+      "category": "digit"
+    },
+    {
+      "symbol": "2",
+      "latex": "2",
+      "category": "digit"
+    },
+    {
+      "symbol": "3",
+      "latex": "3",
+      "category": "digit"
+    },
+    {
+      "symbol": "4",
+      "latex": "4",
+      "category": "digit"
+    },
+    {
+      "symbol": "5",
+      "latex": "5",
+      "category": "digit"
+    },
+    {
+      "symbol": "6",
+      "latex": "6",
+      "category": "digit"
+    },
+    {
+      "symbol": "7",
+      "latex": "7",
+      "category": "digit"
+    },
+    {
+      "symbol": "8",
+      "latex": "8",
+      "category": "digit"
+    },
+    {
+      "symbol": "9",
+      "latex": "9",
+      "category": "digit"
+    },
+    {
+      "symbol": "x",
+      "latex": "x",
+      "category": "variable"
+    },
+    {
+      "symbol": "y",
+      "latex": "y",
+      "category": "variable"
+    },
+    {
+      "symbol": "z",
+      "latex": "z",
+      "category": "variable"
+    },
+    {
+      "symbol": "n",
+      "latex": "n",
+      "category": "variable"
+    },
+    {
+      "symbol": "+",
+      "latex": "+",
+      "category": "operator"
+    },
+    {
+      "symbol": "-",
+      "latex": "-",
+      "category": "operator"
+    },
+    {
+      "symbol": "=",
+      "latex": "=",
+      "category": "relation"
+    },
+    {
+      "symbol": "/",
+      "latex": "/",
+      "category": "operator"
+    },
+    {
+      "symbol": "<",
+      "latex": "<",
+      "category": "relation"
+    },
+    {
+      "symbol": ">",
+      "latex": ">",
+      "category": "relation"
+    },
+    {
+      "symbol": "(",
+      "latex": "(",
+      "category": "delimiter"
+    },
+    {
+      "symbol": ")",
+      "latex": ")",
+      "category": "delimiter"
+    },
+    {
+      "symbol": "{",
+      "latex": "\\{",
+      "category": "delimiter"
+    },
+    {
+      "symbol": "}",
+      "latex": "\\}",
+      "category": "delimiter"
+    },
+    {
+      "symbol": "∑",
+      "latex": "\\sum",
+      "category": "calculus"
+    },
+    {
+      "symbol": "∏",
+      "latex": "\\prod",
+      "category": "calculus"
+    },
+    {
+      "symbol": "∫",
+      "latex": "\\int",
+      "category": "calculus"
+    },
+    {
+      "symbol": "∂",
+      "latex": "\\partial",
+      "category": "calculus"
+    },
+    {
+      "symbol": "∇",
+      "latex": "\\nabla",
+      "category": "calculus"
+    },
+    {
+      "symbol": "∞",
+      "latex": "\\infty",
+      "category": "symbol"
+    },
+    {
+      "symbol": "≤",
+      "latex": "\\leq",
+      "category": "relation"
+    },
+    {
+      "symbol": "≥",
+      "latex": "\\geq",
+      "category": "relation"
+    },
+    {
+      "symbol": "≠",
+      "latex": "\\neq",
+      "category": "relation"
+    },
+    {
+      "symbol": "≈",
+      "latex": "\\approx",
+      "category": "relation"
+    },
+    {
+      "symbol": "→",
+      "latex": "\\rightarrow",
+      "category": "arrow"
+    },
+    {
+      "symbol": "√",
+      "latex": "\\sqrt",
+      "category": "operator"
+    },
+    {
+      "symbol": "π",
+      "latex": "\\pi",
+      "category": "greek"
+    },
+    {
+      "symbol": "α",
+      "latex": "\\alpha",
+      "category": "greek"
+    },
+    {
+      "symbol": "θ",
+      "latex": "\\theta",
+      "category": "greek"
+    },
+    {
+      "symbol": "Δ",
+      "latex": "\\Delta",
+      "category": "greek"
+    }
+  ]
+}

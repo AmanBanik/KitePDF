@@ -28,6 +28,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 pub mod compositor;
 pub mod dialogs;
 pub mod gpu;
+pub mod ml_bridge;
 pub mod os_integration;
 pub mod print;
 pub mod sketch_bridge;
@@ -56,12 +57,14 @@ pub use slint_generated::{
 };
 
 use crate::compositor::{
-    capture_pin_snippet, compose_visible_tiles_with_rotation, compute_page_layouts, PageLayoutRect,
+    capture_pin_snippet, capture_region_rgba, compose_visible_tiles_with_filters,
+    compute_page_layouts, PageLayoutRect, TileFilterOptions,
 };
 use crate::dialogs::{pick_open_pdfs, pick_save_pdf};
 use crate::gpu::{
     low_power_wgpu_settings, probe_low_power_adapters, select_low_power_backend, DamageScheduler,
 };
+use crate::ml_bridge::MlBridge;
 use crate::os_integration::{CliArgs, OsIntegrationError};
 use crate::print::{print_document, PrintError, PrintRequest};
 use crate::sketch_bridge::{
@@ -192,6 +195,14 @@ fn compose_sketch_style(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LassoMode {
+    #[default]
+    None,
+    PinSnippet,
+    SelectionOcr,
+}
+
 struct PendingTextAnnotation {
     pane: PaneId,
     page_index: PageIndex,
@@ -230,7 +241,11 @@ struct AppController {
     pane_content_heights: [f32; 2],
     pin_images: HashMap<u64, Image>,
     search_hits: Vec<TextSearchHit>,
-    lasso_active: bool,
+    lasso_mode: LassoMode,
+    ml: MlBridge,
+    ocr_idle_timer: Option<slint::Timer>,
+    ocr_result_text: String,
+    ocr_result_meta: String,
     next_pin_id: u64,
     next_element_id: u64,
     stylus: StylusRouter,
@@ -273,7 +288,11 @@ impl AppController {
             pane_content_heights: [0.0, 0.0],
             pin_images: HashMap::new(),
             search_hits: Vec::new(),
-            lasso_active: false,
+            lasso_mode: LassoMode::None,
+            ml: MlBridge::new(),
+            ocr_idle_timer: None,
+            ocr_result_text: String::new(),
+            ocr_result_meta: String::new(),
             next_pin_id: 1,
             next_element_id: 1,
             stylus: StylusRouter::new(),
@@ -591,7 +610,7 @@ impl AppController {
             })
             .collect();
 
-        let composed = compose_visible_tiles_with_rotation(
+        let composed = compose_visible_tiles_with_filters(
             &self.engine,
             tab.doc_id,
             &layouts,
@@ -600,6 +619,10 @@ impl AppController {
             tab.effective_zoom_pct,
             tab.preset,
             tab.rotation_steps_cw,
+            TileFilterOptions {
+                scan_clean: tab.scan_clean,
+                page_dark_mode: tab.page_dark_mode,
+            },
         )
         .unwrap_or_else(|err| {
             warn!(error = %err, "tile composition error");
@@ -662,7 +685,11 @@ impl AppController {
             PaneId::Primary => 0,
             PaneId::Secondary => 1,
         });
-        window.set_lasso_active(self.lasso_active);
+        let _ = self.ml.unload_ocr_if_idle(Instant::now());
+        window.set_lasso_active(self.lasso_mode == LassoMode::PinSnippet);
+        window.set_ocr_lasso_active(self.lasso_mode == LassoMode::SelectionOcr);
+        window.set_ocr_result_text(SharedString::from(self.ocr_result_text.as_str()));
+        window.set_ocr_result_meta(SharedString::from(self.ocr_result_meta.as_str()));
         window.set_status_banner(SharedString::from(self.status_banner.as_str()));
 
         window.set_active_tool(self.stylus.active_tool.to_index());
@@ -759,6 +786,12 @@ impl AppController {
             window.set_zoom_label(SharedString::from(format_zoom_label(active)));
             window.set_can_undo(active.undo_redo.can_undo());
             window.set_can_redo(active.undo_redo.can_redo());
+            window.set_scan_clean(active.scan_clean);
+            window.set_page_dark_mode(active.page_dark_mode);
+            let has_ink = active.annotations.elements.iter().any(|el| {
+                el.page_index == active.current_page && matches!(el.kind, SketchKind::Ink { .. })
+            });
+            window.set_can_math_snap(has_ink);
             window.set_reading_mode(match active.reading_mode {
                 ReadingMode::Continuous => 0,
                 ReadingMode::SinglePage => 1,
@@ -780,6 +813,9 @@ impl AppController {
             window.set_zoom_label(SharedString::from("100%"));
             window.set_can_undo(false);
             window.set_can_redo(false);
+            window.set_scan_clean(false);
+            window.set_page_dark_mode(false);
+            window.set_can_math_snap(false);
             window.set_outline_items(ModelRc::from(Rc::new(VecModel::default())));
         }
 
@@ -1435,13 +1471,124 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         window.on_toggle_lasso(move || {
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
-                ctrl.lasso_active = !ctrl.lasso_active;
-                if ctrl.lasso_active {
+                if ctrl.lasso_mode == LassoMode::PinSnippet {
+                    ctrl.lasso_mode = LassoMode::None;
+                    if ctrl.stylus.active_tool == SketchTool::Lasso {
+                        ctrl.stylus.set_active_tool(SketchTool::Browse);
+                    }
+                } else {
+                    ctrl.lasso_mode = LassoMode::PinSnippet;
                     ctrl.stylus.set_active_tool(SketchTool::Lasso);
-                } else if ctrl.stylus.active_tool == SketchTool::Lasso {
-                    ctrl.stylus.set_active_tool(SketchTool::Browse);
                 }
             }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toggle_ocr_lasso(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if ctrl.lasso_mode == LassoMode::SelectionOcr {
+                    ctrl.lasso_mode = LassoMode::None;
+                    if ctrl.stylus.active_tool == SketchTool::Lasso {
+                        ctrl.stylus.set_active_tool(SketchTool::Browse);
+                    }
+                    ctrl.status_banner.clear();
+                } else {
+                    ctrl.lasso_mode = LassoMode::SelectionOcr;
+                    ctrl.stylus.set_active_tool(SketchTool::Lasso);
+                    ctrl.status_banner =
+                        String::from("Drag a box over text or equations for on-demand OCR");
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toggle_scan_clean(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                let pane = ctrl.workspace.split.active_pane;
+                if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                    tab.scan_clean = !tab.scan_clean;
+                    let enabled = tab.scan_clean;
+                    ctrl.status_banner = if enabled {
+                        String::from("Scan cleanup enabled (contrast & whitening)")
+                    } else {
+                        String::from("Scan cleanup disabled")
+                    };
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toggle_page_dark(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                let pane = ctrl.workspace.split.active_pane;
+                if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                    tab.page_dark_mode = !tab.page_dark_mode;
+                    let enabled = tab.page_dark_mode;
+                    ctrl.status_banner = if enabled {
+                        String::from("Diagram-preserving page dark mode enabled")
+                    } else {
+                        String::from("Diagram-preserving page dark mode disabled")
+                    };
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_math_snap_stroke(move || {
+            math_snap_active_tab(&ctrl_rc);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_dismiss_ocr_result(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.ocr_result_text.clear();
+                ctrl.ocr_result_meta.clear();
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_copy_ocr_result(move || {
+            ctrl_rc.borrow_mut().status_banner = String::from("Copied OCR text to clipboard");
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
             }
@@ -1466,7 +1613,11 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             if let Some(tool) = SketchTool::from_index(tool_id) {
                 let mut ctrl = ctrl_rc.borrow_mut();
                 ctrl.stylus.set_active_tool(tool);
-                ctrl.lasso_active = tool == SketchTool::Lasso;
+                ctrl.lasso_mode = if tool == SketchTool::Lasso {
+                    LassoMode::PinSnippet
+                } else {
+                    LassoMode::None
+                };
                 if tool != SketchTool::Text {
                     ctrl.pending_text = None;
                 }
@@ -1601,7 +1752,11 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
                 let mut ctrl = ctrl_rc.borrow_mut();
                 ctrl.stylus.set_active_tool(tool);
                 ctrl.stylus.close_radial_menu();
-                ctrl.lasso_active = tool == SketchTool::Lasso;
+                ctrl.lasso_mode = if tool == SketchTool::Lasso {
+                    LassoMode::PinSnippet
+                } else {
+                    LassoMode::None
+                };
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1676,7 +1831,12 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let weak = weak_win.clone();
         window.on_lasso_completed(move |pane_id, x, y, w, h| {
             let pane = index_to_pane(pane_id);
-            create_pin_from_lasso(&ctrl_rc, pane, x, y, w, h);
+            let mode = ctrl_rc.borrow().lasso_mode;
+            if mode == LassoMode::SelectionOcr {
+                run_ocr_from_lasso(&ctrl_rc, pane, x, y, w, h);
+            } else {
+                create_pin_from_lasso(&ctrl_rc, pane, x, y, w, h);
+            }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
             }
@@ -1875,6 +2035,146 @@ fn apply_active_zoom_mode(ctrl_rc: &Rc<RefCell<AppController>>, mode: ZoomMode) 
     ctrl.workspace.set_pane_zoom(pane, mode, vp_w, vp_h);
 }
 
+fn resolve_lasso_page_rect(
+    ctrl: &AppController,
+    pane: PaneId,
+    vp_x: f32,
+    vp_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+) -> Option<(TabDocument, PageIndex, PageRectPt)> {
+    let pane_idx = pane_to_index(pane);
+    let tab = ctrl.workspace.tab_for_pane(pane).cloned()?;
+    let canvas_x = vp_x;
+    let canvas_y = vp_y + tab.scroll_y_px;
+
+    let hit_page = *ctrl.pane_layouts[pane_idx].iter().find(|r| {
+        canvas_x + vp_w > r.x_px
+            && canvas_x < r.x_px + r.width_px
+            && canvas_y + vp_h > r.y_px
+            && canvas_y < r.y_px + r.height_px
+    })?;
+
+    let scale = hit_page.scale_px_per_pt.max(0.01);
+    let region_pt = PageRectPt {
+        left: ((canvas_x - hit_page.x_px).max(0.0)) / scale,
+        top: ((canvas_y - hit_page.y_px).max(0.0)) / scale,
+        right: ((canvas_x + vp_w - hit_page.x_px).min(hit_page.width_px)) / scale,
+        bottom: ((canvas_y + vp_h - hit_page.y_px).min(hit_page.height_px)) / scale,
+    };
+    Some((tab, hit_page.page_index, region_pt))
+}
+
+fn schedule_ocr_idle_unload(ctrl_rc: &Rc<RefCell<AppController>>, delay: std::time::Duration) {
+    let weak_ctrl = Rc::downgrade(ctrl_rc);
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::SingleShot, delay, move || {
+        let Some(rc) = weak_ctrl.upgrade() else {
+            return;
+        };
+        let still_active = {
+            let mut ctrl = rc.borrow_mut();
+            let _ = ctrl.ml.unload_ocr_if_idle(Instant::now());
+            ctrl.ml.is_ocr_loaded()
+        };
+        if still_active {
+            schedule_ocr_idle_unload(&rc, std::time::Duration::from_secs(30));
+        }
+    });
+    ctrl_rc.borrow_mut().ocr_idle_timer = Some(timer);
+}
+
+fn math_snap_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let pane = ctrl.workspace.split.active_pane;
+    let preferred_id = ctrl.stylus.selected_element_id;
+    let next_id = ctrl.next_element_id;
+    let Some(mut tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
+        ctrl.status_banner = String::from("Open a PDF before using Math-Snap");
+        return;
+    };
+
+    let result = ctrl.ml.snap_tab_ink(&mut tab, preferred_id, next_id);
+    match result {
+        Ok(outcome) => {
+            ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
+            if let Some(target_tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                *target_tab = tab;
+            }
+            ctrl.stylus.clear_selection();
+            let pct = (outcome.confidence * 100.0).round();
+            ctrl.status_banner = format!(
+                "Snapped '{}' ({pct:.0}% · {:.1} ms) — Ctrl+Z raw ink / Ctrl+Y redo",
+                outcome.symbol, outcome.latency_ms
+            );
+        }
+        Err(err) => {
+            ctrl.status_banner = format!("Math-Snap: {err}");
+        }
+    }
+}
+
+fn run_ocr_from_lasso(
+    ctrl_rc: &Rc<RefCell<AppController>>,
+    pane: PaneId,
+    vp_x: f32,
+    vp_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let resolved = {
+        let mut ctrl = ctrl_rc.borrow_mut();
+        ctrl.lasso_mode = LassoMode::None;
+        if ctrl.stylus.active_tool == SketchTool::Lasso {
+            ctrl.stylus.set_active_tool(SketchTool::Browse);
+        }
+        resolve_lasso_page_rect(&ctrl, pane, vp_x, vp_y, vp_w, vp_h)
+    };
+
+    let Some((tab, page_index, region_pt)) = resolved else {
+        ctrl_rc.borrow_mut().status_banner = String::from("OCR lasso missed page bounds");
+        return;
+    };
+
+    let mut cold_loaded = false;
+    let mut idle_delay = std::time::Duration::from_secs(300);
+    {
+        let mut ctrl = ctrl_rc.borrow_mut();
+        let deskew_mode = if tab.scan_clean {
+            crate::ml_bridge::OcrDeskewMode::AutoDeskew
+        } else {
+            crate::ml_bridge::OcrDeskewMode::None
+        };
+        match capture_region_rgba(&ctrl.engine, tab.doc_id, page_index, region_pt, tab.preset) {
+            Ok((rgba, w, h)) => match ctrl.ml.recognize_ocr_crop(&rgba, w, h, deskew_mode) {
+                Ok(res) => {
+                    cold_loaded = res.model_was_cold_loaded;
+                    idle_delay = ctrl.ml.ocr_idle_timeout();
+                    let pct = (res.confidence * 100.0).round();
+                    ctrl.ocr_result_meta = format!("{pct:.0}% · {:.1} ms", res.latency_ms);
+                    ctrl.ocr_result_text = if res.text.is_empty() {
+                        String::from("(no text detected)")
+                    } else {
+                        res.text
+                    };
+                    ctrl.status_banner =
+                        String::from("Selection OCR ready (unloads after 5m idle)");
+                }
+                Err(err) => {
+                    ctrl.status_banner = format!("Selection OCR: {err}");
+                }
+            },
+            Err(err) => {
+                ctrl.status_banner = format!("OCR crop failed: {err}");
+            }
+        }
+    }
+
+    if cold_loaded {
+        schedule_ocr_idle_unload(ctrl_rc, idle_delay);
+    }
+}
+
 fn create_pin_from_lasso(
     ctrl_rc: &Rc<RefCell<AppController>>,
     pane: PaneId,
@@ -1884,45 +2184,15 @@ fn create_pin_from_lasso(
     vp_h: f32,
 ) {
     let mut ctrl = ctrl_rc.borrow_mut();
-    ctrl.lasso_active = false;
-    let pane_idx = pane_to_index(pane);
-    let Some(tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
-        return;
-    };
-
-    let canvas_x = vp_x;
-    let canvas_y = vp_y + tab.scroll_y_px;
-
-    let Some(&hit_page) = ctrl.pane_layouts[pane_idx].iter().find(|r| {
-        canvas_x + vp_w > r.x_px
-            && canvas_x < r.x_px + r.width_px
-            && canvas_y + vp_h > r.y_px
-            && canvas_y < r.y_px + r.height_px
-    }) else {
+    ctrl.lasso_mode = LassoMode::None;
+    let Some((tab, page_index, region_pt)) =
+        resolve_lasso_page_rect(&ctrl, pane, vp_x, vp_y, vp_w, vp_h)
+    else {
         ctrl.status_banner = String::from("Pin lasso missed page bounds");
         return;
     };
 
-    let scale = hit_page.scale_px_per_pt.max(0.01);
-    let left_pt = ((canvas_x - hit_page.x_px).max(0.0)) / scale;
-    let top_pt = ((canvas_y - hit_page.y_px).max(0.0)) / scale;
-    let right_pt = ((canvas_x + vp_w - hit_page.x_px).min(hit_page.width_px)) / scale;
-    let bottom_pt = ((canvas_y + vp_h - hit_page.y_px).min(hit_page.height_px)) / scale;
-
-    let region_pt = PageRectPt {
-        left: left_pt,
-        top: top_pt,
-        right: right_pt,
-        bottom: bottom_pt,
-    };
-
-    match capture_pin_snippet(
-        &ctrl.engine,
-        tab.doc_id,
-        hit_page.page_index,
-        region_pt,
-        tab.preset,
-    ) {
+    match capture_pin_snippet(&ctrl.engine, tab.doc_id, page_index, region_pt, tab.preset) {
         Ok(image) => {
             let id = ctrl.next_pin_id;
             ctrl.next_pin_id = ctrl.next_pin_id.saturating_add(1);
@@ -1931,7 +2201,7 @@ fn create_pin_from_lasso(
                 spec: PinSnippetSpec {
                     id,
                     doc_id: tab.doc_id,
-                    page_index: hit_page.page_index,
+                    page_index,
                     region_pt,
                     opacity: 0.92,
                 },
@@ -1939,7 +2209,7 @@ fn create_pin_from_lasso(
                 y_px: (vp_y + 24.0).min(360.0),
                 width_px: vp_w.clamp(160.0, 420.0),
                 height_px: (vp_h + 29.0).clamp(120.0, 340.0),
-                title: format!("Page {} Pin", hit_page.page_index + 1),
+                title: format!("Page {} Pin", page_index + 1),
             });
             ctrl.status_banner.clear();
         }
@@ -2421,7 +2691,11 @@ fn apply_stylus_action(
             }
         }
         StylusAction::RadialMenuUpdated(state) => {
-            ctrl.lasso_active = state.active_tool == SketchTool::Lasso && !state.open;
+            if state.active_tool == SketchTool::Lasso && !state.open {
+                ctrl.lasso_mode = LassoMode::PinSnippet;
+            } else if ctrl.lasso_mode == LassoMode::PinSnippet {
+                ctrl.lasso_mode = LassoMode::None;
+            }
         }
         StylusAction::None
         | StylusAction::SuppressedPalmTouch

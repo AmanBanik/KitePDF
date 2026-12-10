@@ -71,6 +71,10 @@ pub struct TabDocument {
     pub reading_mode: ReadingMode,
     /// Document rendering optimization preset.
     pub preset: RenderPreset,
+    /// Enable pure-Rust classical CV scan cleanup (contrast & background whitening).
+    pub scan_clean: bool,
+    /// Enable diagram-preserving dark-mode luminance inversion on visible PDF pages.
+    pub page_dark_mode: bool,
     /// Sketch-Vector annotations belonging to this document tab.
     pub annotations: SketchDocument,
     /// Per-tab undo/redo snapshot history for annotation edits.
@@ -282,6 +286,8 @@ impl WorkspaceState {
             rotation_steps_cw: 0,
             reading_mode: ReadingMode::default(),
             preset: RenderPreset::default(),
+            scan_clean: false,
+            page_dark_mode: false,
             annotations: SketchDocument::new(),
             undo_redo: UndoRedoStack::new(),
             source_bytes: None,

@@ -1,0 +1,41 @@
+#![forbid(unsafe_code)]
+//! Classical computer vision filters and lean edge ML inference for `KitePDF`.
+//!
+//! - [`cv`]: pure-Rust scan deskewing, gamma contrast/whitening, and diagram-preserving dark mode.
+//! - [`stroke_snap`]: pure-Rust `tract-onnx` online-stroke recognizer (`< 10 ms` CPU, `< 10 MB`).
+//! - [`selection_ocr`]: strictly on-demand lazy-loaded `ort` selection OCR with 5-minute idle unload.
+
+pub mod cv;
+pub mod selection_ocr;
+pub mod stroke_snap;
+
+pub use cv::{
+    apply_scan_filters, deskew_image, diagram_preserving_dark_mode, enhance_scanned_page,
+    estimate_skew_angle_deg, ScanFilterConfig,
+};
+pub use selection_ocr::{
+    ctc_greedy_decode, preprocess_ocr_patch, OcrConfig, OcrRecognition, SelectionOcrEngine,
+    DEFAULT_IDLE_UNLOAD_SECS,
+};
+pub use stroke_snap::{
+    normalize_online_stroke, MathSnapEngine, MathSnapResult, SnapCandidate, StrokeSample,
+    StrokeVocabEntry, MAX_STROKE_MODEL_BYTES, NUM_CHANNELS, SEQUENCE_LEN,
+};
+
+/// Errors produced by `kite-ml` CV and ML pipelines.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MlError {
+    /// Input dimensions, pixel buffer lengths, or filter parameters were invalid.
+    #[error("invalid image or filter input: {0}")]
+    InvalidInput(String),
+    /// Requested ONNX model or dictionary asset does not exist or exceeds budget.
+    #[error("model asset unavailable: {0}")]
+    ModelNotFound(String),
+    /// Dynamic ONNX Runtime shared library is missing or failed to initialize.
+    #[error("onnx runtime unavailable: {0}")]
+    RuntimeUnavailable(String),
+    /// Model loading or runtime inference failed.
+    #[error("inference error: {0}")]
+    Inference(String),
+}

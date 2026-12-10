@@ -1,10 +1,12 @@
 //! Damage-driven page layout calculation, visible `512x512` tile composition,
 //! and high-DPI Exam-Mode Pin Snippet bitmap capture.
 
+use image::RgbaImage;
 use kite_core_types::{
     DocId, EngineError, PageIndex, PageMetrics, PageRectPt, ReadingMode, RenderPreset,
     RenderRequest, TileBitmap, TileKey, TilePriority, MAX_ZOOM_PCT, MIN_ZOOM_PCT, TILE_SIZE_PX,
 };
+use kite_ml::{diagram_preserving_dark_mode, enhance_scanned_page};
 use kite_pdf_engine::PdfEngine;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
@@ -170,6 +172,15 @@ pub fn compose_visible_tiles(
     )
 }
 
+/// Optional pure-Rust classical CV filters applied per visible tile during composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TileFilterOptions {
+    /// Gamma contrast + neutral background whitening for faint/dingy scanned notes.
+    pub scan_clean: bool,
+    /// Diagram-preserving dark-mode luminance inversion for comfortable night reading.
+    pub page_dark_mode: bool,
+}
+
 /// Composes visible `512x512` PDF tiles while applying `rotation_steps_cw` (`0..4`)
 /// clockwise rotation in `90°` increments.
 ///
@@ -188,6 +199,38 @@ pub fn compose_visible_tiles_with_rotation(
     zoom_pct: u16,
     preset: RenderPreset,
     rotation_steps_cw: u8,
+) -> Result<Vec<ComposedTile>, UiError> {
+    compose_visible_tiles_with_filters(
+        engine,
+        doc_id,
+        layouts,
+        scroll_y_px,
+        viewport_h_px,
+        zoom_pct,
+        preset,
+        rotation_steps_cw,
+        TileFilterOptions::default(),
+    )
+}
+
+/// Composes visible `512x512` PDF tiles with rotation and pure-Rust CV filters.
+///
+/// # Errors
+/// Returns [`UiError::Engine`] if `PDFium` fails to rasterize a visible tile or `doc_id` is invalid.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compositor pass requires explicit viewport, zoom, preset, rotation, and CV filter options"
+)]
+pub fn compose_visible_tiles_with_filters(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    layouts: &[PageLayoutRect],
+    scroll_y_px: f32,
+    viewport_h_px: f32,
+    zoom_pct: u16,
+    preset: RenderPreset,
+    rotation_steps_cw: u8,
+    filters: TileFilterOptions,
 ) -> Result<Vec<ComposedTile>, UiError> {
     if layouts.is_empty() || !viewport_h_px.is_finite() || viewport_h_px <= 0.0 {
         return Ok(Vec::new());
@@ -261,7 +304,7 @@ pub fn compose_visible_tiles_with_rotation(
                     preset,
                 })?;
 
-                let image = bitmap_to_rotated_slint_image(&bitmap, rot);
+                let image = bitmap_to_filtered_rotated_slint_image(&bitmap, rot, filters);
                 tiles.push(ComposedTile {
                     key,
                     x_px: layout.x_px + u32_to_f32_px(disp_x),
@@ -282,18 +325,18 @@ pub fn compose_visible_tiles_with_rotation(
     Ok(tiles)
 }
 
-/// Captures a high-DPI (`250%`) cropped image for an Exam-Mode Pin Snippet card.
+/// Captures a high-DPI (`250%`) cropped raw RGBA8 buffer for pin snippets or on-demand OCR.
 ///
 /// # Errors
 /// Returns [`UiError::InvalidPinRegion`] if `region_pt` is empty or non-finite,
 /// or [`UiError::Engine`] if `PDFium` fails to rasterize an intersecting tile.
-pub fn capture_pin_snippet(
+pub fn capture_region_rgba(
     engine: &PdfEngine,
     doc_id: DocId,
     page_index: PageIndex,
     region_pt: PageRectPt,
     preset: RenderPreset,
-) -> Result<Image, UiError> {
+) -> Result<(Vec<u8>, u32, u32), UiError> {
     if !region_pt.left.is_finite()
         || !region_pt.top.is_finite()
         || !region_pt.right.is_finite()
@@ -382,8 +425,57 @@ pub fn capture_pin_snippet(
         }
     }
 
+    Ok((out, crop_w, crop_h))
+}
+
+/// Captures a high-DPI (`250%`) cropped image for an Exam-Mode Pin Snippet card.
+///
+/// # Errors
+/// Returns [`UiError::InvalidPinRegion`] if `region_pt` is empty or non-finite,
+/// or [`UiError::Engine`] if `PDFium` fails to rasterize an intersecting tile.
+pub fn capture_pin_snippet(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    page_index: PageIndex,
+    region_pt: PageRectPt,
+    preset: RenderPreset,
+) -> Result<Image, UiError> {
+    let (out, crop_w, crop_h) = capture_region_rgba(engine, doc_id, page_index, region_pt, preset)?;
     let pixel_buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&out, crop_w, crop_h);
     Ok(Image::from_rgba8(pixel_buf))
+}
+
+fn bitmap_to_filtered_rotated_slint_image(
+    bitmap: &TileBitmap,
+    rotation_steps_cw: u8,
+    filters: TileFilterOptions,
+) -> Image {
+    if !filters.scan_clean && !filters.page_dark_mode {
+        return bitmap_to_rotated_slint_image(bitmap, rotation_steps_cw);
+    }
+
+    let Some(mut img) =
+        RgbaImage::from_raw(bitmap.width(), bitmap.height(), bitmap.rgba().to_vec())
+    else {
+        return bitmap_to_rotated_slint_image(bitmap, rotation_steps_cw);
+    };
+
+    if filters.scan_clean {
+        if let Ok(cleaned) = enhance_scanned_page(&img, 1.25, 228) {
+            img = cleaned;
+        }
+    }
+    if filters.page_dark_mode {
+        if let Ok(dark) = diagram_preserving_dark_mode(&img) {
+            img = dark;
+        }
+    }
+
+    let filtered_bitmap = TileBitmap::new(img.width(), img.height(), img.into_raw());
+    match filtered_bitmap {
+        Ok(bmp) => bitmap_to_rotated_slint_image(&bmp, rotation_steps_cw),
+        Err(_) => bitmap_to_rotated_slint_image(bitmap, rotation_steps_cw),
+    }
 }
 
 /// Converts a [`TileBitmap`] into a Slint [`Image`], optionally rotating pixels clockwise

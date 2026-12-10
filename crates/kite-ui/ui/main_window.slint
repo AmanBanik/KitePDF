@@ -61,6 +61,12 @@ export component MainWindow inherits Window {
     in property <int> reading-mode: 0;
     in property <int> preset: 0;
     in property <bool> lasso-active: false;
+    in property <bool> ocr-lasso-active: false;
+    in property <bool> scan-clean: false;
+    in property <bool> page-dark-mode: false;
+    in property <bool> can-math-snap: false;
+    in property <string> ocr-result-text: "";
+    in property <string> ocr-result-meta: "";
     in property <string> status-banner: "";
     in property <string> active-doc-title: "";
 
@@ -163,6 +169,12 @@ export component MainWindow inherits Window {
     callback rotate-cw();
     callback set-preset(int);
     callback toggle-lasso();
+    callback toggle-ocr-lasso();
+    callback toggle-scan-clean();
+    callback toggle-page-dark();
+    callback math-snap-stroke();
+    callback dismiss-ocr-result();
+    callback copy-ocr-result();
     callback print-doc();
 
     // Sketch-Vector & 2-in-1 Stylus callbacks
@@ -307,6 +319,14 @@ export component MainWindow inherits Window {
             keys: @keys(Control + Shift + "t");
             activated => { root.open-toolkit-dialog(); }
         }
+        KeyBinding {
+            keys: @keys(Control + "m");
+            activated => { root.math-snap-stroke(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + Shift + "o");
+            activated => { root.toggle-ocr-lasso(); }
+        }
 
         key-pressed(event) => {
             if ((event.text == Key.Delete || event.text == Key.Backspace)
@@ -417,7 +437,7 @@ export component MainWindow inherits Window {
                         split-orientation: root.split-orientation;
                         split-ratio <=> root.split-ratio;
                         active-pane-id: root.active-pane-id;
-                        lasso-active: root.lasso-active;
+                        lasso-active: root.lasso-active || root.ocr-lasso-active;
                         active-tool: root.active-tool;
                         text-editor-open: root.text-editor-open;
                         text-editor-x: root.text-editor-x;
@@ -502,8 +522,97 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    // On-demand Selection OCR result strip (copies cleanly with zero background spin)
+                    if (root.ocr-result-text != ""): Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - toolbar-float.height - self.height - 24px;
+                        width: min(parent.width - 48px, 540px);
+                        height: 44px;
+                        border-radius: KiteTheme.radius-md;
+                        background: KiteTheme.elevated-bg;
+                        border-width: 1px;
+                        border-color: KiteTheme.accent;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            alignment: center;
+
+                            Text {
+                                text: "OCR";
+                                color: KiteTheme.accent;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+
+                            ocr-box := TextInput {
+                                horizontal-stretch: 1;
+                                text: root.ocr-result-text;
+                                read-only: true;
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-mono;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            if (root.ocr-result-meta != ""): Text {
+                                text: root.ocr-result-meta;
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-mono;
+                                font-size: 10px;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 48px;
+                                height: 26px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: ocr-copy-touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent;
+                                Text {
+                                    text: "Copy";
+                                    color: #ffffff;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                ocr-copy-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        ocr-box.select-all();
+                                        ocr-box.copy();
+                                        root.copy-ocr-result();
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 24px;
+                                height: 26px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: ocr-close-touch.has-hover ? KiteTheme.hover-bg : transparent;
+                                Text {
+                                    text: "×";
+                                    color: KiteTheme.text-secondary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                ocr-close-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.dismiss-ocr-result(); }
+                                }
+                            }
+                        }
+                    }
+
                     // Floating contextual toolbar (auto-hides in Zen mode)
-                    FloatingToolbar {
+                    toolbar-float := FloatingToolbar {
                         x: (parent.width - self.width) / 2;
                         y: parent.height - self.height - 14px;
                         visible-bar: !root.zen-mode && root.page-count > 0;
@@ -513,6 +622,10 @@ export component MainWindow inherits Window {
                         reading-mode: root.reading-mode;
                         preset: root.preset;
                         lasso-active: root.lasso-active;
+                        ocr-lasso-active: root.ocr-lasso-active;
+                        scan-clean: root.scan-clean;
+                        page-dark-mode: root.page-dark-mode;
+                        can-math-snap: root.can-math-snap;
                         zen-mode: root.zen-mode;
                         dark-mode: root.dark-mode;
                         active-tool: root.active-tool;
@@ -536,6 +649,10 @@ export component MainWindow inherits Window {
                         rotate-cw => { root.rotate-cw(); }
                         set-preset(p) => { root.set-preset(p); }
                         toggle-lasso => { root.toggle-lasso(); }
+                        toggle-ocr-lasso => { root.toggle-ocr-lasso(); }
+                        toggle-scan-clean => { root.toggle-scan-clean(); }
+                        toggle-page-dark => { root.toggle-page-dark(); }
+                        math-snap-stroke => { root.math-snap-stroke(); }
                         print-doc => { root.print-doc(); }
                         toggle-theme => { root.toggle-theme(); }
                         toggle-zen => { root.toggle-zen(); }
