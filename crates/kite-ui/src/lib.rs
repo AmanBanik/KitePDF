@@ -12,15 +12,18 @@ use kite_core_types::{
     EngineError, OutlineNode, PageIndex, PageRectPt, PinSnippetSpec, Point2D, ReadingMode,
     RenderPreset, Rgba8, TextSearchHit, ZoomMode, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
 };
+use kite_crypto::{CryptoError, EncryptOptions, PdfPermissions, ProtectionMode};
 use kite_pdf_engine::{PdfEngine, PdfEngineConfig};
 use kite_sketch::{
     FillStyle, SketchDocument, SketchElement, SketchError, SketchFontFamily, SketchKind,
     SketchStyle,
 };
+use kite_utils::{ExportImageFormat, PageSizePreset, PptxExportMode};
 use slint::language::{DragAction, PointerEvent, PointerEventButton, PointerEventKind};
 use slint::{Color, Image, ModelRc, SharedString, VecModel};
 use thiserror::Error;
 use tracing::{info, warn};
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub mod compositor;
 pub mod dialogs;
@@ -29,6 +32,7 @@ pub mod os_integration;
 pub mod print;
 pub mod sketch_bridge;
 pub mod stylus;
+pub mod toolkit_bridge;
 pub mod workspace;
 
 pub use slint::ComponentHandle;
@@ -67,6 +71,12 @@ use crate::sketch_bridge::{
 use crate::stylus::{
     PointerKind, PointerPhase, PointerSample, SketchTool, StylusAction, StylusRouter,
 };
+use crate::toolkit_bridge::{
+    apply_page_surgery_to_file, compile_images_to_pdf_file, export_pdf_pages_as_images,
+    export_pdf_to_pptx_file, merge_pdf_files, open_possibly_encrypted_pdf, pick_export_folder,
+    pick_image_files, pick_merge_pdfs, pick_save_pptx, protect_and_save_pdf, OpenPdfOutcome,
+    PasscodeValidationUi, PdfTabSource,
+};
 use crate::workspace::{
     load_session, save_session, PaneId, PinSnippetItem, TabDocument, TabId, WorkspaceState,
 };
@@ -103,6 +113,14 @@ pub enum UiError {
     #[error("Sketch annotation error: {0}")]
     Sketch(#[from] SketchError),
 
+    /// AES-256 PDF password protection or decryption failure.
+    #[error("Encryption error: {0}")]
+    Crypto(#[from] CryptoError),
+
+    /// Offline document toolkit failure.
+    #[error("Document toolkit error: {0}")]
+    Utils(#[from] kite_utils::UtilsError),
+
     /// Attempted to save annotations for a tab with neither a disk path nor PDF bytes.
     #[error("no source PDF available for saving annotations")]
     NoSourcePdf,
@@ -128,6 +146,27 @@ struct PendingTextAnnotation {
     anchor_pt: Point2D,
     viewport_x_px: f32,
     viewport_y_px: f32,
+}
+
+enum PasswordPromptKind {
+    Protect,
+    Unlock(PathBuf),
+}
+
+enum ToolkitStatus {
+    None,
+    Success(String),
+    Error(String),
+}
+
+impl ToolkitStatus {
+    fn as_ui(&self) -> (&str, bool) {
+        match self {
+            Self::None => ("", false),
+            Self::Success(msg) => (msg.as_str(), false),
+            Self::Error(msg) => (msg.as_str(), true),
+        }
+    }
 }
 
 struct AppController {
@@ -156,6 +195,16 @@ struct AppController {
     status_banner: String,
     damage: DamageScheduler,
     session_path: Option<PathBuf>,
+    password_dialog_open: bool,
+    password_prompt_kind: PasswordPromptKind,
+    password_doc_title: String,
+    password_mode: ProtectionMode,
+    password_secret: Zeroizing<String>,
+    password_error: String,
+    toolkit_dialog_open: bool,
+    toolkit_merge_paths: Vec<PathBuf>,
+    toolkit_image_paths: Vec<PathBuf>,
+    toolkit_status: ToolkitStatus,
 }
 
 impl AppController {
@@ -186,6 +235,16 @@ impl AppController {
             status_banner: String::new(),
             damage: DamageScheduler::new(),
             session_path: default_session_path(),
+            password_dialog_open: false,
+            password_prompt_kind: PasswordPromptKind::Protect,
+            password_doc_title: String::new(),
+            password_mode: ProtectionMode::QuickPermutation6,
+            password_secret: Zeroizing::new(String::new()),
+            password_error: String::new(),
+            toolkit_dialog_open: false,
+            toolkit_merge_paths: Vec::new(),
+            toolkit_image_paths: Vec::new(),
+            toolkit_status: ToolkitStatus::None,
         }
     }
 
@@ -223,39 +282,104 @@ impl AppController {
         u64::try_from(self.start_instant.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn open_pdf_path(&mut self, path: &Path) -> Result<TabId, UiError> {
-        let (doc_id, metadata, pages) = self.engine.open_file(path, None)?;
-        let outline = self.engine.outline_tree(doc_id).unwrap_or_default();
-        let imported_annotations = match std::fs::read(path) {
-            Ok(bytes) => match kite_sketch::pdf_export::import_annotations_from_pdf_bytes(&bytes) {
-                Ok(doc) => doc,
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "no KiteMeta annotations imported");
-                    SketchDocument::new()
-                }
-            },
-            Err(_) => SketchDocument::new(),
-        };
-        let max_imported_id = imported_annotations
-            .elements
-            .iter()
-            .map(|e| e.id)
-            .max()
-            .unwrap_or(0);
+    fn open_pdf_path(&mut self, path: &Path) -> Result<Option<TabId>, UiError> {
+        match open_possibly_encrypted_pdf(&self.engine, path, None)? {
+            OpenPdfOutcome::Opened {
+                doc_id,
+                metadata,
+                pages,
+                outline,
+                annotations,
+                source_bytes,
+            } => {
+                let tab_id = self.mount_opened_pdf(
+                    Some(path.to_path_buf()),
+                    doc_id,
+                    &metadata,
+                    pages,
+                    outline,
+                    annotations,
+                    source_bytes,
+                );
+                Ok(Some(tab_id))
+            }
+            OpenPdfOutcome::PasswordRequired { path, .. } => {
+                self.open_unlock_prompt(&path);
+                Ok(None)
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mounts an already-loaded PDF engine handle with its extracted metadata and annotations"
+    )]
+    fn mount_opened_pdf(
+        &mut self,
+        path: Option<PathBuf>,
+        doc_id: kite_core_types::DocId,
+        metadata: &kite_core_types::DocumentMetadata,
+        pages: Vec<kite_core_types::PageMetrics>,
+        outline: Vec<OutlineNode>,
+        annotations: SketchDocument,
+        source_bytes: Option<Vec<u8>>,
+    ) -> TabId {
+        let max_imported_id = annotations.elements.iter().map(|e| e.id).max().unwrap_or(0);
         if max_imported_id >= self.next_element_id {
             self.next_element_id = max_imported_id.saturating_add(1);
         }
 
-        let tab_id =
-            self.workspace
-                .open_tab(doc_id, Some(path.to_path_buf()), &metadata, pages, outline);
+        let tab_id = self
+            .workspace
+            .open_tab(doc_id, path, metadata, pages, outline);
         if let Some(tab) = self.workspace.tabs.iter_mut().find(|t| t.tab_id == tab_id) {
             tab.preset = self.default_preset;
-            tab.annotations = imported_annotations;
+            tab.annotations = annotations;
+            tab.source_bytes = source_bytes;
         }
         self.search_hits.clear();
         self.status_banner.clear();
-        Ok(tab_id)
+        tab_id
+    }
+
+    fn open_unlock_prompt(&mut self, path: &Path) {
+        self.password_secret.zeroize();
+        self.password_error.clear();
+        self.password_prompt_kind = PasswordPromptKind::Unlock(path.to_path_buf());
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Encrypted PDF")
+            .clone_into(&mut self.password_doc_title);
+        self.password_dialog_open = true;
+    }
+
+    fn open_protect_prompt(&mut self) {
+        let active_title = self
+            .workspace
+            .tab_for_pane(self.workspace.split.active_pane)
+            .or_else(|| self.workspace.active_tab_doc())
+            .map(|t| t.title.clone());
+        let Some(title) = active_title else {
+            self.status_banner = String::from("Open a PDF document before locking it");
+            return;
+        };
+        self.password_secret.zeroize();
+        self.password_error.clear();
+        self.password_prompt_kind = PasswordPromptKind::Protect;
+        self.password_mode = ProtectionMode::QuickPermutation6;
+        self.password_doc_title = title;
+        self.password_dialog_open = true;
+    }
+
+    fn clear_password_dialog(&mut self, window: Option<&MainWindow>) {
+        self.password_secret.zeroize();
+        self.password_error.clear();
+        self.password_prompt_kind = PasswordPromptKind::Protect;
+        self.password_dialog_open = false;
+        if let Some(win) = window {
+            win.set_password_value(SharedString::new());
+            win.set_password_show(false);
+        }
     }
 
     fn close_tab_by_id(&mut self, tab_id: TabId) {
@@ -290,7 +414,10 @@ impl AppController {
         let mut restored_tabs = Vec::new();
         for path in &snapshot.open_paths {
             match self.open_pdf_path(path) {
-                Ok(tab_id) => restored_tabs.push(tab_id),
+                Ok(Some(tab_id)) => restored_tabs.push(tab_id),
+                Ok(None) => {
+                    warn!(path = %path.display(), "skipped encrypted tab during session restore");
+                }
                 Err(err) => {
                     warn!(path = %path.display(), error = %err, "failed to restore session tab");
                 }
@@ -542,6 +669,7 @@ impl AppController {
         }
 
         self.sync_active_tab_panel(window);
+        self.sync_modal_dialogs(window);
         let weak = window.as_weak();
         self.damage.mark_damaged(move || {
             if let Some(win) = weak.upgrade() {
@@ -571,6 +699,7 @@ impl AppController {
         {
             window.set_current_page(u32_to_i32_saturating(active.current_page + 1));
             window.set_page_count(u32_to_i32_saturating(active.page_count));
+            window.set_active_doc_title(SharedString::from(active.title.as_str()));
             window.set_zoom_label(SharedString::from(format_zoom_label(active)));
             window.set_can_undo(active.undo_redo.can_undo());
             window.set_can_redo(active.undo_redo.can_redo());
@@ -591,6 +720,7 @@ impl AppController {
         } else {
             window.set_current_page(0);
             window.set_page_count(0);
+            window.set_active_doc_title(SharedString::new());
             window.set_zoom_label(SharedString::from("100%"));
             window.set_can_undo(false);
             window.set_can_redo(false);
@@ -626,6 +756,40 @@ impl AppController {
             })
             .collect();
         window.set_pins(ModelRc::from(Rc::new(VecModel::from(ui_pins))));
+    }
+
+    fn sync_modal_dialogs(&self, window: &MainWindow) {
+        window.set_password_dialog_open(self.password_dialog_open);
+        window.set_password_is_unlock(matches!(
+            self.password_prompt_kind,
+            PasswordPromptKind::Unlock(_)
+        ));
+        window.set_password_doc_title(SharedString::from(self.password_doc_title.as_str()));
+        window.set_password_mode(match self.password_mode {
+            ProtectionMode::StrongPassphrase => 1,
+            ProtectionMode::QuickPermutation6 | _ => 0,
+        });
+        window.set_password_error(SharedString::from(self.password_error.as_str()));
+        sync_password_validation_ui(&self.password_secret, self.password_mode, window);
+
+        window.set_toolkit_dialog_open(self.toolkit_dialog_open);
+        let merge_labels: Vec<SharedString> = self
+            .toolkit_merge_paths
+            .iter()
+            .map(|p| path_display_label(p))
+            .collect();
+        window.set_toolkit_merge_files(ModelRc::from(Rc::new(VecModel::from(merge_labels))));
+
+        let image_labels: Vec<SharedString> = self
+            .toolkit_image_paths
+            .iter()
+            .map(|p| path_display_label(p))
+            .collect();
+        window.set_toolkit_image_files(ModelRc::from(Rc::new(VecModel::from(image_labels))));
+
+        let (tk_msg, tk_err) = self.toolkit_status.as_ui();
+        window.set_toolkit_status_message(SharedString::from(tk_msg));
+        window.set_toolkit_status_is_error(tk_err);
     }
 }
 
@@ -773,7 +937,9 @@ fn handle_headless_check(cli: &CliArgs) -> Result<(), UiError> {
     let mut ctrl = AppController::new(engine, cli.preset.into());
 
     for path in &cli.files {
-        let tab_id = ctrl.open_pdf_path(path)?;
+        let Some(tab_id) = ctrl.open_pdf_path(path)? else {
+            return Err(UiError::Engine(EngineError::EncryptedDocument));
+        };
         let Some(tab) = ctrl.workspace.tabs.iter().find(|t| t.tab_id == tab_id) else {
             continue;
         };
@@ -1523,6 +1689,8 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             }
         });
     }
+
+    wire_password_and_toolkit_callbacks(window, controller);
 }
 
 fn step_active_page(ctrl_rc: &Rc<RefCell<AppController>>, delta: i32) {
@@ -2123,6 +2291,699 @@ fn commit_pending_text(ctrl_rc: &Rc<RefCell<AppController>>, pane: PaneId, raw_t
         tab.dirty = true;
     }
     ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "central wiring of password protection and offline document toolkit modal callbacks"
+)]
+fn wire_password_and_toolkit_callbacks(
+    window: &MainWindow,
+    controller: &Rc<RefCell<AppController>>,
+) {
+    let weak_win = window.as_weak();
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_open_protect_dialog(move || {
+            ctrl_rc.borrow_mut().open_protect_prompt();
+            if let Some(win) = weak.upgrade() {
+                win.set_password_value(SharedString::new());
+                win.set_password_show(false);
+                win.set_password_allow_printing(true);
+                win.set_password_allow_copying(false);
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_password_edited(move |raw| {
+            let secret = Zeroizing::new(raw.to_string());
+            let mode = {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.password_error.clear();
+                ctrl.password_secret = secret;
+                ctrl.password_mode
+            };
+            if let Some(win) = weak.upgrade() {
+                let ctrl = ctrl_rc.borrow();
+                win.set_password_error(SharedString::new());
+                sync_password_validation_ui(&ctrl.password_secret, mode, &win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_password_mode_changed(move |mode_idx| {
+            let mode = if mode_idx == 1 {
+                ProtectionMode::StrongPassphrase
+            } else {
+                ProtectionMode::QuickPermutation6
+            };
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.password_mode = mode;
+                ctrl.password_error.clear();
+            }
+            if let Some(win) = weak.upgrade() {
+                let ctrl = ctrl_rc.borrow();
+                win.set_password_error(SharedString::new());
+                sync_password_validation_ui(&ctrl.password_secret, mode, &win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_submit_protect_pdf(move || {
+            let Some(win) = weak.upgrade() else {
+                return;
+            };
+            let secret = Zeroizing::new(win.get_password_value().to_string());
+            let allow_printing = win.get_password_allow_printing();
+            let allow_copying = win.get_password_allow_copying();
+
+            let (mode, tab_snapshot) = {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                let mode = ctrl.password_mode;
+                if let Err(err) = kite_crypto::validate_and_wrap(&secret, mode) {
+                    ctrl.password_error = err.to_string();
+                    ctrl.sync_ui(&win);
+                    return;
+                }
+                let pane = ctrl.workspace.split.active_pane;
+                let tab = ctrl
+                    .workspace
+                    .tab_for_pane(pane)
+                    .or_else(|| ctrl.workspace.active_tab_doc())
+                    .cloned();
+                (mode, tab)
+            };
+
+            let Some(tab) = tab_snapshot else {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.password_error = String::from("No active PDF tab to protect");
+                ctrl.sync_ui(&win);
+                return;
+            };
+
+            let base_name = tab
+                .path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or(tab.title.as_str());
+            let default_name = format!("{base_name}_protected.pdf");
+            let Some(output_path) = pick_save_pdf(&default_name) else {
+                return;
+            };
+
+            let mut permissions = PdfPermissions::restricted();
+            permissions.printable = allow_printing;
+            permissions.high_quality_print = allow_printing;
+            permissions.copyable = allow_copying;
+
+            let opts = EncryptOptions {
+                user_passcode: secret,
+                owner_passphrase: None,
+                mode,
+                permissions,
+                encrypt_metadata: true,
+            };
+
+            let result = protect_and_save_pdf(
+                tab.path.as_deref(),
+                tab.source_bytes.as_deref(),
+                &tab.annotations,
+                &output_path,
+                &opts,
+            );
+
+            let mut ctrl = ctrl_rc.borrow_mut();
+            match result {
+                Ok(saved_path) => {
+                    let label = saved_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("PDF");
+                    ctrl.status_banner = format!("Protected PDF saved to {label}");
+                    ctrl.clear_password_dialog(Some(&win));
+                }
+                Err(err) => {
+                    ctrl.password_error = err.to_string();
+                }
+            }
+            ctrl.sync_ui(&win);
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_submit_unlock_pdf(move || {
+            let Some(win) = weak.upgrade() else {
+                return;
+            };
+            let secret = Zeroizing::new(win.get_password_value().to_string());
+            let pending_path = match &ctrl_rc.borrow().password_prompt_kind {
+                PasswordPromptKind::Unlock(p) => Some(p.clone()),
+                PasswordPromptKind::Protect => None,
+            };
+            let Some(path) = pending_path else {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.clear_password_dialog(Some(&win));
+                ctrl.sync_ui(&win);
+                return;
+            };
+
+            let mut ctrl = ctrl_rc.borrow_mut();
+            match open_possibly_encrypted_pdf(&ctrl.engine, &path, Some(&secret)) {
+                Ok(OpenPdfOutcome::Opened {
+                    doc_id,
+                    metadata,
+                    pages,
+                    outline,
+                    annotations,
+                    source_bytes,
+                }) => {
+                    let label = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("PDF")
+                        .to_owned();
+                    ctrl.mount_opened_pdf(
+                        Some(path),
+                        doc_id,
+                        &metadata,
+                        pages,
+                        outline,
+                        annotations,
+                        source_bytes,
+                    );
+                    ctrl.clear_password_dialog(Some(&win));
+                    ctrl.status_banner = format!("Unlocked {label}");
+                }
+                Ok(OpenPdfOutcome::PasswordRequired { .. })
+                | Err(UiError::Crypto(CryptoError::WrongPassword)) => {
+                    ctrl.password_error =
+                        String::from("Incorrect password. Please verify and try again.");
+                }
+                Err(err) => {
+                    ctrl.password_error = err.to_string();
+                }
+            }
+            ctrl.sync_ui(&win);
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_dismiss_password_dialog(move || {
+            let win_opt = weak.upgrade();
+            let mut ctrl = ctrl_rc.borrow_mut();
+            ctrl.clear_password_dialog(win_opt.as_ref());
+            if let Some(win) = win_opt {
+                ctrl.sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_open_toolkit_dialog(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_dialog_open = true;
+                ctrl.toolkit_status = ToolkitStatus::None;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_dismiss_toolkit_dialog(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_dialog_open = false;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_merge_add(move || {
+            let picked = pick_merge_pdfs();
+            if picked.is_empty() {
+                return;
+            }
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_merge_paths.extend(picked);
+                ctrl.toolkit_status = ToolkitStatus::None;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_merge_move_up(move |idx| {
+            if let Ok(i) = usize::try_from(idx) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if i > 0 && i < ctrl.toolkit_merge_paths.len() {
+                    ctrl.toolkit_merge_paths.swap(i, i - 1);
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_merge_move_down(move |idx| {
+            if let Ok(i) = usize::try_from(idx) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if i + 1 < ctrl.toolkit_merge_paths.len() {
+                    ctrl.toolkit_merge_paths.swap(i, i + 1);
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_merge_remove(move |idx| {
+            if let Ok(i) = usize::try_from(idx) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if i < ctrl.toolkit_merge_paths.len() {
+                    ctrl.toolkit_merge_paths.remove(i);
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_merge_clear(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_merge_paths.clear();
+                ctrl.toolkit_status = ToolkitStatus::None;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_merge_execute(move || {
+            let paths = ctrl_rc.borrow().toolkit_merge_paths.clone();
+            if paths.len() < 2 {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_status =
+                    ToolkitStatus::Error(String::from("Select at least 2 PDF files to merge."));
+                if let Some(win) = weak.upgrade() {
+                    ctrl.sync_ui(&win);
+                }
+                return;
+            }
+            let Some(out_path) = pick_save_pdf("merged.pdf") else {
+                return;
+            };
+            let res = merge_pdf_files(&paths, &out_path);
+            let mut ctrl = ctrl_rc.borrow_mut();
+            match res {
+                Ok(saved) => {
+                    let label = saved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("merged.pdf");
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Success(format!("Merged {} PDFs into {label}", paths.len()));
+                }
+                Err(err) => {
+                    ctrl.toolkit_status = ToolkitStatus::Error(format!("Merge failed: {err}"));
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl.sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_surgery_execute(move |spec| {
+            let tab_snapshot = {
+                let ctrl = ctrl_rc.borrow();
+                let pane = ctrl.workspace.split.active_pane;
+                ctrl.workspace
+                    .tab_for_pane(pane)
+                    .or_else(|| ctrl.workspace.active_tab_doc())
+                    .cloned()
+            };
+            let Some(tab) = tab_snapshot else {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_status =
+                    ToolkitStatus::Error(String::from("Open a PDF document first."));
+                if let Some(win) = weak.upgrade() {
+                    ctrl.sync_ui(&win);
+                }
+                return;
+            };
+            if let Err(err_msg) =
+                crate::toolkit_bridge::parse_page_surgery_spec(spec.as_str(), tab.page_count)
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_status = ToolkitStatus::Error(err_msg);
+                if let Some(win) = weak.upgrade() {
+                    ctrl.sync_ui(&win);
+                }
+                return;
+            }
+
+            let stem = tab
+                .path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or(tab.title.as_str());
+            let default_name = format!("{stem}_edited.pdf");
+            let Some(out_path) = pick_save_pdf(&default_name) else {
+                return;
+            };
+
+            let res = apply_page_surgery_to_file(
+                tab.path.as_deref(),
+                tab.source_bytes.as_deref(),
+                &tab.annotations,
+                spec.as_str(),
+                tab.page_count,
+                &out_path,
+            );
+
+            let mut ctrl = ctrl_rc.borrow_mut();
+            match res {
+                Ok((saved, kept_pages)) => {
+                    let label = saved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("edited.pdf");
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Success(format!("Saved {kept_pages} page(s) to {label}"));
+                }
+                Err(err) => {
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Error(format!("Page surgery failed: {err}"));
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl.sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_images_add(move || {
+            let picked = pick_image_files();
+            if picked.is_empty() {
+                return;
+            }
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_image_paths.extend(picked);
+                ctrl.toolkit_status = ToolkitStatus::None;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_images_remove(move |idx| {
+            if let Ok(i) = usize::try_from(idx) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if i < ctrl.toolkit_image_paths.len() {
+                    ctrl.toolkit_image_paths.remove(i);
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_images_clear(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_image_paths.clear();
+                ctrl.toolkit_status = ToolkitStatus::None;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_images_execute(move |preset_idx| {
+            let paths = ctrl_rc.borrow().toolkit_image_paths.clone();
+            if paths.is_empty() {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_status =
+                    ToolkitStatus::Error(String::from("Add at least 1 image file first."));
+                if let Some(win) = weak.upgrade() {
+                    ctrl.sync_ui(&win);
+                }
+                return;
+            }
+            let preset = match preset_idx {
+                1 => PageSizePreset::A4,
+                2 => PageSizePreset::Letter,
+                _ => PageSizePreset::FitImage,
+            };
+            let Some(out_path) = pick_save_pdf("images_bundle.pdf") else {
+                return;
+            };
+            let res = compile_images_to_pdf_file(&paths, preset, &out_path);
+            let mut ctrl = ctrl_rc.borrow_mut();
+            match res {
+                Ok((saved, count)) => {
+                    let label = saved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("images.pdf");
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Success(format!("Compiled {count} image(s) into {label}"));
+                }
+                Err(err) => {
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Error(format!("Images to PDF failed: {err}"));
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl.sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_export_images_execute(move |range_spec, dpi_idx, fmt_idx| {
+            let tab_snapshot = {
+                let ctrl = ctrl_rc.borrow();
+                let pane = ctrl.workspace.split.active_pane;
+                ctrl.workspace
+                    .tab_for_pane(pane)
+                    .or_else(|| ctrl.workspace.active_tab_doc())
+                    .cloned()
+            };
+            let Some(tab) = tab_snapshot else {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_status =
+                    ToolkitStatus::Error(String::from("Open a PDF document first."));
+                if let Some(win) = weak.upgrade() {
+                    ctrl.sync_ui(&win);
+                }
+                return;
+            };
+            if let Err(err_msg) =
+                crate::toolkit_bridge::parse_page_range_list(range_spec.as_str(), tab.page_count)
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_status = ToolkitStatus::Error(err_msg);
+                if let Some(win) = weak.upgrade() {
+                    ctrl.sync_ui(&win);
+                }
+                return;
+            }
+            let Some(out_dir) = pick_export_folder() else {
+                return;
+            };
+
+            let dpi = match dpi_idx {
+                0 => 150,
+                2 => 600,
+                _ => 300,
+            };
+            let format = match fmt_idx {
+                1 => ExportImageFormat::Webp,
+                2 => ExportImageFormat::Jpeg,
+                _ => ExportImageFormat::Png,
+            };
+
+            let mut ctrl = ctrl_rc.borrow_mut();
+            match export_pdf_pages_as_images(
+                &ctrl.engine,
+                tab.doc_id,
+                tab.page_count,
+                range_spec.as_str(),
+                dpi,
+                format,
+                &out_dir,
+            ) {
+                Ok(written) => {
+                    ctrl.toolkit_status = ToolkitStatus::Success(format!(
+                        "Exported {} page image(s) at {dpi} DPI to {}",
+                        written.len(),
+                        out_dir.display()
+                    ));
+                }
+                Err(err) => {
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Error(format!("Image export failed: {err}"));
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl.sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win;
+        window.on_toolkit_export_pptx_execute(move |mode_idx, dpi_idx| {
+            let tab_snapshot = {
+                let ctrl = ctrl_rc.borrow();
+                let pane = ctrl.workspace.split.active_pane;
+                ctrl.workspace
+                    .tab_for_pane(pane)
+                    .or_else(|| ctrl.workspace.active_tab_doc())
+                    .cloned()
+            };
+            let Some(tab) = tab_snapshot else {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.toolkit_status =
+                    ToolkitStatus::Error(String::from("Open a PDF document first."));
+                if let Some(win) = weak.upgrade() {
+                    ctrl.sync_ui(&win);
+                }
+                return;
+            };
+            let Some(out_path) = pick_save_pptx(&tab.title) else {
+                return;
+            };
+
+            let mode = if mode_idx == 1 {
+                PptxExportMode::EditableLayoutBlocks
+            } else {
+                PptxExportMode::LosslessVisualSlides
+            };
+            let dpi = if dpi_idx == 1 { 300 } else { 150 };
+
+            let mut ctrl = ctrl_rc.borrow_mut();
+            let source = PdfTabSource {
+                path: tab.path.as_deref(),
+                bytes: tab.source_bytes.as_deref(),
+                annotations: &tab.annotations,
+            };
+            match export_pdf_to_pptx_file(&ctrl.engine, tab.doc_id, source, mode, dpi, &out_path) {
+                Ok(saved) => {
+                    let label = saved
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("slides.pptx");
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Success(format!("Exported PPTX to {label}"));
+                }
+                Err(err) => {
+                    ctrl.toolkit_status =
+                        ToolkitStatus::Error(format!("PPTX export failed: {err}"));
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl.sync_ui(&win);
+            }
+        });
+    }
+}
+
+fn sync_password_validation_ui(
+    secret: &Zeroizing<String>,
+    mode: ProtectionMode,
+    window: &MainWindow,
+) {
+    let status = PasscodeValidationUi::evaluate(secret.as_str(), mode);
+    window.set_password_valid(status.is_valid);
+    window.set_password_has_invalid(status.has_invalid_chars);
+    window.set_password_validation_label(SharedString::from(status.label.as_str()));
+    window.set_password_strength_ratio(status.strength_ratio);
+    window.set_password_strength_label(SharedString::from(status.strength_label.as_str()));
+}
+
+fn path_display_label(path: &Path) -> SharedString {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| path.display().to_string(), ToOwned::to_owned);
+    SharedString::from(name)
 }
 
 fn default_session_path() -> Option<PathBuf> {

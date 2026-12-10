@@ -113,6 +113,8 @@ export component FloatingToolbar inherits Rectangle {
     callback print-doc();
     callback toggle-theme();
     callback toggle-zen();
+    callback open-protect-dialog();
+    callback open-toolkit-dialog();
 
     // Sketch-Vector & Save callbacks
     callback select-tool(int);
@@ -463,6 +465,22 @@ export component FloatingToolbar inherits Rectangle {
                 PillButton {
                     label: "Print";
                     clicked => { root.print-doc(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Lock";
+                    clicked => { root.open-protect-dialog(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Tools";
+                    clicked => { root.open-toolkit-dialog(); }
                 }
             }
 

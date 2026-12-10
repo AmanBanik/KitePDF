@@ -15,6 +15,8 @@ import { Sidebar } from "sidebar.slint";
 import { SplitPane } from "split_pane.slint";
 import { PinSnippetOverlay } from "pin_snippet.slint";
 import { RadialPieMenu } from "radial_menu.slint";
+import { PasswordDialog } from "password_dialog.slint";
+import { ToolkitDialog } from "toolkit_dialog.slint";
 
 export {
     KiteTheme,
@@ -57,6 +59,38 @@ export component MainWindow inherits Window {
     in property <int> preset: 0;
     in property <bool> lasso-active: false;
     in property <string> status-banner: "";
+    in property <string> active-doc-title: "";
+
+    // Password Protection / Unlock modal state
+    in-out property <bool> password-dialog-open: false;
+    in property <bool> password-is-unlock: false;
+    in property <string> password-doc-title: "";
+    in-out property <int> password-mode: 0;
+    in-out property <string> password-value: "";
+    in-out property <bool> password-show: false;
+    in-out property <bool> password-allow-printing: true;
+    in-out property <bool> password-allow-copying: false;
+    in property <bool> password-valid: false;
+    in property <bool> password-has-invalid: false;
+    in property <string> password-validation-label: "Letters 0/3 · Digits 0/3";
+    in property <float> password-strength-ratio: 0.0;
+    in property <string> password-strength-label: "Enter 10–128 characters";
+    in property <string> password-error: "";
+
+    // Offline Document Toolkit modal state
+    in-out property <bool> toolkit-dialog-open: false;
+    in-out property <int> toolkit-active-tab: 0;
+    in property <[string]> toolkit-merge-files;
+    in-out property <string> toolkit-surgery-spec: "";
+    in property <[string]> toolkit-image-files;
+    in-out property <int> toolkit-image-preset: 0;
+    in-out property <string> toolkit-export-range: "all";
+    in-out property <int> toolkit-export-dpi-idx: 1;
+    in-out property <int> toolkit-export-format-idx: 0;
+    in-out property <int> toolkit-pptx-mode-idx: 0;
+    in-out property <int> toolkit-pptx-dpi-idx: 0;
+    in property <string> toolkit-status-message: "";
+    in property <bool> toolkit-status-is-error: false;
 
     // Sketch-Vector toolbar & radial pie menu state
     in property <int> active-tool: 0;
@@ -153,8 +187,40 @@ export component MainWindow inherits Window {
     callback set-pin-opacity(int, float);
     callback close-pin(int);
 
+    // Password protection & Document Toolkit callbacks
+    callback open-protect-dialog();
+    callback open-toolkit-dialog();
+    callback password-edited(string);
+    callback password-mode-changed(int);
+    callback submit-protect-pdf();
+    callback submit-unlock-pdf();
+    callback dismiss-password-dialog();
+
+    callback toolkit-merge-add();
+    callback toolkit-merge-move-up(int);
+    callback toolkit-merge-move-down(int);
+    callback toolkit-merge-remove(int);
+    callback toolkit-merge-clear();
+    callback toolkit-merge-execute();
+    callback toolkit-surgery-execute(string);
+    callback toolkit-images-add();
+    callback toolkit-images-remove(int);
+    callback toolkit-images-clear();
+    callback toolkit-images-execute(int);
+    callback toolkit-export-images-execute(string, int, int);
+    callback toolkit-export-pptx-execute(int, int);
+    callback dismiss-toolkit-dialog();
+
     changed dark-mode => {
         KiteTheme.dark-mode = root.dark-mode;
+    }
+
+    changed password-dialog-open => {
+        if (root.password-dialog-open) {
+            password-dialog.focus-input();
+        } else {
+            key-handler.focus();
+        }
     }
 
     key-handler := FocusScope {
@@ -220,8 +286,26 @@ export component MainWindow inherits Window {
             keys: @keys(Control + "-");
             activated => { root.zoom-out(); }
         }
+        KeyBinding {
+            keys: @keys(Control + Shift + "l");
+            activated => { root.open-protect-dialog(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + Shift + "t");
+            activated => { root.open-toolkit-dialog(); }
+        }
 
         key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.password-dialog-open) {
+                    root.dismiss-password-dialog();
+                    return accept;
+                }
+                if (root.toolkit-dialog-open) {
+                    root.dismiss-toolkit-dialog();
+                    return accept;
+                }
+            }
             if (event.text == Key.Tab && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
                 root.toggle-zen();
                 return accept;
@@ -419,6 +503,8 @@ export component MainWindow inherits Window {
                         print-doc => { root.print-doc(); }
                         toggle-theme => { root.toggle-theme(); }
                         toggle-zen => { root.toggle-zen(); }
+                        open-protect-dialog => { root.open-protect-dialog(); }
+                        open-toolkit-dialog => { root.open-toolkit-dialog(); }
                         select-tool(t) => { root.select-tool(t); }
                         select-color(c) => { root.select-color(c); }
                         cycle-fill-style => { root.cycle-fill-style(); }
@@ -430,6 +516,67 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
+
+        password-dialog := PasswordDialog {
+            open: root.password-dialog-open;
+            is-unlock-prompt: root.password-is-unlock;
+            document-title: root.password-doc-title;
+            mode <=> root.password-mode;
+            password <=> root.password-value;
+            show-password <=> root.password-show;
+            allow-printing <=> root.password-allow-printing;
+            allow-copying <=> root.password-allow-copying;
+            validation-valid: root.password-valid;
+            validation-has-invalid: root.password-has-invalid;
+            validation-label: root.password-validation-label;
+            strength-ratio: root.password-strength-ratio;
+            strength-label: root.password-strength-label;
+            error-message: root.password-error;
+
+            password-edited(txt) => { root.password-edited(txt); }
+            mode-changed(m) => { root.password-mode-changed(m); }
+            submit-protect => { root.submit-protect-pdf(); }
+            submit-unlock => { root.submit-unlock-pdf(); }
+            dismiss => { root.dismiss-password-dialog(); }
+        }
+
+        ToolkitDialog {
+            open: root.toolkit-dialog-open;
+            active-tab <=> root.toolkit-active-tab;
+            has-active-doc: root.page-count > 0;
+            active-doc-title: root.active-doc-title;
+            active-doc-pages: root.page-count;
+            merge-files: root.toolkit-merge-files;
+            surgery-spec <=> root.toolkit-surgery-spec;
+            image-files: root.toolkit-image-files;
+            image-page-preset <=> root.toolkit-image-preset;
+            export-range <=> root.toolkit-export-range;
+            export-dpi-idx <=> root.toolkit-export-dpi-idx;
+            export-format-idx <=> root.toolkit-export-format-idx;
+            pptx-mode-idx <=> root.toolkit-pptx-mode-idx;
+            pptx-dpi-idx <=> root.toolkit-pptx-dpi-idx;
+            status-message: root.toolkit-status-message;
+            status-is-error: root.toolkit-status-is-error;
+
+            merge-add-files => { root.toolkit-merge-add(); }
+            merge-move-up(idx) => { root.toolkit-merge-move-up(idx); }
+            merge-move-down(idx) => { root.toolkit-merge-move-down(idx); }
+            merge-remove(idx) => { root.toolkit-merge-remove(idx); }
+            merge-clear => { root.toolkit-merge-clear(); }
+            merge-execute => { root.toolkit-merge-execute(); }
+            surgery-execute(spec) => { root.toolkit-surgery-execute(spec); }
+            images-add-files => { root.toolkit-images-add(); }
+            images-remove(idx) => { root.toolkit-images-remove(idx); }
+            images-clear => { root.toolkit-images-clear(); }
+            images-execute(preset) => { root.toolkit-images-execute(preset); }
+            export-images-execute(range, dpi-idx, fmt-idx) => {
+                root.toolkit-export-images-execute(range, dpi-idx, fmt-idx);
+            }
+            export-pptx-execute(mode-idx, dpi-idx) => {
+                root.toolkit-export-pptx-execute(mode-idx, dpi-idx);
+            }
+            dismiss => { root.dismiss-toolkit-dialog(); }
         }
     }
 }

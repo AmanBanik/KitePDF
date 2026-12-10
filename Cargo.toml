@@ -5,6 +5,8 @@ members = [
     "crates/kite-tile-cache",
     "crates/kite-pdf-engine",
     "crates/kite-sketch",
+    "crates/kite-crypto",
+    "crates/kite-utils",
     "crates/kite-ui",
 ]
 
@@ -16,15 +18,18 @@ repository = "https://github.com/AmanBanik/KitePDF"
 
 [workspace.dependencies]
 kite-core-types = { path = "crates/kite-core-types", version = "0.1.0" }
+kite-crypto = { path = "crates/kite-crypto", version = "0.1.0" }
 kite-pdf-engine = { path = "crates/kite-pdf-engine", version = "0.1.0" }
 kite-sketch = { path = "crates/kite-sketch", version = "0.1.0" }
 kite-tile-cache = { path = "crates/kite-tile-cache", version = "0.1.0" }
+kite-utils = { path = "crates/kite-utils", version = "0.1.0" }
 
 clap = { version = "4.6.10", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 dhat = "0.3.3"
 flate2 = "1.1.11"
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+getrandom = "0.4.4"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 lopdf = { version = "0.48.0", default-features = false }
 pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_8179", "image_025", "thread_safe"] }
 proptest = "1.12.0"
@@ -36,9 +41,12 @@ skrifa = "0.44.0"
 slint = { version = "1.19.1", features = ["renderer-femtovg-wgpu", "unstable-wgpu-30", "backend-winit"] }
 slint-build = "1.19.1"
 subsetter = { version = "0.2.6", default-features = false }
+subtle = "2.6.1"
 tar = "0.4.46"
 thiserror = "2.0.21"
 tracing = "0.1.44"
+zeroize = { version = "1.9.2", features = ["derive"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

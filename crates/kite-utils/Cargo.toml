@@ -1,0 +1,19 @@
+[package]
+name = "kite-utils"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Offline document toolkit (merge, page surgery, images-to-PDF, image extraction, PDF-to-PPTX) for KitePDF"
+
+[lints]
+workspace = true
+
+[dependencies]
+image.workspace = true
+kite-core-types.workspace = true
+kite-pdf-engine.workspace = true
+lopdf.workspace = true
+thiserror.workspace = true
+zip.workspace = true

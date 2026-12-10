@@ -1,0 +1,897 @@
+import { KiteTheme } from "theme.slint";
+
+component ToolkitButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <length> min-w: 76px;
+    callback clicked();
+
+    height: 30px;
+    min-width: root.min-w;
+    border-radius: KiteTheme.radius-sm;
+    background: root.primary
+        ? (root.enabled ? (touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent) : KiteTheme.hover-bg)
+        : (touch.has-hover && root.enabled ? KiteTheme.hover-bg : KiteTheme.active-tab-bg);
+    border-width: root.primary ? 0px : 1px;
+    border-color: KiteTheme.hairline-strong;
+    opacity: root.enabled ? 1.0 : 0.46;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: (root.primary && root.enabled) ? #ffffff : KiteTheme.text-primary;
+            font-family: KiteTheme.font-sans;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+component ToolkitOptionPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> mono: false;
+    callback clicked();
+
+    height: 28px;
+    horizontal-stretch: 1;
+    border-radius: KiteTheme.radius-sm;
+    background: root.active ? KiteTheme.accent-soft : (touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg);
+    border-width: 1px;
+    border-color: root.active ? KiteTheme.accent : KiteTheme.hairline-strong;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    Text {
+        text: root.label;
+        color: root.active ? KiteTheme.accent : KiteTheme.text-primary;
+        font-family: root.mono ? KiteTheme.font-mono : KiteTheme.font-sans;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SmallRowControl inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 22px;
+    height: 22px;
+    border-radius: 4px;
+    background: touch.has-hover && root.enabled ? KiteTheme.hover-bg : transparent;
+    border-width: 1px;
+    border-color: KiteTheme.hairline;
+    opacity: root.enabled ? 1.0 : 0.35;
+
+    Text {
+        text: root.label;
+        color: root.danger && touch.has-hover ? KiteTheme.danger : KiteTheme.text-secondary;
+        font-family: KiteTheme.font-mono;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component ToolkitDialog inherits Rectangle {
+    in property <bool> open: false;
+    // 0 = Merge PDFs, 1 = Page Surgery, 2 = Images to PDF, 3 = Export Images, 4 = PDF to PPTX
+    in-out property <int> active-tab: 0;
+
+    in property <bool> has-active-doc: false;
+    in property <string> active-doc-title: "";
+    in property <int> active-doc-pages: 0;
+
+    // Tab 0: Merge PDFs
+    in property <[string]> merge-files;
+    // Tab 1: Page Surgery
+    in-out property <string> surgery-spec: "";
+    // Tab 2: Images to PDF
+    in property <[string]> image-files;
+    in-out property <int> image-page-preset: 0; // 0 = Fit Image, 1 = A4, 2 = Letter
+    // Tab 3: Export Images
+    in-out property <string> export-range: "all";
+    in-out property <int> export-dpi-idx: 1; // 0 = 150, 1 = 300, 2 = 600
+    in-out property <int> export-format-idx: 0; // 0 = PNG, 1 = WebP, 2 = JPEG
+    // Tab 4: PDF to PPTX
+    in-out property <int> pptx-mode-idx: 0; // 0 = Lossless Visual Slides, 1 = Editable Layout Blocks
+    in-out property <int> pptx-dpi-idx: 0; // 0 = 150, 1 = 300
+
+    // Operation feedback banner
+    in property <string> status-message: "";
+    in property <bool> status-is-error: false;
+
+    callback merge-add-files();
+    callback merge-move-up(int);
+    callback merge-move-down(int);
+    callback merge-remove(int);
+    callback merge-clear();
+    callback merge-execute();
+
+    callback surgery-execute(string);
+
+    callback images-add-files();
+    callback images-remove(int);
+    callback images-clear();
+    callback images-execute(int);
+
+    callback export-images-execute(string, int, int);
+    callback export-pptx-execute(int, int);
+    callback dismiss();
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+    background: KiteTheme.scrim-bg;
+
+    // Swallow underlying canvas pointer events while modal is open
+    TouchArea {
+        width: 100%;
+        height: 100%;
+    }
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+
+            modal-card := Rectangle {
+                width: 600px;
+                border-radius: KiteTheme.radius-lg;
+                background: KiteTheme.elevated-bg;
+                border-width: 1px;
+                border-color: KiteTheme.hairline-strong;
+                clip: true;
+
+                TouchArea {}
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    // Header row
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+
+                            Text {
+                                text: "Offline Document Toolkit";
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+
+                            Text {
+                                text: root.has-active-doc
+                                    ? ("Active: " + root.active-doc-title + " (" + root.active-doc-pages + " pages)")
+                                    : "No active PDF tab open (Merge & Images to PDF remain available)";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: close-tk-touch.has-hover ? KiteTheme.hover-bg : transparent;
+
+                                Text {
+                                    text: "×";
+                                    color: close-tk-touch.has-hover ? KiteTheme.danger : KiteTheme.text-secondary;
+                                    font-size: 15px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                close-tk-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.dismiss(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5-Tab segmented bar
+                    Rectangle {
+                        height: 34px;
+                        border-radius: KiteTheme.radius-sm;
+                        background: KiteTheme.hover-bg;
+                        border-width: 1px;
+                        border-color: KiteTheme.hairline;
+
+                        HorizontalLayout {
+                            padding: 3px;
+                            spacing: 3px;
+
+                            for tab-item[idx] in [
+                                "Merge PDFs",
+                                "Page Surgery",
+                                "Images to PDF",
+                                "Export Images",
+                                "PDF to PPTX",
+                            ]: Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 4px;
+                                background: root.active-tab == idx ? KiteTheme.active-tab-bg : transparent;
+                                border-width: root.active-tab == idx ? 1px : 0px;
+                                border-color: root.active-tab == idx ? KiteTheme.hairline-strong : transparent;
+
+                                Text {
+                                    text: tab-item;
+                                    color: root.active-tab == idx ? KiteTheme.accent : KiteTheme.text-secondary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 11px;
+                                    font-weight: root.active-tab == idx ? 600 : 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.active-tab = idx; }
+                                }
+                            }
+                        }
+                    }
+
+                    // Tab 0: Merge PDFs
+                    if (root.active-tab == 0): VerticalLayout {
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Combine multiple PDFs in order while preserving outlines & pages.";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+
+                            ToolkitButton {
+                                label: "+ Add PDFs";
+                                clicked => { root.merge-add-files(); }
+                            }
+
+                            ToolkitButton {
+                                label: "Clear";
+                                enabled: root.merge-files.length > 0;
+                                clicked => { root.merge-clear(); }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 172px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: KiteTheme.active-tab-bg;
+                            border-width: 1px;
+                            border-color: KiteTheme.hairline-strong;
+                            clip: true;
+
+                            if (root.merge-files.length == 0): VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "Click '+ Add PDFs' to queue 2 or more PDF files to merge.";
+                                    color: KiteTheme.text-muted;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            if (root.merge-files.length > 0): Flickable {
+                                width: 100%;
+                                height: 100%;
+                                content-height: merge-list-col.preferred-height;
+
+                                merge-list-col := VerticalLayout {
+                                    width: 100%;
+                                    padding: 6px;
+                                    spacing: 4px;
+
+                                    for file-label[idx] in root.merge-files: Rectangle {
+                                        height: 30px;
+                                        border-radius: 5px;
+                                        background: KiteTheme.hover-bg;
+                                        border-width: 1px;
+                                        border-color: KiteTheme.hairline;
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 6px;
+                                            spacing: 6px;
+
+                                            Text {
+                                                text: (idx + 1) + ".";
+                                                color: KiteTheme.text-muted;
+                                                font-family: KiteTheme.font-mono;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: file-label;
+                                                color: KiteTheme.text-primary;
+                                                font-family: KiteTheme.font-sans;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                SmallRowControl {
+                                                    label: "↑";
+                                                    enabled: idx > 0;
+                                                    clicked => { root.merge-move-up(idx); }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                SmallRowControl {
+                                                    label: "↓";
+                                                    enabled: idx + 1 < root.merge-files.length;
+                                                    clicked => { root.merge-move-down(idx); }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                SmallRowControl {
+                                                    label: "×";
+                                                    danger: true;
+                                                    clicked => { root.merge-remove(idx); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            ToolkitButton {
+                                label: "Merge & Save";
+                                primary: true;
+                                min-w: 118px;
+                                enabled: root.merge-files.length >= 2;
+                                clicked => { root.merge-execute(); }
+                            }
+                        }
+                    }
+
+                    // Tab 1: Page Surgery
+                    if (root.active-tab == 1): VerticalLayout {
+                        spacing: 10px;
+
+                        Text {
+                            text: root.has-active-doc
+                                ? ("Specify 1-based pages for '" + root.active-doc-title + "' (total " + root.active-doc-pages + " pages):")
+                                : "Open a PDF document first to perform Page Surgery.";
+                            color: KiteTheme.text-secondary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        Rectangle {
+                            height: 36px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: KiteTheme.active-tab-bg;
+                            border-width: 1px;
+                            border-color: surgery-input.has-focus ? KiteTheme.focus-ring : KiteTheme.hairline-strong;
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+
+                                surgery-input := TextInput {
+                                    text <=> root.surgery-spec;
+                                    color: KiteTheme.text-primary;
+                                    font-family: KiteTheme.font-mono;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    single-line: true;
+
+                                    accepted => {
+                                        if (root.has-active-doc && root.surgery-spec != "") {
+                                            root.surgery-execute(self.text);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (root.surgery-spec == "" && !surgery-input.has-focus): Text {
+                                x: 11px;
+                                y: 0px;
+                                height: 100%;
+                                text: "e.g. 1-3, 5r90, 4";
+                                color: KiteTheme.text-muted;
+                                font-family: KiteTheme.font-mono;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            border-radius: KiteTheme.radius-sm;
+                            background: KiteTheme.hover-bg;
+                            border-width: 1px;
+                            border-color: KiteTheme.hairline;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: "Expression Syntax (1-based page indices)";
+                                    color: KiteTheme.text-primary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "• Ranges & reordering: '1-3, 5, 4' or reverse '5-1'\n• Rotation suffix: '5r90', '2-4r180', '1r270'\n• Deletion: simply omit pages you want removed";
+                                    color: KiteTheme.text-secondary;
+                                    font-family: KiteTheme.font-mono;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            ToolkitButton {
+                                label: "Apply & Save";
+                                primary: true;
+                                min-w: 118px;
+                                enabled: root.has-active-doc && root.surgery-spec != "";
+                                clicked => { root.surgery-execute(root.surgery-spec); }
+                            }
+                        }
+                    }
+
+                    // Tab 2: Images to PDF
+                    if (root.active-tab == 2): VerticalLayout {
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Compile PNG, JPEG, or WebP images into a single PDF document.";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+
+                            ToolkitButton {
+                                label: "+ Add Images";
+                                clicked => { root.images-add-files(); }
+                            }
+
+                            ToolkitButton {
+                                label: "Clear";
+                                enabled: root.image-files.length > 0;
+                                clicked => { root.images-clear(); }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 136px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: KiteTheme.active-tab-bg;
+                            border-width: 1px;
+                            border-color: KiteTheme.hairline-strong;
+                            clip: true;
+
+                            if (root.image-files.length == 0): VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "Click '+ Add Images' to select PNG, JPEG, or WebP files.";
+                                    color: KiteTheme.text-muted;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            if (root.image-files.length > 0): Flickable {
+                                width: 100%;
+                                height: 100%;
+                                content-height: img-list-col.preferred-height;
+
+                                img-list-col := VerticalLayout {
+                                    width: 100%;
+                                    padding: 6px;
+                                    spacing: 4px;
+
+                                    for img-label[idx] in root.image-files: Rectangle {
+                                        height: 28px;
+                                        border-radius: 5px;
+                                        background: KiteTheme.hover-bg;
+                                        border-width: 1px;
+                                        border-color: KiteTheme.hairline;
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 6px;
+                                            spacing: 6px;
+
+                                            Text {
+                                                text: (idx + 1) + ".";
+                                                color: KiteTheme.text-muted;
+                                                font-family: KiteTheme.font-mono;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                            }
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: img-label;
+                                                color: KiteTheme.text-primary;
+                                                font-family: KiteTheme.font-sans;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                SmallRowControl {
+                                                    label: "×";
+                                                    danger: true;
+                                                    clicked => { root.images-remove(idx); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: "Page Size:";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            ToolkitOptionPill {
+                                label: "Fit Image";
+                                active: root.image-page-preset == 0;
+                                clicked => { root.image-page-preset = 0; }
+                            }
+                            ToolkitOptionPill {
+                                label: "A4";
+                                active: root.image-page-preset == 1;
+                                clicked => { root.image-page-preset = 1; }
+                            }
+                            ToolkitOptionPill {
+                                label: "Letter";
+                                active: root.image-page-preset == 2;
+                                clicked => { root.image-page-preset = 2; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            ToolkitButton {
+                                label: "Compile & Save";
+                                primary: true;
+                                min-w: 124px;
+                                enabled: root.image-files.length > 0;
+                                clicked => { root.images-execute(root.image-page-preset); }
+                            }
+                        }
+                    }
+
+                    // Tab 3: Export Images
+                    if (root.active-tab == 3): VerticalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: root.has-active-doc
+                                ? ("Render pages from '" + root.active-doc-title + "' (" + root.active-doc-pages + " pages) to image files.")
+                                : "Open a PDF document first to export pages as images.";
+                            color: KiteTheme.text-secondary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: "Page Range (e.g. 'all' or '1-3, 5')";
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                            }
+                            Rectangle {
+                                height: 34px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: KiteTheme.active-tab-bg;
+                                border-width: 1px;
+                                border-color: export-range-input.has-focus ? KiteTheme.focus-ring : KiteTheme.hairline-strong;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    export-range-input := TextInput {
+                                        text <=> root.export-range;
+                                        color: KiteTheme.text-primary;
+                                        font-family: KiteTheme.font-mono;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        single-line: true;
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                width: 68px;
+                                text: "DPI:";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            ToolkitOptionPill {
+                                label: "150 DPI";
+                                mono: true;
+                                active: root.export-dpi-idx == 0;
+                                clicked => { root.export-dpi-idx = 0; }
+                            }
+                            ToolkitOptionPill {
+                                label: "300 DPI";
+                                mono: true;
+                                active: root.export-dpi-idx == 1;
+                                clicked => { root.export-dpi-idx = 1; }
+                            }
+                            ToolkitOptionPill {
+                                label: "600 DPI";
+                                mono: true;
+                                active: root.export-dpi-idx == 2;
+                                clicked => { root.export-dpi-idx = 2; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                width: 68px;
+                                text: "Format:";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            ToolkitOptionPill {
+                                label: "PNG";
+                                active: root.export-format-idx == 0;
+                                clicked => { root.export-format-idx = 0; }
+                            }
+                            ToolkitOptionPill {
+                                label: "WebP";
+                                active: root.export-format-idx == 1;
+                                clicked => { root.export-format-idx = 1; }
+                            }
+                            ToolkitOptionPill {
+                                label: "JPEG";
+                                active: root.export-format-idx == 2;
+                                clicked => { root.export-format-idx = 2; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            ToolkitButton {
+                                label: "Export to Folder";
+                                primary: true;
+                                min-w: 132px;
+                                enabled: root.has-active-doc;
+                                clicked => {
+                                    root.export-images-execute(
+                                        root.export-range,
+                                        root.export-dpi-idx,
+                                        root.export-format-idx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Tab 4: PDF to PPTX
+                    if (root.active-tab == 4): VerticalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: root.has-active-doc
+                                ? ("Export '" + root.active-doc-title + "' (" + root.active-doc-pages + " pages) to PowerPoint (.pptx).")
+                                : "Open a PDF document first to export as PPTX.";
+                            color: KiteTheme.text-secondary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Conversion Mode:";
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ToolkitOptionPill {
+                                    label: "Lossless Visual Slides";
+                                    active: root.pptx-mode-idx == 0;
+                                    clicked => { root.pptx-mode-idx = 0; }
+                                }
+                                ToolkitOptionPill {
+                                    label: "Editable Layout Blocks";
+                                    active: root.pptx-mode-idx == 1;
+                                    clicked => { root.pptx-mode-idx = 1; }
+                                }
+                            }
+
+                            Text {
+                                text: root.pptx-mode-idx == 0
+                                    ? "Places high-DPI rendered page images on matched-aspect slides — zero layout breakage."
+                                    : "Groups PDF text lines into editable PPTX text frames with clean bounding boxes.";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                width: 68px;
+                                text: "Slide DPI:";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            ToolkitOptionPill {
+                                label: "150 DPI";
+                                mono: true;
+                                active: root.pptx-dpi-idx == 0;
+                                clicked => { root.pptx-dpi-idx = 0; }
+                            }
+                            ToolkitOptionPill {
+                                label: "300 DPI";
+                                mono: true;
+                                active: root.pptx-dpi-idx == 1;
+                                clicked => { root.pptx-dpi-idx = 1; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            ToolkitButton {
+                                label: "Export .pptx";
+                                primary: true;
+                                min-w: 118px;
+                                enabled: root.has-active-doc;
+                                clicked => {
+                                    root.export-pptx-execute(root.pptx-mode-idx, root.pptx-dpi-idx);
+                                }
+                            }
+                        }
+                    }
+
+                    // Status / Error Banner
+                    if (root.status-message != ""): Rectangle {
+                        border-radius: KiteTheme.radius-sm;
+                        background: root.status-is-error ? #ff453a1c : #30d1581c;
+                        border-width: 1px;
+                        border-color: root.status-is-error ? KiteTheme.danger : KiteTheme.success;
+
+                        HorizontalLayout {
+                            padding: 9px;
+                            Text {
+                                text: root.status-message;
+                                color: root.status-is-error ? KiteTheme.danger : KiteTheme.success;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 500;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Footer Close button
+                    Rectangle {
+                        height: 1px;
+                        background: KiteTheme.hairline;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        ToolkitButton {
+                            label: "Close";
+                            clicked => { root.dismiss(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

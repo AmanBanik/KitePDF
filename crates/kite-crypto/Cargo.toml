@@ -1,0 +1,22 @@
+[package]
+name = "kite-crypto"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ISO 32000-2 AES-256 (V=5, R=6) PDF encryption, 6-char permutation passcode policy, and zeroize hygiene for KitePDF"
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+lopdf.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+kite-pdf-engine.workspace = true
+proptest.workspace = true

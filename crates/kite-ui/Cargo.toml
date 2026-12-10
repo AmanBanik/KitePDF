@@ -18,15 +18,18 @@ workspace = true
 clap.workspace = true
 crossbeam-channel.workspace = true
 kite-core-types.workspace = true
+kite-crypto.workspace = true
 kite-pdf-engine.workspace = true
 kite-sketch.workspace = true
 kite-tile-cache.workspace = true
+kite-utils.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 slint.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
