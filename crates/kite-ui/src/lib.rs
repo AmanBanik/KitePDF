@@ -16,7 +16,7 @@ use kite_crypto::{CryptoError, EncryptOptions, PdfPermissions, ProtectionMode};
 use kite_pdf_engine::{PdfEngine, PdfEngineConfig};
 use kite_sketch::{
     FillStyle, SketchDocument, SketchElement, SketchError, SketchFontFamily, SketchKind,
-    SketchStyle,
+    SketchStyle, StrokePattern,
 };
 use kite_utils::{ExportImageFormat, PageSizePreset, PptxExportMode};
 use slint::language::{DragAction, PointerEvent, PointerEventButton, PointerEventKind};
@@ -130,7 +130,7 @@ pub enum UiError {
     Io(#[from] std::io::Error),
 }
 
-const SKETCH_COLORS: [Rgba8; 5] = [
+const SKETCH_STROKE_COLORS: [Rgba8; 5] = [
     Rgba8::new(30, 41, 59, 255),
     Rgba8::new(10, 132, 255, 255),
     Rgba8::new(239, 68, 68, 255),
@@ -138,7 +138,58 @@ const SKETCH_COLORS: [Rgba8; 5] = [
     Rgba8::new(245, 158, 11, 255),
 ];
 
+const SKETCH_FILL_COLORS: [Option<Rgba8>; 6] = [
+    None,
+    Some(Rgba8::new(147, 197, 253, 255)),
+    Some(Rgba8::new(252, 211, 77, 255)),
+    Some(Rgba8::new(134, 239, 172, 255)),
+    Some(Rgba8::new(253, 164, 175, 255)),
+    Some(Rgba8::new(203, 213, 225, 255)),
+];
+
 const SKETCH_STROKE_WIDTHS_PT: [f32; 3] = [1.5, 2.5, 4.5];
+
+fn compose_sketch_style(
+    stroke_color_idx: usize,
+    fill_color_idx: usize,
+    fill_style_idx: usize,
+    stroke_width_idx: usize,
+    stroke_pattern_idx: usize,
+) -> SketchStyle {
+    let stroke = SKETCH_STROKE_COLORS[stroke_color_idx % SKETCH_STROKE_COLORS.len()];
+    let fill_base = SKETCH_FILL_COLORS[fill_color_idx % SKETCH_FILL_COLORS.len()].unwrap_or(stroke);
+    let stroke_width_pt = SKETCH_STROKE_WIDTHS_PT[stroke_width_idx % SKETCH_STROKE_WIDTHS_PT.len()];
+    let (fill_style, fill) = match fill_style_idx % 4 {
+        1 => (
+            FillStyle::Solid,
+            Some(Rgba8::new(fill_base.r, fill_base.g, fill_base.b, 72)),
+        ),
+        2 => (
+            FillStyle::Hachure,
+            Some(Rgba8::new(fill_base.r, fill_base.g, fill_base.b, 185)),
+        ),
+        3 => (
+            FillStyle::CrossHatch,
+            Some(Rgba8::new(fill_base.r, fill_base.g, fill_base.b, 185)),
+        ),
+        _ => (FillStyle::None, None),
+    };
+    let stroke_pattern = match stroke_pattern_idx % 3 {
+        1 => StrokePattern::Dashed,
+        2 => StrokePattern::Dotted,
+        _ => StrokePattern::Solid,
+    };
+    SketchStyle {
+        stroke,
+        fill,
+        fill_style,
+        stroke_pattern,
+        stroke_width_pt,
+        roughness: 1.0,
+        bowing: 1.0,
+        opacity: 1.0,
+    }
+}
 
 struct PendingTextAnnotation {
     pane: PaneId,
@@ -183,13 +234,16 @@ struct AppController {
     next_element_id: u64,
     stylus: StylusRouter,
     stroke_color_idx: usize,
+    fill_color_idx: usize,
     fill_style_idx: usize,
+    stroke_pattern_idx: usize,
     stroke_width_idx: usize,
     sketch_seed: u64,
     last_pointer_kind: PointerKind,
     active_pointer_pane: PaneId,
     radial_pane: PaneId,
     pre_erase_snapshot: Option<(TabId, SketchDocument)>,
+    pre_drag_snapshot: Option<(TabId, SketchDocument)>,
     pending_text: Option<PendingTextAnnotation>,
     start_instant: Instant,
     status_banner: String,
@@ -222,14 +276,17 @@ impl AppController {
             next_pin_id: 1,
             next_element_id: 1,
             stylus: StylusRouter::new(),
-            stroke_color_idx: 1,
+            stroke_color_idx: 0,
+            fill_color_idx: 1,
             fill_style_idx: 0,
+            stroke_pattern_idx: 0,
             stroke_width_idx: 1,
             sketch_seed: 1,
             last_pointer_kind: PointerKind::Mouse,
             active_pointer_pane: PaneId::Primary,
             radial_pane: PaneId::Primary,
             pre_erase_snapshot: None,
+            pre_drag_snapshot: None,
             pending_text: None,
             start_instant: Instant::now(),
             status_banner: String::new(),
@@ -249,33 +306,13 @@ impl AppController {
     }
 
     fn current_sketch_style(&self) -> SketchStyle {
-        let stroke = SKETCH_COLORS[self.stroke_color_idx % SKETCH_COLORS.len()];
-        let stroke_width_pt =
-            SKETCH_STROKE_WIDTHS_PT[self.stroke_width_idx % SKETCH_STROKE_WIDTHS_PT.len()];
-        let (fill_style, fill) = match self.fill_style_idx % 4 {
-            1 => (
-                FillStyle::Solid,
-                Some(Rgba8::new(stroke.r, stroke.g, stroke.b, 56)),
-            ),
-            2 => (
-                FillStyle::Hachure,
-                Some(Rgba8::new(stroke.r, stroke.g, stroke.b, 165)),
-            ),
-            3 => (
-                FillStyle::CrossHatch,
-                Some(Rgba8::new(stroke.r, stroke.g, stroke.b, 165)),
-            ),
-            _ => (FillStyle::None, None),
-        };
-        SketchStyle {
-            stroke,
-            fill,
-            fill_style,
-            stroke_width_pt,
-            roughness: 1.0,
-            bowing: 1.0,
-            opacity: 1.0,
-        }
+        compose_sketch_style(
+            self.stroke_color_idx,
+            self.fill_color_idx,
+            self.fill_style_idx,
+            self.stroke_width_idx,
+            self.stroke_pattern_idx,
+        )
     }
 
     fn timestamp_ms(&self) -> u64 {
@@ -475,14 +512,21 @@ impl AppController {
         } else {
             None
         };
-        let live_preview = if live_ink.is_some() || live_shape.is_some() {
-            Some(LiveSketchPreview {
-                live_ink,
-                live_shape,
-            })
+        let selected_element_id = if self.workspace.split.active_pane == pane {
+            self.stylus.selected_element_id
         } else {
             None
         };
+        let live_preview =
+            if live_ink.is_some() || live_shape.is_some() || selected_element_id.is_some() {
+                Some(LiveSketchPreview {
+                    live_ink,
+                    live_shape,
+                    selected_element_id,
+                })
+            } else {
+                None
+            };
 
         let (sketch_overlay, live_paths_raw) = build_pane_sketch_overlays(
             &tab.annotations,
@@ -613,7 +657,9 @@ impl AppController {
 
         window.set_active_tool(self.stylus.active_tool.to_index());
         window.set_stroke_color_idx(usize_to_i32_saturating(self.stroke_color_idx));
+        window.set_fill_color_idx(usize_to_i32_saturating(self.fill_color_idx));
         window.set_fill_style(usize_to_i32_saturating(self.fill_style_idx));
+        window.set_stroke_pattern_idx(usize_to_i32_saturating(self.stroke_pattern_idx));
         window.set_stroke_width_idx(usize_to_i32_saturating(self.stroke_width_idx));
         window.set_sketch_seed(u64_to_i32_saturating(self.sketch_seed));
         window.set_radial_open(self.stylus.radial_menu.open);
@@ -1019,7 +1065,9 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let weak = weak_win.clone();
         window.on_select_tab(move |tab_id| {
             if let Ok(id) = u64::try_from(tab_id) {
-                ctrl_rc.borrow_mut().workspace.select_tab(id);
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.workspace.select_tab(id);
+                ctrl.stylus.clear_selection();
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1032,7 +1080,9 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let weak = weak_win.clone();
         window.on_close_tab(move |tab_id| {
             if let Ok(id) = u64::try_from(tab_id) {
-                ctrl_rc.borrow_mut().close_tab_by_id(id);
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.close_tab_by_id(id);
+                ctrl.stylus.clear_selection();
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1113,6 +1163,9 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             let pane = index_to_pane(pane_id);
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
+                if ctrl.workspace.split.active_pane != pane {
+                    ctrl.stylus.clear_selection();
+                }
                 ctrl.workspace.split.active_pane = pane;
                 if let Some(tab_id) = ctrl.workspace.tab_for_pane(pane).map(|t| t.tab_id) {
                     ctrl.workspace.active_tab = Some(tab_id);
@@ -1401,7 +1454,20 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let weak = weak_win.clone();
         window.on_select_color(move |color_idx| {
             if let Ok(idx) = usize::try_from(color_idx) {
-                ctrl_rc.borrow_mut().stroke_color_idx = idx % SKETCH_COLORS.len();
+                ctrl_rc.borrow_mut().stroke_color_idx = idx % SKETCH_STROKE_COLORS.len();
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_select_fill_color(move |color_idx| {
+            if let Ok(idx) = usize::try_from(color_idx) {
+                ctrl_rc.borrow_mut().fill_color_idx = idx % SKETCH_FILL_COLORS.len();
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1416,6 +1482,20 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
                 ctrl.fill_style_idx = (ctrl.fill_style_idx + 1) % 4;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_cycle_stroke_pattern(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.stroke_pattern_idx = (ctrl.stroke_pattern_idx + 1) % 3;
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1469,6 +1549,18 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             redo_active_tab(&ctrl_rc);
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_delete_selected_element(move || {
+            if delete_selected_active_tab(&ctrl_rc) {
+                if let Some(win) = weak.upgrade() {
+                    ctrl_rc.borrow_mut().sync_ui(&win);
+                }
             }
         });
     }
@@ -1970,25 +2062,81 @@ fn save_active_tab_pdf(ctrl_rc: &Rc<RefCell<AppController>>) {
 fn undo_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
     let mut ctrl = ctrl_rc.borrow_mut();
     let pane = ctrl.workspace.split.active_pane;
-    let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) else {
-        return;
-    };
-    if tab.undo_redo.undo(&mut tab.annotations) {
-        tab.dirty = true;
-        ctrl.status_banner.clear();
+    let selected_id = ctrl.stylus.selected_element_id;
+    let mut clear_sel = false;
+    {
+        let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) else {
+            return;
+        };
+        if tab.undo_redo.undo(&mut tab.annotations) {
+            tab.dirty = true;
+            if let Some(sel_id) = selected_id {
+                clear_sel = !tab.annotations.elements.iter().any(|e| e.id == sel_id);
+            }
+        } else {
+            return;
+        }
     }
+    if clear_sel {
+        ctrl.stylus.clear_selection();
+    }
+    ctrl.status_banner.clear();
 }
 
 fn redo_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
     let mut ctrl = ctrl_rc.borrow_mut();
     let pane = ctrl.workspace.split.active_pane;
-    let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) else {
-        return;
+    let selected_id = ctrl.stylus.selected_element_id;
+    let mut clear_sel = false;
+    {
+        let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) else {
+            return;
+        };
+        if tab.undo_redo.redo(&mut tab.annotations) {
+            tab.dirty = true;
+            if let Some(sel_id) = selected_id {
+                clear_sel = !tab.annotations.elements.iter().any(|e| e.id == sel_id);
+            }
+        } else {
+            return;
+        }
+    }
+    if clear_sel {
+        ctrl.stylus.clear_selection();
+    }
+    ctrl.status_banner.clear();
+}
+
+fn delete_selected_from_tab(tab: &mut TabDocument, stylus: &mut StylusRouter) -> bool {
+    let Some(selected_id) = stylus.selected_element_id else {
+        return false;
     };
-    if tab.undo_redo.redo(&mut tab.annotations) {
+    if !tab.annotations.elements.iter().any(|e| e.id == selected_id) {
+        stylus.clear_selection();
+        return false;
+    }
+    tab.undo_redo.push_snapshot(&tab.annotations);
+    if stylus.delete_selected(&mut tab.annotations).is_some() {
         tab.dirty = true;
+        true
+    } else {
+        false
+    }
+}
+
+fn delete_selected_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) -> bool {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let mut stylus = std::mem::take(&mut ctrl.stylus);
+    let pane = ctrl.workspace.split.active_pane;
+    let deleted = ctrl
+        .workspace
+        .tab_for_pane_mut(pane)
+        .is_some_and(|tab| delete_selected_from_tab(tab, &mut stylus));
+    ctrl.stylus = stylus;
+    if deleted {
         ctrl.status_banner.clear();
     }
+    deleted
 }
 
 fn classify_slint_pointer_kind(event: &PointerEvent) -> PointerKind {
@@ -2097,7 +2245,16 @@ fn dispatch_pointer_sample(
     if phase == PointerPhase::Down
         && (kind == PointerKind::PenEraser || ctrl.stylus.active_tool == SketchTool::Eraser)
     {
-        ctrl.pre_erase_snapshot = Some((tab_id, initial_doc));
+        ctrl.pre_erase_snapshot = Some((tab_id, initial_doc.clone()));
+    }
+    if phase == PointerPhase::Down
+        && ctrl.stylus.active_tool == SketchTool::Select
+        && !matches!(
+            kind,
+            PointerKind::Touch | PointerKind::PenBarrel | PointerKind::PenEraser
+        )
+    {
+        ctrl.pre_drag_snapshot = Some((tab_id, initial_doc));
     }
 
     let sample = PointerSample {
@@ -2127,8 +2284,18 @@ fn dispatch_pointer_sample(
 
     let focus_text = apply_stylus_action(ctrl, pane, tab_id, &style, action);
 
-    if phase == PointerPhase::Up || phase == PointerPhase::Cancel {
+    if phase == PointerPhase::Cancel {
+        if let Some((snap_tab_id, pre_doc)) = ctrl.pre_drag_snapshot.take() {
+            if snap_tab_id == tab_id {
+                if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                    tab.annotations = pre_doc;
+                }
+            }
+        }
         ctrl.pre_erase_snapshot = None;
+    } else if phase == PointerPhase::Up {
+        ctrl.pre_erase_snapshot = None;
+        ctrl.pre_drag_snapshot = None;
     }
 
     focus_text
@@ -2154,23 +2321,7 @@ fn apply_stylus_action(
             }
         }
         StylusAction::TouchPinchZoom { scale_factor, .. } => {
-            let (vp_w, vp_h) = ctrl.pane_viewports[pane_idx];
-            if let Some(curr) = ctrl
-                .workspace
-                .tab_for_pane(pane)
-                .map(|t| t.effective_zoom_pct)
-            {
-                let scaled = (f32::from(curr) * scale_factor).round();
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped to MIN_ZOOM_PCT..=MAX_ZOOM_PCT"
-                )]
-                let next_pct =
-                    scaled.clamp(f32::from(MIN_ZOOM_PCT), f32::from(MAX_ZOOM_PCT)) as u16;
-                ctrl.workspace
-                    .set_pane_zoom(pane, ZoomMode::CustomPct(next_pct), vp_w, vp_h);
-            }
+            apply_touch_pinch_zoom(ctrl, pane, scale_factor);
         }
         StylusAction::InkStrokeCommitted {
             page_index,
@@ -2229,6 +2380,18 @@ fn apply_stylus_action(
                 }
             }
         }
+        StylusAction::ElementSelected { element_id, .. } => {
+            if element_id.is_none() {
+                ctrl.pre_drag_snapshot = None;
+            }
+        }
+        StylusAction::ElementDragCommitted { moved, .. } => {
+            if moved {
+                commit_select_drag_undo(ctrl, pane, tab_id);
+            } else {
+                ctrl.pre_drag_snapshot = None;
+            }
+        }
         StylusAction::RadialMenuUpdated(state) => {
             ctrl.lasso_active = state.active_tool == SketchTool::Lasso && !state.open;
         }
@@ -2236,10 +2399,42 @@ fn apply_stylus_action(
         | StylusAction::SuppressedPalmTouch
         | StylusAction::InkStrokeUpdated { .. }
         | StylusAction::ShapePreviewUpdated { .. }
+        | StylusAction::ElementMoved { .. }
         | StylusAction::LassoCompleted { .. } => {}
     }
 
     false
+}
+
+fn apply_touch_pinch_zoom(ctrl: &mut AppController, pane: PaneId, scale_factor: f32) {
+    let pane_idx = pane_to_index(pane);
+    let (vp_w, vp_h) = ctrl.pane_viewports[pane_idx];
+    if let Some(curr) = ctrl
+        .workspace
+        .tab_for_pane(pane)
+        .map(|t| t.effective_zoom_pct)
+    {
+        let scaled = (f32::from(curr) * scale_factor).round();
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to MIN_ZOOM_PCT..=MAX_ZOOM_PCT"
+        )]
+        let next_pct = scaled.clamp(f32::from(MIN_ZOOM_PCT), f32::from(MAX_ZOOM_PCT)) as u16;
+        ctrl.workspace
+            .set_pane_zoom(pane, ZoomMode::CustomPct(next_pct), vp_w, vp_h);
+    }
+}
+
+fn commit_select_drag_undo(ctrl: &mut AppController, pane: PaneId, tab_id: TabId) {
+    if let Some((snap_tab_id, pre_doc)) = ctrl.pre_drag_snapshot.take() {
+        if snap_tab_id == tab_id {
+            if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                tab.undo_redo.push_snapshot(&pre_doc);
+                tab.dirty = true;
+            }
+        }
+    }
 }
 
 fn commit_sketch_element(ctrl: &mut AppController, pane: PaneId, element: SketchElement) {
@@ -3003,4 +3198,90 @@ fn default_session_path() -> Option<PathBuf> {
                 .join("kitepdf")
                 .join("session.json")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use kite_core_types::{DocumentMetadata, PageMetrics};
+
+    use super::*;
+
+    #[test]
+    fn compose_sketch_style_combines_charcoal_stroke_pastel_fill_and_dashed_pattern() {
+        // Default indices: stroke=0 (#1e293b Charcoal), fill=1 (#93c5fd Soft Blue),
+        // fill_style=2 (Hachure), stroke_width=1 (2.5pt), stroke_pattern=1 (Dashed).
+        let style = compose_sketch_style(0, 1, 2, 1, 1);
+        assert_eq!(style.stroke, Rgba8::new(30, 41, 59, 255));
+        assert_eq!(style.fill, Some(Rgba8::new(147, 197, 253, 185)));
+        assert_eq!(style.fill_style, FillStyle::Hachure);
+        assert_eq!(style.stroke_pattern, StrokePattern::Dashed);
+        assert!((style.stroke_width_pt - 2.5).abs() < f32::EPSILON);
+
+        let solid_sage = compose_sketch_style(0, 3, 1, 0, 2);
+        assert_eq!(solid_sage.fill, Some(Rgba8::new(134, 239, 172, 72)));
+        assert_eq!(solid_sage.fill_style, FillStyle::Solid);
+        assert_eq!(solid_sage.stroke_pattern, StrokePattern::Dotted);
+    }
+
+    #[test]
+    fn compose_sketch_style_auto_fill_matches_stroke_rgb() {
+        let style = compose_sketch_style(2, 0, 3, 2, 0);
+        assert_eq!(style.stroke, Rgba8::new(239, 68, 68, 255));
+        assert_eq!(style.fill, Some(Rgba8::new(239, 68, 68, 185)));
+        assert_eq!(style.fill_style, FillStyle::CrossHatch);
+        assert_eq!(style.stroke_pattern, StrokePattern::Solid);
+    }
+
+    #[test]
+    fn delete_selected_from_tab_removes_element_and_restores_via_undo() {
+        let mut ws = WorkspaceState::new();
+        ws.open_tab(
+            1,
+            None,
+            &DocumentMetadata {
+                title: Some(String::from("test.pdf")),
+                author: None,
+                subject: None,
+                creator: None,
+                producer: None,
+                page_count: 1,
+            },
+            vec![PageMetrics {
+                page_index: 0,
+                width_pt: 595.0,
+                height_pt: 842.0,
+                rotation_deg: 0,
+            }],
+            Vec::new(),
+        );
+        let tab = &mut ws.tabs[0];
+        tab.annotations.add_element(SketchElement {
+            id: 99,
+            page_index: 0,
+            seed: 42,
+            kind: SketchKind::Rectangle {
+                bounds: PageRectPt {
+                    left: 40.0,
+                    top: 40.0,
+                    right: 140.0,
+                    bottom: 100.0,
+                },
+                corner_radius_pt: 4.0,
+            },
+            style: compose_sketch_style(0, 1, 2, 1, 0),
+        });
+
+        let mut stylus = StylusRouter::new();
+        stylus.set_active_tool(SketchTool::Select);
+        stylus.selected_element_id = Some(99);
+
+        assert!(delete_selected_from_tab(tab, &mut stylus));
+        assert_eq!(tab.annotations.elements.len(), 0);
+        assert!(tab.dirty);
+        assert!(stylus.selected_element_id.is_none());
+
+        assert!(tab.undo_redo.undo(&mut tab.annotations));
+        assert_eq!(tab.annotations.elements.len(), 1);
+        assert_eq!(tab.annotations.elements[0].id, 99);
+    }
 }

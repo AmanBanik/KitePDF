@@ -46,11 +46,12 @@ component PillButton inherits Rectangle {
 component ColorDot inherits Rectangle {
     in property <color> swatch;
     in property <bool> active: false;
+    in property <bool> is-auto: false;
     callback clicked();
 
-    width: 20px;
-    height: 20px;
-    border-radius: 10px;
+    width: 18px;
+    height: 18px;
+    border-radius: 9px;
     border-width: root.active ? 2px : 1px;
     border-color: root.active ? KiteTheme.accent : KiteTheme.hairline-strong;
     background: transparent;
@@ -58,10 +59,22 @@ component ColorDot inherits Rectangle {
     Rectangle {
         x: 3px;
         y: 3px;
-        width: 14px;
-        height: 14px;
-        border-radius: 7px;
-        background: root.swatch;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.is-auto ? transparent : root.swatch;
+        border-width: root.is-auto ? 1px : 0px;
+        border-color: root.is-auto ? KiteTheme.text-secondary : transparent;
+
+        if (root.is-auto): Text {
+            text: "A";
+            color: KiteTheme.text-secondary;
+            font-family: KiteTheme.font-mono;
+            font-size: 8px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
 
     TouchArea {
@@ -93,7 +106,9 @@ export component FloatingToolbar inherits Rectangle {
     // Sketch-Vector toolbar state
     in property <int> active-tool: 0;
     in property <int> stroke-color-idx: 0;
+    in property <int> fill-color-idx: 1;
     in property <int> fill-style: 0;
+    in property <int> stroke-pattern-idx: 0;
     in property <int> stroke-width-idx: 1;
     in property <int> sketch-seed: 1;
     in property <bool> can-undo: false;
@@ -119,7 +134,9 @@ export component FloatingToolbar inherits Rectangle {
     // Sketch-Vector & Save callbacks
     callback select-tool(int);
     callback select-color(int);
+    callback select-fill-color(int);
     callback cycle-fill-style();
+    callback cycle-stroke-pattern();
     callback cycle-stroke-width();
     callback reroll-seed();
     callback undo();
@@ -157,6 +174,14 @@ export component FloatingToolbar inherits Rectangle {
                     label: "Pan";
                     active: root.active-tool == 0 && !root.lasso-active;
                     clicked => { root.select-tool(0); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "Select";
+                    active: root.active-tool == 9;
+                    clicked => { root.select-tool(9); }
                 }
             }
             VerticalLayout {
@@ -233,13 +258,36 @@ export component FloatingToolbar inherits Rectangle {
 
             HairlineDivider {}
 
-            // Fill style, stroke width, and deterministic seed pills
+            // Fill style, pastel fill swatches, stroke pattern, stroke width, and deterministic seed pills
             VerticalLayout {
                 alignment: center;
                 PillButton {
                     label: root.fill-style == 0 ? "Fill:None" : (root.fill-style == 1 ? "Fill:Solid" : (root.fill-style == 2 ? "Fill:Hatch" : "Fill:Cross"));
-                    min-w: 66px;
+                    min-w: 64px;
                     clicked => { root.cycle-fill-style(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 3px;
+                    ColorDot { is-auto: true; swatch: transparent; active: root.fill-color-idx == 0; clicked => { root.select-fill-color(0); } }
+                    ColorDot { swatch: #93c5fd; active: root.fill-color-idx == 1; clicked => { root.select-fill-color(1); } }
+                    ColorDot { swatch: #fcd34d; active: root.fill-color-idx == 2; clicked => { root.select-fill-color(2); } }
+                    ColorDot { swatch: #86efac; active: root.fill-color-idx == 3; clicked => { root.select-fill-color(3); } }
+                    ColorDot { swatch: #fda4af; active: root.fill-color-idx == 4; clicked => { root.select-fill-color(4); } }
+                    ColorDot { swatch: #cbd5e1; active: root.fill-color-idx == 5; clicked => { root.select-fill-color(5); } }
+                }
+            }
+
+            HairlineDivider {}
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.stroke-pattern-idx == 0 ? "Solid" : (root.stroke-pattern-idx == 1 ? "Dash" : "Dot");
+                    min-w: 42px;
+                    clicked => { root.cycle-stroke-pattern(); }
                 }
             }
             VerticalLayout {

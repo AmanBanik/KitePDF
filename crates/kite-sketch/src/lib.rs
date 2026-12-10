@@ -49,6 +49,19 @@ pub enum FillStyle {
     CrossHatch,
 }
 
+/// Outline dash/dot pattern for geometric Sketch-Vector strokes.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StrokePattern {
+    /// Continuous unbroken outline stroke.
+    #[default]
+    Solid,
+    /// Dashed outline stroke (`6.0 pt` dash, `4.0 pt` gap).
+    Dashed,
+    /// Dotted outline stroke (`1.2 pt` dot, `3.5 pt` gap).
+    Dotted,
+}
+
 /// Arrowhead configuration for Sketch-Vector line annotations.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -154,6 +167,9 @@ pub struct SketchStyle {
     pub fill: Option<Rgba8>,
     /// Interior fill rendering pattern.
     pub fill_style: FillStyle,
+    /// Outline dash/dot pattern for geometric strokes.
+    #[serde(default)]
+    pub stroke_pattern: StrokePattern,
     /// Base stroke width in PostScript points.
     pub stroke_width_pt: f32,
     /// Deterministic hand-drawn perturbation amplitude (`0.0` = clean, `1.0` = standard sketch).
@@ -170,6 +186,7 @@ impl Default for SketchStyle {
             stroke: Rgba8::new(30, 41, 59, 255),
             fill: None,
             fill_style: FillStyle::None,
+            stroke_pattern: StrokePattern::Solid,
             stroke_width_pt: 2.0,
             roughness: 1.0,
             bowing: 1.0,
@@ -215,6 +232,57 @@ impl SketchDocument {
     pub fn remove_element(&mut self, id: ElementId) -> Option<SketchElement> {
         let pos = self.elements.iter().position(|e| e.id == id)?;
         Some(self.elements.remove(pos))
+    }
+
+    /// Returns a mutable reference to the element with `id`, if present.
+    pub fn element_mut(&mut self, id: ElementId) -> Option<&mut SketchElement> {
+        self.elements.iter_mut().find(|e| e.id == id)
+    }
+
+    /// Translates the coordinates of element `id` by `(dx_pt, dy_pt)` while keeping
+    /// its deterministic `seed` unchanged so strokes never shimmer during drag.
+    ///
+    /// Returns `false` if `dx_pt` or `dy_pt` is non-finite or if no element has `id`.
+    #[expect(
+        clippy::similar_names,
+        reason = "dx_pt and dy_pt match the public axis delta naming contract"
+    )]
+    pub fn translate_element(&mut self, id: ElementId, dx_pt: f32, dy_pt: f32) -> bool {
+        if !dx_pt.is_finite() || !dy_pt.is_finite() {
+            return false;
+        }
+        let Some(element) = self.element_mut(id) else {
+            return false;
+        };
+
+        match &mut element.kind {
+            SketchKind::Ink { samples } => {
+                for sample in samples {
+                    sample.point.x += dx_pt;
+                    sample.point.y += dy_pt;
+                }
+            }
+            SketchKind::Line { start, end, .. } => {
+                start.x += dx_pt;
+                start.y += dy_pt;
+                end.x += dx_pt;
+                end.y += dy_pt;
+            }
+            SketchKind::Rectangle { bounds, .. }
+            | SketchKind::Ellipse { bounds }
+            | SketchKind::Diamond { bounds }
+            | SketchKind::FreeText { bounds, .. } => {
+                translate_rect(bounds, dx_pt, dy_pt);
+            }
+            SketchKind::Callout { bounds, tail, .. } => {
+                translate_rect(bounds, dx_pt, dy_pt);
+                if let Some(tip) = tail {
+                    tip.x += dx_pt;
+                    tip.y += dy_pt;
+                }
+            }
+        }
+        true
     }
 
     /// Iterates over all elements belonging to `page_index` in paint order.
@@ -318,6 +386,8 @@ pub struct PositionedGlyph {
 pub struct TextLayoutPlan {
     /// Ordered positioned glyphs in top-down PDF page points.
     pub glyphs: Vec<PositionedGlyph>,
+    /// Wrapped text lines matching the exact line breaks used to position [`Self::glyphs`].
+    pub wrapped_lines: Vec<String>,
     /// Font family used to lay out the glyphs.
     pub font: SketchFontFamily,
     /// Font size in PostScript points.
@@ -543,5 +613,212 @@ mod serde_opt_rgba8 {
     ) -> Result<Option<Rgba8>, D::Error> {
         let opt = Option::<Rgba8Proxy>::deserialize(deserializer)?;
         Ok(opt.map(|c| Rgba8::new(c.r, c.g, c.b, c.a)))
+    }
+}
+
+fn translate_rect(rect: &mut PageRectPt, delta_x: f32, delta_y: f32) {
+    rect.left += delta_x;
+    rect.right += delta_x;
+    rect.top += delta_y;
+    rect.bottom += delta_y;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sketch_style_json_without_stroke_pattern_deserializes_as_solid() {
+        let legacy_json = r#"{
+            "stroke": { "r": 30, "g": 41, "b": 59, "a": 255 },
+            "fill": null,
+            "fill_style": "None",
+            "stroke_width_pt": 2.0,
+            "roughness": 1.0,
+            "bowing": 1.0,
+            "opacity": 1.0
+        }"#;
+        let parsed: Result<SketchStyle, _> = serde_json::from_str(legacy_json);
+        assert!(
+            parsed.is_ok(),
+            "legacy SketchStyle JSON without stroke_pattern must deserialize: {:?}",
+            parsed.as_ref().err()
+        );
+        if let Ok(style) = parsed {
+            assert_eq!(style.stroke_pattern, StrokePattern::Solid);
+        }
+
+        let dashed_style = SketchStyle {
+            stroke_pattern: StrokePattern::Dashed,
+            ..SketchStyle::default()
+        };
+        let serialized = serde_json::to_string(&dashed_style);
+        assert!(serialized.is_ok(), "SketchStyle must serialize to JSON");
+        if let Ok(json) = serialized {
+            let roundtrip: Result<SketchStyle, _> = serde_json::from_str(&json);
+            assert_eq!(roundtrip.ok(), Some(dashed_style));
+        }
+    }
+
+    fn sample_all_seven_variants() -> (PageRectPt, SketchDocument) {
+        let mut doc = SketchDocument::new();
+        let rect = PageRectPt {
+            left: 10.0,
+            top: 20.0,
+            right: 110.0,
+            bottom: 80.0,
+        };
+        doc.add_element(SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 1001,
+            kind: SketchKind::Ink {
+                samples: vec![
+                    InkSample {
+                        point: Point2D { x: 5.0, y: 15.0 },
+                        pressure: 0.5,
+                        timestamp_ms: 0,
+                    },
+                    InkSample {
+                        point: Point2D { x: 25.0, y: 35.0 },
+                        pressure: 0.8,
+                        timestamp_ms: 10,
+                    },
+                ],
+            },
+            style: SketchStyle::default(),
+        });
+        doc.add_element(SketchElement {
+            id: 2,
+            page_index: 0,
+            seed: 2002,
+            kind: SketchKind::Line {
+                start: Point2D { x: 10.0, y: 20.0 },
+                end: Point2D { x: 60.0, y: 70.0 },
+                arrow: ArrowHeadStyle::Single,
+            },
+            style: SketchStyle::default(),
+        });
+        doc.add_element(SketchElement {
+            id: 3,
+            page_index: 0,
+            seed: 3003,
+            kind: SketchKind::Rectangle {
+                bounds: rect,
+                corner_radius_pt: 6.0,
+            },
+            style: SketchStyle::default(),
+        });
+        doc.add_element(SketchElement {
+            id: 4,
+            page_index: 0,
+            seed: 4004,
+            kind: SketchKind::Ellipse { bounds: rect },
+            style: SketchStyle::default(),
+        });
+        doc.add_element(SketchElement {
+            id: 5,
+            page_index: 0,
+            seed: 5005,
+            kind: SketchKind::Diamond { bounds: rect },
+            style: SketchStyle::default(),
+        });
+        doc.add_element(SketchElement {
+            id: 6,
+            page_index: 0,
+            seed: 6006,
+            kind: SketchKind::Callout {
+                bounds: rect,
+                tail: Some(Point2D { x: 55.0, y: 120.0 }),
+                text: String::from("Callout"),
+                font: SketchFontFamily::HandLettered,
+                font_size_pt: 12.0,
+            },
+            style: SketchStyle::default(),
+        });
+        doc.add_element(SketchElement {
+            id: 7,
+            page_index: 0,
+            seed: 7007,
+            kind: SketchKind::FreeText {
+                bounds: rect,
+                text: String::from("Note"),
+                font: SketchFontFamily::Roboto,
+                font_size_pt: 14.0,
+            },
+            style: SketchStyle::default(),
+        });
+        (rect, doc)
+    }
+
+    #[test]
+    fn translate_element_moves_all_seven_variants_and_preserves_seed() {
+        let (rect, mut doc) = sample_all_seven_variants();
+        let dx = 12.5_f32;
+        let dy = -7.5_f32;
+        for id in 1..=7 {
+            assert!(
+                doc.translate_element(id, dx, dy),
+                "translate_element must succeed for id {id}"
+            );
+        }
+
+        assert!(!doc.translate_element(999, dx, dy), "missing id must fail");
+        assert!(
+            !doc.translate_element(1, f32::NAN, 1.0),
+            "NaN dx must be rejected"
+        );
+        assert!(
+            !doc.translate_element(1, 1.0, f32::INFINITY),
+            "infinite dy must be rejected"
+        );
+        assert!(
+            doc.element_mut(999).is_none(),
+            "missing element_mut is None"
+        );
+
+        let expected_rect = PageRectPt {
+            left: rect.left + dx,
+            top: rect.top + dy,
+            right: rect.right + dx,
+            bottom: rect.bottom + dy,
+        };
+
+        for elem in &doc.elements {
+            match (elem.id, &elem.kind) {
+                (1, SketchKind::Ink { samples }) => {
+                    assert_eq!(elem.seed, 1001, "seed must stay unchanged");
+                    assert_eq!(samples[0].point, Point2D { x: 17.5, y: 7.5 });
+                    assert_eq!(samples[1].point, Point2D { x: 37.5, y: 27.5 });
+                }
+                (2, SketchKind::Line { start, end, .. }) => {
+                    assert_eq!(elem.seed, 2002, "seed must stay unchanged");
+                    assert_eq!(*start, Point2D { x: 22.5, y: 12.5 });
+                    assert_eq!(*end, Point2D { x: 72.5, y: 62.5 });
+                }
+                (3, SketchKind::Rectangle { bounds, .. }) => {
+                    assert_eq!(elem.seed, 3003, "seed must stay unchanged");
+                    assert_eq!(*bounds, expected_rect);
+                }
+                (4, SketchKind::Ellipse { bounds }) => {
+                    assert_eq!(elem.seed, 4004, "seed must stay unchanged");
+                    assert_eq!(*bounds, expected_rect);
+                }
+                (5, SketchKind::Diamond { bounds }) => {
+                    assert_eq!(elem.seed, 5005, "seed must stay unchanged");
+                    assert_eq!(*bounds, expected_rect);
+                }
+                (6, SketchKind::Callout { bounds, tail, .. }) => {
+                    assert_eq!(elem.seed, 6006, "seed must stay unchanged");
+                    assert_eq!(*bounds, expected_rect);
+                    assert_eq!(*tail, Some(Point2D { x: 67.5, y: 112.5 }));
+                }
+                (7, SketchKind::FreeText { bounds, .. }) => {
+                    assert_eq!(elem.seed, 7007, "seed must stay unchanged");
+                    assert_eq!(*bounds, expected_rect);
+                }
+                other => panic!("unexpected element state: {other:?}"),
+            }
+        }
     }
 }

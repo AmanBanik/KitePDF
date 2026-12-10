@@ -95,7 +95,9 @@ export component MainWindow inherits Window {
     // Sketch-Vector toolbar & radial pie menu state
     in property <int> active-tool: 0;
     in property <int> stroke-color-idx: 0;
+    in property <int> fill-color-idx: 1;
     in property <int> fill-style: 0;
+    in property <int> stroke-pattern-idx: 0;
     in property <int> stroke-width-idx: 1;
     in property <int> sketch-seed: 1;
     in property <bool> can-undo: false;
@@ -162,11 +164,14 @@ export component MainWindow inherits Window {
     // Sketch-Vector & 2-in-1 Stylus callbacks
     callback select-tool(int);
     callback select-color(int);
+    callback select-fill-color(int);
     callback cycle-fill-style();
+    callback cycle-stroke-pattern();
     callback cycle-stroke-width();
     callback reroll-seed();
     callback undo();
     callback redo();
+    callback delete-selected-element();
     callback radial-select-tool(int);
     callback radial-dismiss();
     callback pointer-input(int, PointerEvent, length, length);
@@ -296,6 +301,15 @@ export component MainWindow inherits Window {
         }
 
         key-pressed(event) => {
+            if ((event.text == Key.Delete || event.text == Key.Backspace)
+                && !root.text-editor-open
+                && !root.password-dialog-open
+                && !root.toolkit-dialog-open
+                && !(root.sidebar-open && root.sidebar-section == 1 && sidebar.search-has-focus))
+            {
+                root.delete-selected-element();
+                return accept;
+            }
             if (event.text == Key.Escape) {
                 if (root.password-dialog-open) {
                     root.dismiss-password-dialog();
@@ -308,6 +322,15 @@ export component MainWindow inherits Window {
             }
             if (event.text == Key.Tab && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
                 root.toggle-zen();
+                return accept;
+            }
+            if ((event.text == Key.Delete || event.text == Key.Backspace)
+                && !root.text-editor-open
+                && !root.password-dialog-open
+                && !root.toolkit-dialog-open
+                && !(root.sidebar-open && root.sidebar-section == 1 && sidebar.search-has-focus))
+            {
+                root.delete-selected-element();
                 return accept;
             }
             if (event.text == Key.Escape) {
@@ -483,7 +506,9 @@ export component MainWindow inherits Window {
                         dark-mode: root.dark-mode;
                         active-tool: root.active-tool;
                         stroke-color-idx: root.stroke-color-idx;
+                        fill-color-idx: root.fill-color-idx;
                         fill-style: root.fill-style;
+                        stroke-pattern-idx: root.stroke-pattern-idx;
                         stroke-width-idx: root.stroke-width-idx;
                         sketch-seed: root.sketch-seed;
                         can-undo: root.can-undo;
@@ -507,7 +532,9 @@ export component MainWindow inherits Window {
                         open-toolkit-dialog => { root.open-toolkit-dialog(); }
                         select-tool(t) => { root.select-tool(t); }
                         select-color(c) => { root.select-color(c); }
+                        select-fill-color(fc) => { root.select-fill-color(fc); }
                         cycle-fill-style => { root.cycle-fill-style(); }
+                        cycle-stroke-pattern => { root.cycle-stroke-pattern(); }
                         cycle-stroke-width => { root.cycle-stroke-width(); }
                         reroll-seed => { root.reroll-seed(); }
                         undo => { root.undo(); }

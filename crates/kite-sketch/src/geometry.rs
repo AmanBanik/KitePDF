@@ -11,7 +11,7 @@ use kite_core_types::{PageRectPt, Point2D, Rgba8};
 
 use crate::{
     fonts, ArrowHeadStyle, ElementRenderPlan, FillStyle, InkSample, SketchElement, SketchKind,
-    TextLayoutPlan, VectorOp, VectorPath,
+    StrokePattern, TextLayoutPlan, VectorOp, VectorPath,
 };
 
 /// Deterministic `SplitMix64` PRNG so hand-drawn strokes remain identical across
@@ -51,6 +51,7 @@ struct ResolvedStyle {
     stroke_color: Rgba8,
     fill_color: Option<Rgba8>,
     fill_style: FillStyle,
+    stroke_pattern: StrokePattern,
     stroke_width: f32,
     roughness: f32,
     bowing: f32,
@@ -67,6 +68,7 @@ pub fn build_render_plan(element: &SketchElement) -> ElementRenderPlan {
         stroke_color: apply_opacity(element.style.stroke, opacity),
         fill_color: element.style.fill.map(|c| apply_opacity(c, opacity)),
         fill_style: element.style.fill_style,
+        stroke_pattern: element.style.stroke_pattern,
         stroke_width: element.style.stroke_width_pt.max(0.25),
         roughness: element.style.roughness.max(0.0),
         bowing: element.style.bowing.max(0.0),
@@ -384,7 +386,7 @@ fn build_line_plan(
     }
 
     paths.push(VectorPath {
-        ops,
+        ops: apply_stroke_pattern(&ops, style.stroke_pattern),
         stroke: Some((style.stroke_color, style.stroke_width)),
         fill: None,
     });
@@ -447,7 +449,7 @@ fn build_rect_plan(
             append_rough_line(&mut ops, a, b, style.roughness, style.bowing, rng);
         }
         paths.push(VectorPath {
-            ops,
+            ops: apply_stroke_pattern(&ops, style.stroke_pattern),
             stroke: Some((style.stroke_color, style.stroke_width)),
             fill: None,
         });
@@ -467,7 +469,7 @@ fn build_rect_plan(
 
         let ops = build_rough_rounded_rect_ops(bounds, radius, style.roughness, style.bowing, rng);
         paths.push(VectorPath {
-            ops,
+            ops: apply_stroke_pattern(&ops, style.stroke_pattern),
             stroke: Some((style.stroke_color, style.stroke_width)),
             fill: None,
         });
@@ -541,7 +543,7 @@ fn build_ellipse_plan(
     }
 
     paths.push(VectorPath {
-        ops: stroke_ops,
+        ops: apply_stroke_pattern(&stroke_ops, style.stroke_pattern),
         stroke: Some((style.stroke_color, style.stroke_width)),
         fill: None,
     });
@@ -671,7 +673,7 @@ fn build_diamond_plan(
         );
     }
     paths.push(VectorPath {
-        ops,
+        ops: apply_stroke_pattern(&ops, style.stroke_pattern),
         stroke: Some((style.stroke_color, style.stroke_width)),
         fill: None,
     });
@@ -731,7 +733,7 @@ fn build_callout_plan(
             rng,
         );
         paths.push(VectorPath {
-            ops: tail_ops,
+            ops: apply_stroke_pattern(&tail_ops, style.stroke_pattern),
             stroke: Some((style.stroke_color, style.stroke_width)),
             fill: None,
         });
@@ -1460,6 +1462,147 @@ fn compute_plan_bbox(
     }
 }
 
+/// Subdivides a sequence of vector path operations along arc length according to `pattern`.
+///
+/// - [`StrokePattern::Solid`] returns `ops` unchanged.
+/// - [`StrokePattern::Dashed`] flattens line and cubic segments into `6.0 pt` dash / `4.0 pt` gap
+///   `MoveTo`/`LineTo` runs.
+/// - [`StrokePattern::Dotted`] flattens line and cubic segments into `1.2 pt` dot / `3.5 pt` gap
+///   `MoveTo`/`LineTo` runs.
+pub fn apply_stroke_pattern(ops: &[VectorOp], pattern: StrokePattern) -> Vec<VectorOp> {
+    let (dash_len, gap_len) = match pattern {
+        StrokePattern::Solid => return ops.to_vec(),
+        StrokePattern::Dashed => (6.0_f32, 4.0_f32),
+        StrokePattern::Dotted => (1.2_f32, 3.5_f32),
+    };
+
+    let mut walker = DashWalker::new(dash_len, gap_len, ops.len() * 2);
+    let mut cursor = Point2D { x: 0.0, y: 0.0 };
+    let mut subpath_start: Option<Point2D> = None;
+
+    for &op in ops {
+        match op {
+            VectorOp::MoveTo(p) => {
+                cursor = p;
+                subpath_start = Some(p);
+                walker.reset_subpath();
+            }
+            VectorOp::LineTo(p) => {
+                if subpath_start.is_none() {
+                    subpath_start = Some(cursor);
+                }
+                walker.advance_segment(cursor, p);
+                cursor = p;
+            }
+            VectorOp::CubicTo { c1, c2, to } => {
+                let p0 = cursor;
+                if subpath_start.is_none() {
+                    subpath_start = Some(p0);
+                }
+                let poly_len =
+                    dist_sq(p0, c1).sqrt() + dist_sq(c1, c2).sqrt() + dist_sq(c2, to).sqrt();
+                let steps_f = if poly_len.is_finite() {
+                    (poly_len / 2.5).ceil().clamp(8.0, 64.0)
+                } else {
+                    8.0
+                };
+                let steps = clamp_to_u16(steps_f);
+                let mut prev = p0;
+                for step in 1..=steps {
+                    let t = f32::from(step) / f32::from(steps);
+                    let next = eval_cubic(p0, c1, c2, to, t);
+                    walker.advance_segment(prev, next);
+                    prev = next;
+                }
+                cursor = to;
+            }
+            VectorOp::Close => {
+                if let Some(start) = subpath_start.take() {
+                    walker.advance_segment(cursor, start);
+                    cursor = start;
+                }
+                walker.reset_subpath();
+            }
+        }
+    }
+
+    walker.out
+}
+
+struct DashWalker {
+    dash_len: f32,
+    gap_len: f32,
+    in_dash: bool,
+    remaining: f32,
+    pen_down: bool,
+    out: Vec<VectorOp>,
+}
+
+impl DashWalker {
+    fn new(dash_len: f32, gap_len: f32, capacity: usize) -> Self {
+        Self {
+            dash_len,
+            gap_len,
+            in_dash: true,
+            remaining: dash_len,
+            pen_down: false,
+            out: Vec::with_capacity(capacity),
+        }
+    }
+
+    fn reset_subpath(&mut self) {
+        self.in_dash = true;
+        self.remaining = self.dash_len;
+        self.pen_down = false;
+    }
+
+    fn advance_segment(&mut self, a: Point2D, b: Point2D) {
+        let seg_len = dist_sq(a, b).sqrt();
+        if !seg_len.is_finite() || seg_len <= 1e-5 {
+            return;
+        }
+
+        let mut pos = 0.0_f32;
+        while pos < seg_len - 1e-5 {
+            let avail = seg_len - pos;
+            let step = avail.min(self.remaining);
+            let t0 = pos / seg_len;
+            let t1 = (pos + step) / seg_len;
+            let p0 = lerp_point(a, b, t0);
+            let p1 = lerp_point(a, b, t1);
+
+            if self.in_dash {
+                if !self.pen_down {
+                    self.out.push(VectorOp::MoveTo(p0));
+                    self.pen_down = true;
+                }
+                self.out.push(VectorOp::LineTo(p1));
+            } else {
+                self.pen_down = false;
+            }
+
+            pos += step;
+            self.remaining -= step;
+            if self.remaining <= 1e-5 {
+                self.in_dash = !self.in_dash;
+                self.remaining = if self.in_dash {
+                    self.dash_len
+                } else {
+                    self.gap_len
+                };
+                self.pen_down = false;
+            }
+        }
+    }
+}
+
+fn lerp_point(a: Point2D, b: Point2D, t: f32) -> Point2D {
+    Point2D {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+    }
+}
+
 fn flatten_ops(ops: &[VectorOp]) -> Vec<Vec<Point2D>> {
     let mut subpaths: Vec<Vec<Point2D>> = Vec::new();
     let mut current: Vec<Point2D> = Vec::new();
@@ -1640,6 +1783,7 @@ mod tests {
                 stroke: Rgba8::new(20, 30, 40, 255),
                 fill: Some(Rgba8::new(59, 130, 246, 128)),
                 fill_style,
+                stroke_pattern: StrokePattern::Solid,
                 stroke_width_pt: 2.0,
                 roughness: 1.2,
                 bowing: 1.0,
@@ -1895,5 +2039,249 @@ mod tests {
             1,
             "element on page 1 must remain untouched"
         );
+    }
+
+    #[test]
+    fn apply_stroke_pattern_subdivides_dashed_and_dotted_runs() {
+        let straight = vec![
+            VectorOp::MoveTo(Point2D { x: 0.0, y: 0.0 }),
+            VectorOp::LineTo(Point2D { x: 25.0, y: 0.0 }),
+        ];
+
+        assert_eq!(
+            apply_stroke_pattern(&straight, StrokePattern::Solid),
+            straight,
+            "Solid pattern must return ops unchanged"
+        );
+
+        let dashed = apply_stroke_pattern(&straight, StrokePattern::Dashed);
+        assert!(
+            dashed
+                .iter()
+                .all(|op| matches!(op, VectorOp::MoveTo(_) | VectorOp::LineTo(_))),
+            "Dashed ops must contain only MoveTo/LineTo"
+        );
+        let dash_moves = dashed
+            .iter()
+            .filter(|op| matches!(op, VectorOp::MoveTo(_)))
+            .count();
+        assert_eq!(
+            dash_moves, 3,
+            "25pt line at 6pt dash + 4pt gap should produce 3 dashes"
+        );
+        if let (VectorOp::MoveTo(p0), VectorOp::LineTo(p1)) = (dashed[0], dashed[1]) {
+            let len = dist_sq(p0, p1).sqrt();
+            assert!((len - 6.0).abs() < 0.05, "first dash should be ~6.0pt");
+        }
+
+        let dotted = apply_stroke_pattern(&straight, StrokePattern::Dotted);
+        assert!(
+            dotted
+                .iter()
+                .all(|op| matches!(op, VectorOp::MoveTo(_) | VectorOp::LineTo(_))),
+            "Dotted ops must contain only MoveTo/LineTo"
+        );
+        let dot_moves = dotted
+            .iter()
+            .filter(|op| matches!(op, VectorOp::MoveTo(_)))
+            .count();
+        assert_eq!(
+            dot_moves, 6,
+            "25pt line at 1.2pt dot + 3.5pt gap should produce 6 dots"
+        );
+        if let (VectorOp::MoveTo(p0), VectorOp::LineTo(p1)) = (dotted[0], dotted[1]) {
+            let len = dist_sq(p0, p1).sqrt();
+            assert!((len - 1.2).abs() < 0.05, "first dot should be ~1.2pt");
+        }
+    }
+
+    fn assert_pattern_dashes_only_outlines(pattern: StrokePattern) {
+        let bounds = PageRectPt {
+            left: 20.0,
+            top: 20.0,
+            right: 140.0,
+            bottom: 90.0,
+        };
+        let rect_elem = SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 55,
+            kind: SketchKind::Rectangle {
+                bounds,
+                corner_radius_pt: 0.0,
+            },
+            style: SketchStyle {
+                fill: Some(Rgba8::new(59, 130, 246, 128)),
+                fill_style: FillStyle::Solid,
+                stroke_pattern: pattern,
+                ..SketchStyle::default()
+            },
+        };
+        let rect_plan = build_render_plan(&rect_elem);
+        assert_eq!(rect_plan.paths.len(), 2, "rect has fill + outline paths");
+        assert!(
+            matches!(rect_plan.paths[0].ops.last(), Some(VectorOp::Close)),
+            "Solid fill path must remain closed and undashed"
+        );
+        assert!(
+            rect_plan.paths[1]
+                .ops
+                .iter()
+                .all(|op| matches!(op, VectorOp::MoveTo(_) | VectorOp::LineTo(_))),
+            "Rectangle outline must be subdivided into MoveTo/LineTo runs for {pattern:?}"
+        );
+        let svg = render_plan_to_svg_path_data(&rect_plan);
+        assert!(
+            svg[1].0.matches('M').count() > 8 && !svg[1].0.contains('C'),
+            "Dashed/dotted SVG outline must emit M/L dash subpaths: {}",
+            svg[1].0
+        );
+
+        let hachure_diamond = SketchElement {
+            id: 2,
+            page_index: 0,
+            seed: 66,
+            kind: SketchKind::Diamond { bounds },
+            style: SketchStyle {
+                fill: Some(Rgba8::new(16, 185, 129, 150)),
+                fill_style: FillStyle::Hachure,
+                stroke_pattern: pattern,
+                ..SketchStyle::default()
+            },
+        };
+        let diamond_plan = build_render_plan(&hachure_diamond);
+        assert!(
+            diamond_plan.paths[0]
+                .ops
+                .iter()
+                .any(|op| matches!(op, VectorOp::CubicTo { .. })),
+            "Hachure interior scanlines must NOT be dashed"
+        );
+        assert!(
+            diamond_plan.paths[1]
+                .ops
+                .iter()
+                .all(|op| matches!(op, VectorOp::MoveTo(_) | VectorOp::LineTo(_))),
+            "Diamond outline must be dashed/dotted"
+        );
+    }
+
+    #[test]
+    fn dashed_and_dotted_patterns_dash_only_outlines_not_fills_or_ink() {
+        let bounds = PageRectPt {
+            left: 20.0,
+            top: 20.0,
+            right: 140.0,
+            bottom: 90.0,
+        };
+        for pattern in [StrokePattern::Dashed, StrokePattern::Dotted] {
+            assert_pattern_dashes_only_outlines(pattern);
+
+            let shapes = [
+                SketchKind::Line {
+                    start: Point2D { x: 10.0, y: 10.0 },
+                    end: Point2D { x: 110.0, y: 40.0 },
+                    arrow: ArrowHeadStyle::Single,
+                },
+                SketchKind::Ellipse { bounds },
+                SketchKind::Callout {
+                    bounds,
+                    tail: Some(Point2D { x: 80.0, y: 130.0 }),
+                    text: String::from("Hint"),
+                    font: SketchFontFamily::Roboto,
+                    font_size_pt: 12.0,
+                },
+            ];
+            for (idx, kind) in shapes.into_iter().enumerate() {
+                let elem = SketchElement {
+                    id: 10 + idx as u64,
+                    page_index: 0,
+                    seed: 70 + idx as u64,
+                    kind,
+                    style: SketchStyle {
+                        stroke_pattern: pattern,
+                        ..SketchStyle::default()
+                    },
+                };
+                let plan = build_render_plan(&elem);
+                for p in &plan.paths {
+                    assert!(
+                        p.ops
+                            .iter()
+                            .all(|op| matches!(op, VectorOp::MoveTo(_) | VectorOp::LineTo(_))),
+                        "Outline path for shape {idx} with {pattern:?} must use MoveTo/LineTo"
+                    );
+                }
+            }
+
+            let ink_elem = SketchElement {
+                id: 99,
+                page_index: 0,
+                seed: 88,
+                kind: SketchKind::Ink {
+                    samples: vec![
+                        InkSample {
+                            point: Point2D { x: 10.0, y: 10.0 },
+                            pressure: 0.4,
+                            timestamp_ms: 0,
+                        },
+                        InkSample {
+                            point: Point2D { x: 60.0, y: 30.0 },
+                            pressure: 0.8,
+                            timestamp_ms: 10,
+                        },
+                    ],
+                },
+                style: SketchStyle {
+                    stroke_pattern: pattern,
+                    ..SketchStyle::default()
+                },
+            };
+            let ink_plan = build_render_plan(&ink_elem);
+            assert!(
+                matches!(ink_plan.paths[0].ops.last(), Some(VectorOp::Close)),
+                "Tapered Ink polygon must NOT be dashed"
+            );
+        }
+    }
+
+    #[test]
+    fn translated_element_produces_identical_relative_render_plan() {
+        let mut doc = SketchDocument::new();
+        doc.add_element(sample_rect(1, 777, FillStyle::Hachure));
+        let before = build_render_plan(&doc.elements[0]);
+        assert!(doc.translate_element(1, 25.0, -10.0));
+        let after = build_render_plan(&doc.elements[0]);
+
+        assert_eq!(before.paths.len(), after.paths.len());
+        assert_eq!(before.paths[1].ops.len(), after.paths[1].ops.len());
+        for (op_a, op_b) in before.paths[1].ops.iter().zip(after.paths[1].ops.iter()) {
+            match (*op_a, *op_b) {
+                (
+                    VectorOp::CubicTo {
+                        c1: c1a,
+                        c2: c2a,
+                        to: toa,
+                    },
+                    VectorOp::CubicTo {
+                        c1: c1b,
+                        c2: c2b,
+                        to: tob,
+                    },
+                ) => {
+                    assert!(((c1b.x - c1a.x) - 25.0).abs() < 1e-4);
+                    assert!(((c1b.y - c1a.y) + 10.0).abs() < 1e-4);
+                    assert!(((c2b.x - c2a.x) - 25.0).abs() < 1e-4);
+                    assert!(((c2b.y - c2a.y) + 10.0).abs() < 1e-4);
+                    assert!(((tob.x - toa.x) - 25.0).abs() < 1e-4);
+                    assert!(((tob.y - toa.y) + 10.0).abs() < 1e-4);
+                }
+                (VectorOp::MoveTo(pa), VectorOp::MoveTo(pb)) => {
+                    assert!(((pb.x - pa.x) - 25.0).abs() < 1e-4);
+                    assert!(((pb.y - pa.y) + 10.0).abs() < 1e-4);
+                }
+                _ => {}
+            }
+        }
     }
 }

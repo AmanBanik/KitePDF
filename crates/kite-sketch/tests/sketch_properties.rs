@@ -8,7 +8,7 @@ use kite_core_types::{PageRectPt, Point2D, Rgba8};
 use kite_sketch::{
     build_render_plan, predict_next_ink_sample, render_plan_to_svg_path_data, ArrowHeadStyle,
     FillStyle, InkSample, SketchDocument, SketchElement, SketchFontFamily, SketchKind, SketchStyle,
-    VectorOp,
+    StrokePattern, VectorOp,
 };
 use proptest::prelude::{
     prop, prop_assert, prop_assert_eq, prop_assert_ne, proptest, ProptestConfig, Strategy,
@@ -54,6 +54,14 @@ fn arb_arrow_style() -> impl Strategy<Value = ArrowHeadStyle> {
         ArrowHeadStyle::None,
         ArrowHeadStyle::Single,
         ArrowHeadStyle::Double,
+    ])
+}
+
+fn arb_stroke_pattern() -> impl Strategy<Value = StrokePattern> {
+    prop::sample::select(vec![
+        StrokePattern::Solid,
+        StrokePattern::Dashed,
+        StrokePattern::Dotted,
     ])
 }
 
@@ -192,6 +200,7 @@ proptest! {
             stroke,
             fill,
             fill_style,
+            stroke_pattern: StrokePattern::Solid,
             stroke_width_pt,
             roughness,
             bowing,
@@ -492,6 +501,169 @@ proptest! {
             "other_page elements must remain completely unmodified"
         );
     }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "proptest uses OS env/fs calls unsupported under Miri isolation"
+    )]
+    fn prop_stroke_pattern_determinism_and_translate_preserves_seed_and_bbox(
+        seed in any_u64(),
+        kind_any in arb_any_kind(),
+        kind_sketchy in arb_sketchy_kind(),
+        stroke in arb_rgba(),
+        fill in prop::option::of(arb_rgba()),
+        fill_style in arb_fill_style(),
+        stroke_pattern in arb_stroke_pattern(),
+        shift_x in -120.0f32..=120.0,
+        shift_y in -120.0f32..=120.0,
+    ) {
+        // 1. Every StrokePattern variant is strictly deterministic for identical seeds/inputs.
+        for pattern in [
+            StrokePattern::Solid,
+            StrokePattern::Dashed,
+            StrokePattern::Dotted,
+        ] {
+            let style = SketchStyle {
+                stroke,
+                fill,
+                fill_style,
+                stroke_pattern: pattern,
+                stroke_width_pt: 2.0,
+                ..SketchStyle::default()
+            };
+            let el_a = SketchElement {
+                id: 1,
+                page_index: 0,
+                seed,
+                kind: kind_any.clone(),
+                style: style.clone(),
+            };
+            let el_b = SketchElement {
+                id: 1,
+                page_index: 0,
+                seed,
+                kind: kind_any.clone(),
+                style,
+            };
+            let plan_a = build_render_plan(&el_a);
+            let plan_b = build_render_plan(&el_b);
+            prop_assert_eq!(
+                &plan_a,
+                &plan_b,
+                "StrokePattern::{:?} must be deterministic",
+                pattern
+            );
+            prop_assert_eq!(
+                render_plan_to_svg_path_data(&plan_a),
+                render_plan_to_svg_path_data(&plan_b),
+                "SVG path layers for StrokePattern::{:?} must be deterministic",
+                pattern
+            );
+        }
+
+        // 2. For outlined sketchy shapes, Solid / Dashed / Dotted yield distinct render plans & SVG.
+        let make_sketchy = |pattern| SketchElement {
+            id: 2,
+            page_index: 0,
+            seed,
+            kind: kind_sketchy.clone(),
+            style: SketchStyle {
+                stroke,
+                fill,
+                fill_style,
+                stroke_pattern: pattern,
+                stroke_width_pt: 2.0,
+                ..SketchStyle::default()
+            },
+        };
+        let solid_plan = build_render_plan(&make_sketchy(StrokePattern::Solid));
+        let dashed_plan = build_render_plan(&make_sketchy(StrokePattern::Dashed));
+        let dotted_plan = build_render_plan(&make_sketchy(StrokePattern::Dotted));
+        prop_assert_ne!(
+            &solid_plan,
+            &dashed_plan,
+            "Solid and Dashed patterns must produce distinct geometry"
+        );
+        prop_assert_ne!(
+            &solid_plan,
+            &dotted_plan,
+            "Solid and Dotted patterns must produce distinct geometry"
+        );
+        prop_assert_ne!(
+            &dashed_plan,
+            &dotted_plan,
+            "Dashed and Dotted patterns must produce distinct geometry"
+        );
+        prop_assert_ne!(
+            render_plan_to_svg_path_data(&dashed_plan),
+            render_plan_to_svg_path_data(&dotted_plan),
+            "Dashed and Dotted SVG layers must differ"
+        );
+
+        // 3. SketchDocument::translate_element preserves seed & pattern while shifting bbox by (shift_x, shift_y).
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 42,
+            page_index: 0,
+            seed,
+            kind: kind_any,
+            style: SketchStyle {
+                stroke,
+                fill,
+                fill_style,
+                stroke_pattern,
+                stroke_width_pt: 2.0,
+                ..SketchStyle::default()
+            },
+        });
+        let before_bbox = build_render_plan(&doc.elements[0]).bounding_box_pt;
+        prop_assert!(
+            doc.translate_element(42, shift_x, shift_y),
+            "translate_element must succeed for finite shift and existing id"
+        );
+        prop_assert_eq!(
+            doc.elements[0].seed,
+            seed,
+            "translate_element must preserve element seed"
+        );
+        prop_assert_eq!(
+            doc.elements[0].style.stroke_pattern,
+            stroke_pattern,
+            "translate_element must preserve stroke_pattern"
+        );
+
+        let after_bbox = build_render_plan(&doc.elements[0]).bounding_box_pt;
+        let tol = 1e-2_f32;
+        prop_assert!(
+            (after_bbox.left - (before_bbox.left + shift_x)).abs() <= tol,
+            "translated bbox left {} != {} + {} (tol {tol})",
+            after_bbox.left,
+            before_bbox.left,
+            shift_x
+        );
+        prop_assert!(
+            (after_bbox.right - (before_bbox.right + shift_x)).abs() <= tol,
+            "translated bbox right {} != {} + {} (tol {tol})",
+            after_bbox.right,
+            before_bbox.right,
+            shift_x
+        );
+        prop_assert!(
+            (after_bbox.top - (before_bbox.top + shift_y)).abs() <= tol,
+            "translated bbox top {} != {} + {} (tol {tol})",
+            after_bbox.top,
+            before_bbox.top,
+            shift_y
+        );
+        prop_assert!(
+            (after_bbox.bottom - (before_bbox.bottom + shift_y)).abs() <= tol,
+            "translated bbox bottom {} != {} + {} (tol {tol})",
+            after_bbox.bottom,
+            before_bbox.bottom,
+            shift_y
+        );
+    }
 }
 
 fn any_u64() -> impl Strategy<Value = u64> {
@@ -609,6 +781,7 @@ fn build_miri_test_element(step: u64, rng: &mut TestRng) -> SketchElement {
             stroke: Rgba8::new(25, 45, 75, 255),
             fill: Some(Rgba8::new(59, 130, 246, 160)),
             fill_style,
+            stroke_pattern: StrokePattern::Solid,
             stroke_width_pt: 2.0,
             roughness: 1.0,
             bowing: 1.0,
@@ -674,4 +847,140 @@ fn miri_randomized_sketch_geometry_and_svg_invariants() {
         page1_count,
         "page 1 count must be unchanged after erasing page 0"
     );
+}
+
+#[cfg(miri)]
+fn assert_point_close(a: Point2D, b: Point2D, tol: f32, context: &str) {
+    assert!(
+        (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol,
+        "{context}: point ({}, {}) != ({}, {}) within {tol}",
+        a.x,
+        a.y,
+        b.x,
+        b.y
+    );
+}
+
+fn assert_plans_deterministic(
+    plan_a: &kite_sketch::ElementRenderPlan,
+    plan_b: &kite_sketch::ElementRenderPlan,
+    pattern: StrokePattern,
+) {
+    #[cfg(not(miri))]
+    {
+        assert_eq!(
+            plan_a, plan_b,
+            "StrokePattern::{pattern:?} must be bit-identical"
+        );
+        assert_eq!(
+            render_plan_to_svg_path_data(plan_a),
+            render_plan_to_svg_path_data(plan_b),
+            "SVG output for StrokePattern::{pattern:?} must be bit-identical"
+        );
+    }
+    #[cfg(miri)]
+    {
+        // Miri intentionally perturbs host transcendental math (`f32::sin_cos`) by a few ULPs
+        // per call; verify structural identity and tight coordinate agreement.
+        assert_eq!(
+            plan_a.paths.len(),
+            plan_b.paths.len(),
+            "StrokePattern::{pattern:?} path count must match under Miri"
+        );
+        for (pa, pb) in plan_a.paths.iter().zip(plan_b.paths.iter()) {
+            assert_eq!(pa.stroke, pb.stroke, "stroke style must match");
+            assert_eq!(pa.fill, pb.fill, "fill style must match");
+            assert_eq!(pa.ops.len(), pb.ops.len(), "op count must match");
+            for (op_a, op_b) in pa.ops.iter().zip(pb.ops.iter()) {
+                match (*op_a, *op_b) {
+                    (VectorOp::MoveTo(p1), VectorOp::MoveTo(p2))
+                    | (VectorOp::LineTo(p1), VectorOp::LineTo(p2)) => {
+                        assert_point_close(p1, p2, 1e-3, "Miri trig ULP jitter");
+                    }
+                    (
+                        VectorOp::CubicTo {
+                            c1: c1a,
+                            c2: c2a,
+                            to: ta,
+                        },
+                        VectorOp::CubicTo {
+                            c1: c1b,
+                            c2: c2b,
+                            to: tb,
+                        },
+                    ) => {
+                        assert_point_close(c1a, c1b, 1e-3, "Miri cubic c1");
+                        assert_point_close(c2a, c2b, 1e-3, "Miri cubic c2");
+                        assert_point_close(ta, tb, 1e-3, "Miri cubic to");
+                    }
+                    (VectorOp::Close, VectorOp::Close) => {}
+                    _ => panic!("VectorOp variants diverged under Miri"),
+                }
+            }
+        }
+        assert_eq!(
+            plan_a.text, plan_b.text,
+            "text layout must match under Miri"
+        );
+    }
+}
+
+/// Miri-compatible deterministic verification of `StrokePattern::{Solid, Dashed, Dotted}`
+/// determinism and `SketchDocument::translate_element` seed + bounding-box preservation.
+#[test]
+fn miri_stroke_pattern_determinism_and_translate_preserves_seed_and_bbox() {
+    let mut rng = TestRng(0xA5A5_5A5A_1234_9876);
+    let patterns = [
+        StrokePattern::Solid,
+        StrokePattern::Dashed,
+        StrokePattern::Dotted,
+    ];
+    let shift_x = 31.25_f32;
+    let shift_y = -18.5_f32;
+
+    for step in 0..14u64 {
+        let mut base = build_miri_test_element(step, &mut rng);
+        let original_seed = base.seed;
+        let pattern = patterns[usize::try_from(step % 3).unwrap_or(0)];
+        base.style.stroke_pattern = pattern;
+
+        let plan_a = build_render_plan(&base);
+        let plan_b = build_render_plan(&base);
+        assert_plans_deterministic(&plan_a, &plan_b, pattern);
+
+        let before_bbox = plan_a.bounding_box_pt;
+        let mut doc = SketchDocument::new();
+        doc.add_element(base);
+        assert!(
+            doc.translate_element(step + 1, shift_x, shift_y),
+            "translate_element must succeed for existing element"
+        );
+        assert_eq!(
+            doc.elements[0].seed, original_seed,
+            "translate_element must preserve seed"
+        );
+        assert_eq!(
+            doc.elements[0].style.stroke_pattern, pattern,
+            "translate_element must preserve stroke_pattern"
+        );
+
+        let after_bbox = build_render_plan(&doc.elements[0]).bounding_box_pt;
+        let tol = 1e-2_f32;
+        assert!(
+            (after_bbox.left - (before_bbox.left + shift_x)).abs() <= tol,
+            "translated bbox left must shift by shift_x"
+        );
+        assert!(
+            (after_bbox.right - (before_bbox.right + shift_x)).abs() <= tol,
+            "translated bbox right must shift by shift_x"
+        );
+        assert!(
+            (after_bbox.top - (before_bbox.top + shift_y)).abs() <= tol,
+            "translated bbox top must shift by shift_y"
+        );
+        assert!(
+            (after_bbox.bottom - (before_bbox.bottom + shift_y)).abs() <= tol,
+            "translated bbox bottom must shift by shift_y"
+        );
+    }
 }

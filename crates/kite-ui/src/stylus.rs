@@ -2,7 +2,7 @@
 //! prediction, and contextual radial pie menu routing for `KitePDF`.
 
 use kite_core_types::{PageIndex, Point2D};
-use kite_sketch::{predict_next_ink_sample, InkSample, SketchDocument};
+use kite_sketch::{predict_next_ink_sample, ElementId, InkSample, SketchDocument, SketchElement};
 
 /// Default lead time in milliseconds for 1-frame stylus nib prediction (~120 Hz frame).
 pub const INK_PREDICTION_LEAD_MS: u64 = 12;
@@ -12,6 +12,9 @@ pub const RADIAL_INNER_DEADZONE_PX: f32 = 18.0;
 
 /// Minimum pointer travel in page points before two consecutive ink samples are recorded.
 const MIN_INK_SAMPLE_DELTA_PT: f32 = 0.35;
+
+/// Hit-test tolerance in top-down PDF page points for the `Select` tool.
+const SELECT_HIT_TOLERANCE_PT: f32 = 8.0;
 
 /// Palm-rejection hold duration in milliseconds after a stylus lifts off (`PointerPhase::Up`).
 const PALM_REJECTION_COOLDOWN_MS: u64 = 450;
@@ -58,10 +61,12 @@ pub enum SketchTool {
     Lasso,
     /// Stroke & shape eraser tool.
     Eraser,
+    /// Element selection, drag-move, and deletion tool.
+    Select,
 }
 
 impl SketchTool {
-    /// Maps a UI integer tool index (`0..=8`) to a [`SketchTool`].
+    /// Maps a UI integer tool index (`0..=9`) to a [`SketchTool`].
     pub fn from_index(idx: i32) -> Option<Self> {
         match idx {
             0 => Some(Self::Browse),
@@ -73,11 +78,12 @@ impl SketchTool {
             6 => Some(Self::Text),
             7 => Some(Self::Lasso),
             8 => Some(Self::Eraser),
+            9 => Some(Self::Select),
             _ => None,
         }
     }
 
-    /// Returns the UI integer index (`0..=8`) corresponding to this [`SketchTool`].
+    /// Returns the UI integer index (`0..=9`) corresponding to this [`SketchTool`].
     pub fn to_index(self) -> i32 {
         match self {
             Self::Browse => 0,
@@ -89,6 +95,7 @@ impl SketchTool {
             Self::Text => 6,
             Self::Lasso => 7,
             Self::Eraser => 8,
+            Self::Select => 9,
         }
     }
 
@@ -104,6 +111,7 @@ impl SketchTool {
             Self::Text => "Text",
             Self::Lasso => "Lasso",
             Self::Eraser => "Eraser",
+            Self::Select => "Select",
         }
     }
 }
@@ -361,6 +369,33 @@ pub enum StylusAction {
         /// Number of elements removed.
         erased_count: usize,
     },
+    /// `Select` tool hit-tested at pointer down (selecting an element or clearing selection).
+    ElementSelected {
+        /// Selected element ID (`None` if empty canvas was clicked).
+        element_id: Option<ElementId>,
+        /// Target PDF page index if the click landed on a page.
+        page_index: Option<PageIndex>,
+    },
+    /// `Select` tool translated the selected element during drag motion.
+    ElementMoved {
+        /// Translated element ID.
+        element_id: ElementId,
+        /// Page index of the translated element.
+        page_index: PageIndex,
+        /// Horizontal delta applied in top-down page points.
+        dx_pt: f32,
+        /// Vertical delta applied in top-down page points.
+        dy_pt: f32,
+    },
+    /// `Select` drag gesture completed on pointer up.
+    ElementDragCommitted {
+        /// Selected element ID.
+        element_id: ElementId,
+        /// Page index of the element.
+        page_index: PageIndex,
+        /// `true` if the element moved during this drag gesture.
+        moved: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -392,6 +427,12 @@ enum ActiveGesture {
     Eraser {
         erasing: bool,
     },
+    SelectDrag {
+        element_id: ElementId,
+        page_index: PageIndex,
+        last_pt: Point2D,
+        moved: bool,
+    },
 }
 
 /// Stateful 2-in-1 pointer router handling stylus/touch separation, palm rejection,
@@ -404,6 +445,10 @@ pub struct StylusRouter {
     pub radial_menu: RadialMenuState,
     /// Currently selected Sketch-Vector or navigation tool.
     pub active_tool: SketchTool,
+    /// Currently selected annotation element ID when using [`SketchTool::Select`].
+    pub selected_element_id: Option<ElementId>,
+    /// Last pointer position in page points while dragging a selected element.
+    pub drag_last_pt: Option<Point2D>,
     last_pen_activity_ms: Option<u64>,
     pen_contact_down: bool,
     active_gesture: Option<ActiveGesture>,
@@ -422,6 +467,8 @@ impl StylusRouter {
             pen_proximity_active: false,
             radial_menu: RadialMenuState::default(),
             active_tool: SketchTool::Browse,
+            selected_element_id: None,
+            drag_last_pt: None,
             last_pen_activity_ms: None,
             pen_contact_down: false,
             active_gesture: None,
@@ -432,6 +479,25 @@ impl StylusRouter {
     pub fn set_active_tool(&mut self, tool: SketchTool) {
         self.active_tool = tool;
         self.radial_menu.active_tool = tool;
+        if tool != SketchTool::Select {
+            self.clear_selection();
+        }
+    }
+
+    /// Clears any active element selection and drag anchor.
+    pub fn clear_selection(&mut self) {
+        self.selected_element_id = None;
+        self.drag_last_pt = None;
+        if matches!(self.active_gesture, Some(ActiveGesture::SelectDrag { .. })) {
+            self.active_gesture = None;
+        }
+    }
+
+    /// Removes the currently selected element from `doc` and clears selection state.
+    pub fn delete_selected(&mut self, doc: &mut SketchDocument) -> Option<SketchElement> {
+        let id = self.selected_element_id?;
+        self.clear_selection();
+        doc.remove_element(id)
     }
 
     /// Marks stylus proximity active (activating capacitive palm rejection).
@@ -535,6 +601,7 @@ impl StylusRouter {
 
         if sample.phase == PointerPhase::Cancel {
             self.active_gesture = None;
+            self.drag_last_pt = None;
             return StylusAction::None;
         }
 
@@ -784,6 +851,9 @@ impl StylusRouter {
         doc: &mut SketchDocument,
         eraser_radius_pt: f32,
     ) -> StylusAction {
+        if tool == SketchTool::Select {
+            return self.handle_select(sample, doc);
+        }
         if tool == SketchTool::Eraser {
             return self.handle_eraser(sample, doc, eraser_radius_pt);
         }
@@ -1013,6 +1083,108 @@ impl StylusRouter {
                     }
                 } else {
                     StylusAction::None
+                }
+            }
+            PointerPhase::Hover | PointerPhase::Cancel => StylusAction::None,
+        }
+    }
+
+    fn handle_select(&mut self, sample: PointerSample, doc: &mut SketchDocument) -> StylusAction {
+        match sample.phase {
+            PointerPhase::Down => {
+                if let (Some(page_index), Some(pt)) = (sample.page_index, sample.page_pt) {
+                    if let Some(hit_id) = doc.hit_test_page(page_index, pt, SELECT_HIT_TOLERANCE_PT)
+                    {
+                        self.selected_element_id = Some(hit_id);
+                        self.drag_last_pt = Some(pt);
+                        self.active_gesture = Some(ActiveGesture::SelectDrag {
+                            element_id: hit_id,
+                            page_index,
+                            last_pt: pt,
+                            moved: false,
+                        });
+                        return StylusAction::ElementSelected {
+                            element_id: Some(hit_id),
+                            page_index: Some(page_index),
+                        };
+                    }
+                    self.clear_selection();
+                    return StylusAction::ElementSelected {
+                        element_id: None,
+                        page_index: Some(page_index),
+                    };
+                }
+                self.clear_selection();
+                StylusAction::ElementSelected {
+                    element_id: None,
+                    page_index: None,
+                }
+            }
+            PointerPhase::Move => {
+                let Some(ActiveGesture::SelectDrag {
+                    element_id,
+                    page_index,
+                    ref mut last_pt,
+                    ref mut moved,
+                }) = self.active_gesture
+                else {
+                    return StylusAction::None;
+                };
+                if sample.page_index != Some(page_index) {
+                    return StylusAction::None;
+                }
+                let Some(pt) = sample.page_pt else {
+                    return StylusAction::None;
+                };
+                let horiz_pt = pt.x - last_pt.x;
+                let vert_pt = pt.y - last_pt.y;
+                if !horiz_pt.is_finite() || !vert_pt.is_finite() {
+                    return StylusAction::None;
+                }
+                if (horiz_pt.abs() > 1e-4 || vert_pt.abs() > 1e-4)
+                    && doc.translate_element(element_id, horiz_pt, vert_pt)
+                {
+                    *last_pt = pt;
+                    self.drag_last_pt = Some(pt);
+                    *moved = true;
+                    return StylusAction::ElementMoved {
+                        element_id,
+                        page_index,
+                        dx_pt: horiz_pt,
+                        dy_pt: vert_pt,
+                    };
+                }
+                StylusAction::None
+            }
+            PointerPhase::Up => {
+                let Some(ActiveGesture::SelectDrag {
+                    element_id,
+                    page_index,
+                    last_pt,
+                    mut moved,
+                }) = self.active_gesture.take()
+                else {
+                    self.drag_last_pt = None;
+                    return StylusAction::None;
+                };
+                self.drag_last_pt = None;
+                if sample.page_index == Some(page_index) {
+                    if let Some(pt) = sample.page_pt {
+                        let horiz_pt = pt.x - last_pt.x;
+                        let vert_pt = pt.y - last_pt.y;
+                        if horiz_pt.is_finite()
+                            && vert_pt.is_finite()
+                            && (horiz_pt.abs() > 1e-4 || vert_pt.abs() > 1e-4)
+                            && doc.translate_element(element_id, horiz_pt, vert_pt)
+                        {
+                            moved = true;
+                        }
+                    }
+                }
+                StylusAction::ElementDragCommitted {
+                    element_id,
+                    page_index,
+                    moved,
                 }
             }
             PointerPhase::Hover | PointerPhase::Cancel => StylusAction::None,
@@ -1331,5 +1503,196 @@ mod tests {
             "eraser tail deletes intersecting stroke"
         );
         assert!(doc.elements.is_empty(), "document is empty after erase");
+    }
+
+    #[test]
+    fn select_tool_hit_tests_and_drags_preserving_seed() {
+        let mut router = StylusRouter::new();
+        router.set_active_tool(SketchTool::Select);
+        assert_eq!(SketchTool::from_index(9), Some(SketchTool::Select));
+        assert_eq!(SketchTool::Select.to_index(), 9);
+        assert_eq!(SketchTool::Select.label(), "Select");
+
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 42,
+            page_index: 0,
+            seed: 777,
+            kind: SketchKind::Rectangle {
+                bounds: kite_core_types::PageRectPt {
+                    left: 50.0,
+                    top: 60.0,
+                    right: 150.0,
+                    bottom: 120.0,
+                },
+                corner_radius_pt: 4.0,
+            },
+            style: SketchStyle::default(),
+        });
+
+        let down = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Down,
+                54.0,
+                62.0,
+                Some(Point2D { x: 54.0, y: 62.0 }),
+                10,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            down,
+            StylusAction::ElementSelected {
+                element_id: Some(42),
+                page_index: Some(0),
+            }
+        );
+        assert_eq!(router.selected_element_id, Some(42));
+        assert_eq!(router.drag_last_pt, Some(Point2D { x: 54.0, y: 62.0 }));
+
+        let mv = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Move,
+                74.0,
+                92.0,
+                Some(Point2D { x: 74.0, y: 92.0 }),
+                20,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            mv,
+            StylusAction::ElementMoved {
+                element_id: 42,
+                page_index: 0,
+                dx_pt: 20.0,
+                dy_pt: 30.0,
+            }
+        );
+
+        let up = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Up,
+                74.0,
+                92.0,
+                Some(Point2D { x: 74.0, y: 92.0 }),
+                30,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            up,
+            StylusAction::ElementDragCommitted {
+                element_id: 42,
+                page_index: 0,
+                moved: true,
+            }
+        );
+        assert_eq!(router.selected_element_id, Some(42));
+        assert_eq!(router.drag_last_pt, None);
+
+        let moved_el = &doc.elements[0];
+        assert_eq!(moved_el.seed, 777, "drag translation preserves seed");
+        if let SketchKind::Rectangle { bounds, .. } = moved_el.kind {
+            assert!((bounds.left - 70.0).abs() < 0.01);
+            assert!((bounds.top - 90.0).abs() < 0.01);
+        } else {
+            panic!("expected rectangle");
+        }
+    }
+
+    #[test]
+    fn select_tool_deletes_selected_and_clears_on_empty_click() {
+        let mut router = StylusRouter::new();
+        router.set_active_tool(SketchTool::Select);
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 43,
+            page_index: 0,
+            seed: 888,
+            kind: SketchKind::Ellipse {
+                bounds: kite_core_types::PageRectPt {
+                    left: 20.0,
+                    top: 20.0,
+                    right: 60.0,
+                    bottom: 60.0,
+                },
+            },
+            style: SketchStyle::default(),
+        });
+
+        let _ = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Down,
+                20.0,
+                40.0,
+                Some(Point2D { x: 20.0, y: 40.0 }),
+                40,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(router.selected_element_id, Some(43));
+
+        let removed = router.delete_selected(&mut doc);
+        assert!(removed.is_some());
+        assert_eq!(doc.elements.len(), 0);
+        assert_eq!(router.selected_element_id, None);
+
+        doc.add_element(SketchElement {
+            id: 44,
+            page_index: 0,
+            seed: 999,
+            kind: SketchKind::Ellipse {
+                bounds: kite_core_types::PageRectPt {
+                    left: 20.0,
+                    top: 20.0,
+                    right: 60.0,
+                    bottom: 60.0,
+                },
+            },
+            style: SketchStyle::default(),
+        });
+        let _ = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Down,
+                20.0,
+                40.0,
+                Some(Point2D { x: 20.0, y: 40.0 }),
+                45,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(router.selected_element_id, Some(44));
+
+        let empty_click = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Down,
+                400.0,
+                400.0,
+                Some(Point2D { x: 400.0, y: 400.0 }),
+                50,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            empty_click,
+            StylusAction::ElementSelected {
+                element_id: None,
+                page_index: Some(0),
+            }
+        );
+        assert_eq!(router.selected_element_id, None);
     }
 }

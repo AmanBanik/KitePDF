@@ -25,7 +25,7 @@ use crate::fonts::{subset_font_for_glyphs, SubsetFontOutput};
 use crate::geometry::build_render_plan;
 use crate::{
     ArrowHeadStyle, ElementRenderPlan, FillStyle, SketchDocument, SketchElement, SketchError,
-    SketchFontFamily, SketchKind, TextLayoutPlan, VectorOp,
+    SketchFontFamily, SketchKind, StrokePattern, TextLayoutPlan, VectorOp,
 };
 
 /// Namespaced PDF annotation dictionary key storing compact JSON [`SketchElement`]
@@ -289,23 +289,32 @@ fn build_and_insert_annotation(
 
 fn populate_subtype_fields(annot: &mut Dictionary, element: &SketchElement, page_box: PdfPageBox) {
     let stroke_width = f64::from(element.style.stroke_width_pt.max(0.25));
+    let stroke_pattern = element.style.stroke_pattern;
 
     match &element.kind {
         SketchKind::Ink { samples } => {
             populate_ink_fields(annot, samples, stroke_width, page_box);
         }
         SketchKind::Line { start, end, arrow } => {
-            populate_line_fields(annot, *start, *end, *arrow, stroke_width, page_box);
+            populate_line_fields(
+                annot,
+                *start,
+                *end,
+                *arrow,
+                stroke_width,
+                stroke_pattern,
+                page_box,
+            );
         }
         SketchKind::Rectangle { .. } => {
             annot.set("Subtype", "Square");
-            annot.set("BS", border_style_dict(stroke_width));
+            annot.set("BS", border_style_dict(stroke_width, stroke_pattern));
             set_interior_color_if_filled(annot, element);
             annot.set("Contents", encode_pdf_text_string("Sketch rectangle"));
         }
         SketchKind::Ellipse { .. } => {
             annot.set("Subtype", "Circle");
-            annot.set("BS", border_style_dict(stroke_width));
+            annot.set("BS", border_style_dict(stroke_width, stroke_pattern));
             set_interior_color_if_filled(annot, element);
             annot.set("Contents", encode_pdf_text_string("Sketch ellipse"));
         }
@@ -349,7 +358,7 @@ fn populate_ink_fields(
         points.push(Object::from(py));
     }
     annot.set("InkList", Object::Array(vec![Object::Array(points)]));
-    annot.set("BS", border_style_dict(stroke_width));
+    annot.set("BS", border_style_dict(stroke_width, StrokePattern::Solid));
     annot.set("Contents", encode_pdf_text_string("Draft-Ink stroke"));
 }
 
@@ -359,6 +368,7 @@ fn populate_line_fields(
     end: Point2D,
     arrow: ArrowHeadStyle,
     stroke_width: f64,
+    stroke_pattern: StrokePattern,
     page_box: PdfPageBox,
 ) {
     annot.set("Subtype", "Line");
@@ -382,7 +392,7 @@ fn populate_line_fields(
         "LE",
         Object::Array(vec![Object::from(le_start), Object::from(le_end)]),
     );
-    annot.set("BS", border_style_dict(stroke_width));
+    annot.set("BS", border_style_dict(stroke_width, stroke_pattern));
     let desc = if arrow == ArrowHeadStyle::None {
         "Sketch line"
     } else {
@@ -418,7 +428,10 @@ fn populate_diamond_fields(
         },
     ];
     annot.set("Vertices", points_to_pdf_array(&verts, page_box));
-    annot.set("BS", border_style_dict(stroke_width));
+    annot.set(
+        "BS",
+        border_style_dict(stroke_width, element.style.stroke_pattern),
+    );
     set_interior_color_if_filled(annot, element);
     annot.set("Contents", encode_pdf_text_string("Sketch diamond"));
 }
@@ -456,7 +469,10 @@ fn populate_callout_fields(
         verts.push(tip);
     }
     annot.set("Vertices", points_to_pdf_array(&verts, page_box));
-    annot.set("BS", border_style_dict(stroke_width));
+    annot.set(
+        "BS",
+        border_style_dict(stroke_width, element.style.stroke_pattern),
+    );
     set_interior_color_if_filled(annot, element);
     annot.set("Contents", encode_pdf_text_string(text));
 }
@@ -1190,10 +1206,22 @@ fn append_annots_to_page(
     Ok(())
 }
 
-fn border_style_dict(width_pt: f64) -> Dictionary {
-    dictionary! {
-        "W" => Object::Real(width_pt),
-        "S" => "S",
+fn border_style_dict(width_pt: f64, pattern: StrokePattern) -> Dictionary {
+    match pattern {
+        StrokePattern::Solid => dictionary! {
+            "W" => Object::Real(width_pt),
+            "S" => "S",
+        },
+        StrokePattern::Dashed => dictionary! {
+            "W" => Object::Real(width_pt),
+            "S" => "D",
+            "D" => array_of_ints(&[6, 4]),
+        },
+        StrokePattern::Dotted => dictionary! {
+            "W" => Object::Real(width_pt),
+            "S" => "D",
+            "D" => array_of_ints(&[2, 3]),
+        },
     }
 }
 
@@ -1922,6 +1950,141 @@ mod tests {
                     }
                 }
                 let _ = engine.close_document(doc_id);
+            }
+        }
+    }
+
+    fn assert_bs_style(
+        annot: &Dictionary,
+        pdf_doc: &Document,
+        expected_s: &[u8],
+        expected_d: Option<&[i64]>,
+    ) {
+        let bs_res = annot.get_deref(b"BS", pdf_doc).and_then(Object::as_dict);
+        assert!(bs_res.is_ok(), "annotation must have /BS dict");
+        if let Ok(bs) = bs_res {
+            assert_eq!(
+                bs.get(b"S").and_then(Object::as_name).ok(),
+                Some(expected_s)
+            );
+            match expected_d {
+                Some(expected_arr) => {
+                    let d_arr: Vec<i64> = bs
+                        .get(b"D")
+                        .and_then(Object::as_array)
+                        .map(|arr| arr.iter().filter_map(|o| o.as_i64().ok()).collect())
+                        .unwrap_or_default();
+                    assert_eq!(d_arr.as_slice(), expected_arr);
+                }
+                None => assert!(!bs.has(b"D"), "Solid /BS should not have /D array"),
+            }
+        }
+    }
+
+    #[test]
+    fn dashed_and_dotted_annotations_emit_bs_dash_array_and_ap_subpaths() {
+        let base_pdf = create_blank_pdf_bytes(&[[0.0, 0.0, 612.0, 792.0]], None);
+        let mut sketch = SketchDocument::new();
+        sketch.add_element(SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 11,
+            kind: SketchKind::Line {
+                start: Point2D { x: 40.0, y: 100.0 },
+                end: Point2D { x: 240.0, y: 100.0 },
+                arrow: ArrowHeadStyle::None,
+            },
+            style: SketchStyle {
+                stroke_pattern: StrokePattern::Dashed,
+                stroke_width_pt: 2.5,
+                ..SketchStyle::default()
+            },
+        });
+        sketch.add_element(SketchElement {
+            id: 2,
+            page_index: 0,
+            seed: 22,
+            kind: SketchKind::Rectangle {
+                bounds: PageRectPt {
+                    left: 50.0,
+                    top: 150.0,
+                    right: 210.0,
+                    bottom: 240.0,
+                },
+                corner_radius_pt: 0.0,
+            },
+            style: SketchStyle {
+                stroke_pattern: StrokePattern::Dotted,
+                stroke_width_pt: 2.0,
+                ..SketchStyle::default()
+            },
+        });
+        sketch.add_element(SketchElement {
+            id: 3,
+            page_index: 0,
+            seed: 33,
+            kind: SketchKind::Ellipse {
+                bounds: PageRectPt {
+                    left: 250.0,
+                    top: 150.0,
+                    right: 390.0,
+                    bottom: 240.0,
+                },
+            },
+            style: SketchStyle {
+                stroke_pattern: StrokePattern::Solid,
+                stroke_width_pt: 1.5,
+                ..SketchStyle::default()
+            },
+        });
+
+        let saved_res = save_annotations_to_pdf_bytes(&base_pdf, &sketch);
+        assert!(
+            saved_res.is_ok(),
+            "save must succeed: {:?}",
+            saved_res.err()
+        );
+        let Ok(saved_bytes) = saved_res else {
+            return;
+        };
+
+        let reimported = import_annotations_from_pdf_bytes(&saved_bytes);
+        assert_eq!(
+            reimported.ok(),
+            Some(sketch),
+            "StrokePattern must roundtrip losslessly through /KiteMeta"
+        );
+
+        let pdf_doc = match Document::load_mem(&saved_bytes) {
+            Ok(doc) => doc,
+            Err(err) => panic!("saved PDF must reload: {err}"),
+        };
+        let page0_id = pdf_doc.get_pages()[&1];
+        let annots = pdf_doc.get_page_annotations(page0_id).unwrap_or_default();
+        assert_eq!(annots.len(), 3);
+
+        assert_bs_style(annots[0], &pdf_doc, b"D", Some(&[6, 4]));
+        assert_bs_style(annots[1], &pdf_doc, b"D", Some(&[2, 3]));
+        assert_bs_style(annots[2], &pdf_doc, b"S", None);
+
+        for idx in [0usize, 1usize] {
+            let ap_id = annots[idx]
+                .get_deref(b"AP", &pdf_doc)
+                .and_then(Object::as_dict)
+                .and_then(|ap| ap.get(b"N"))
+                .and_then(Object::as_reference);
+            assert!(ap_id.is_ok(), "annotation {idx} must have /AP /N");
+            if let Ok(stream_id) = ap_id {
+                if let Ok(stream) = pdf_doc.get_object(stream_id).and_then(Object::as_stream) {
+                    let plain = stream.get_plain_content().unwrap_or_default();
+                    let ops_str = String::from_utf8_lossy(&plain);
+                    let move_count = ops_str.lines().filter(|l| l.ends_with(" m")).count();
+                    let line_count = ops_str.lines().filter(|l| l.ends_with(" l")).count();
+                    assert!(
+                        move_count > 10 && line_count > 10,
+                        "annotation {idx} /AP /N must render dashed/dotted m/l subpaths: {ops_str}"
+                    );
+                }
             }
         }
     }

@@ -194,7 +194,7 @@ export component Viewport inherits Rectangle {
             height: 100%;
             mouse-cursor: root.effective-lasso
                 ? crosshair
-                : (root.active-tool == 6 ? text : (root.active-tool != 0 ? crosshair : default));
+                : (root.active-tool == 6 ? text : (root.active-tool == 9 ? pointer : (root.active-tool != 0 ? crosshair : default)));
 
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down) {

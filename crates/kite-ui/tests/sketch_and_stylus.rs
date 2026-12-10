@@ -12,13 +12,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kite_core_types::{PageMetrics, PageRectPt, Point2D, ReadingMode, Rgba8};
 use kite_sketch::{
-    pdf_export::import_annotations_from_pdf_bytes, FillStyle, InkSample, SketchDocument,
-    SketchElement, SketchFontFamily, SketchKind, SketchStyle,
+    build_render_plan, pdf_export::import_annotations_from_pdf_bytes, FillStyle, InkSample,
+    SketchDocument, SketchElement, SketchFontFamily, SketchKind, SketchStyle, StrokePattern,
 };
 use kite_ui::compositor::compute_page_layouts;
 use kite_ui::sketch_bridge::{
-    build_pane_sketch_overlays, build_shape_element, save_tab_annotations_to_path,
-    LiveSketchPreview, UndoRedoStack,
+    build_pane_sketch_overlays, build_selection_box_overlay, build_shape_element,
+    save_tab_annotations_to_path, LiveSketchPreview, UndoRedoStack,
 };
 use kite_ui::stylus::{
     select_radial_slice, PointerKind, PointerPhase, PointerSample, SketchTool, StylusAction,
@@ -78,9 +78,10 @@ fn build_synthetic_pdf_bytes() -> Vec<u8> {
 
 fn sample_sketch_style() -> SketchStyle {
     SketchStyle {
-        stroke: Rgba8::new(10, 132, 255, 255),
-        fill: Some(Rgba8::new(10, 132, 255, 64)),
+        stroke: Rgba8::new(30, 41, 59, 255),
+        fill: Some(Rgba8::new(147, 197, 253, 185)),
         fill_style: FillStyle::Hachure,
+        stroke_pattern: StrokePattern::Dashed,
         stroke_width_pt: 2.5,
         ..SketchStyle::default()
     }
@@ -230,6 +231,7 @@ fn overlay_builds_committed_and_live_shape_preview_paths() {
                 &style,
                 11,
             )),
+            selected_element_id: None,
         }),
     );
     assert!(
@@ -302,4 +304,151 @@ fn undo_redo_and_portable_iso32000_pdf_save_roundtrip() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn select_drag_selection_overlay_and_delete_undo() {
+    let style = sample_sketch_style();
+    let mut doc = SketchDocument::new();
+    let mut undo = UndoRedoStack::new();
+
+    let box_el = build_shape_element(
+        10,
+        0,
+        555,
+        SketchTool::Box,
+        Point2D { x: 100.0, y: 100.0 },
+        Point2D { x: 220.0, y: 170.0 },
+        &style,
+    )
+    .expect("box builds");
+    doc.add_element(box_el);
+
+    let mut router = StylusRouter::new();
+    router.set_active_tool(SketchTool::Select);
+
+    let pre_drag_doc = doc.clone();
+    let sel = router.handle_pointer(
+        make_sample(
+            PointerKind::Mouse,
+            PointerPhase::Down,
+            102.0,
+            110.0,
+            Some(Point2D { x: 102.0, y: 110.0 }),
+            10,
+        ),
+        &mut doc,
+        8.0,
+    );
+    assert_eq!(
+        sel,
+        StylusAction::ElementSelected {
+            element_id: Some(10),
+            page_index: Some(0),
+        }
+    );
+    let _ = router.handle_pointer(
+        make_sample(
+            PointerKind::Mouse,
+            PointerPhase::Move,
+            127.0,
+            125.0,
+            Some(Point2D { x: 127.0, y: 125.0 }),
+            20,
+        ),
+        &mut doc,
+        8.0,
+    );
+    let commit = router.handle_pointer(
+        make_sample(
+            PointerKind::Mouse,
+            PointerPhase::Up,
+            127.0,
+            125.0,
+            Some(Point2D { x: 127.0, y: 125.0 }),
+            30,
+        ),
+        &mut doc,
+        8.0,
+    );
+    assert_eq!(
+        commit,
+        StylusAction::ElementDragCommitted {
+            element_id: 10,
+            page_index: 0,
+            moved: true,
+        }
+    );
+    undo.push_snapshot(&pre_drag_doc);
+    assert_eq!(doc.elements[0].seed, 555, "seed preserved after drag");
+
+    let pages = [PageMetrics {
+        page_index: 0,
+        width_pt: 595.0,
+        height_pt: 842.0,
+        rotation_deg: 0,
+    }];
+    let (layouts, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 100, 0, 900.0);
+    let (_, live_paths) = build_pane_sketch_overlays(
+        &doc,
+        &layouts,
+        0.0,
+        720.0,
+        0,
+        Some(LiveSketchPreview {
+            live_ink: None,
+            live_shape: None,
+            selected_element_id: router.selected_element_id,
+        }),
+    );
+    assert_eq!(live_paths.len(), 1);
+    assert_eq!(live_paths[0].stroke_color, Rgba8::new(10, 132, 255, 220));
+    let direct_sel = build_selection_box_overlay(&doc.elements[0], &layouts[0], 0.0, 0)
+        .expect("direct selection box overlay builds");
+    assert_eq!(live_paths[0], direct_sel);
+
+    undo.push_snapshot(&doc);
+    assert!(router.delete_selected(&mut doc).is_some());
+    assert_eq!(doc.elements.len(), 0);
+    assert!(undo.undo(&mut doc));
+    assert_eq!(doc.elements.len(), 1);
+}
+
+#[test]
+fn text_wrap_parity_matches_layout_plan() {
+    let style = sample_sketch_style();
+    let mut doc = SketchDocument::new();
+    doc.add_element(SketchElement {
+        id: 11,
+        page_index: 0,
+        seed: 666,
+        kind: SketchKind::FreeText {
+            bounds: PageRectPt {
+                left: 110.0,
+                top: 210.0,
+                right: 195.0,
+                bottom: 290.0,
+            },
+            text: String::from("Diagramming polish with wrapped text parity"),
+            font: SketchFontFamily::HandLettered,
+            font_size_pt: 14.0,
+        },
+        style,
+    });
+
+    let pages = [PageMetrics {
+        page_index: 0,
+        width_pt: 595.0,
+        height_pt: 842.0,
+        rotation_deg: 0,
+    }];
+    let (layouts, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 100, 0, 900.0);
+    let (overlay, _) = build_pane_sketch_overlays(&doc, &layouts, 0.0, 720.0, 0, None);
+    let expected_text = build_render_plan(&doc.elements[0])
+        .text
+        .expect("text layout plan")
+        .wrapped_lines
+        .join("\n");
+    assert_eq!(overlay.texts.len(), 1);
+    assert_eq!(overlay.texts[0].text, expected_text);
 }

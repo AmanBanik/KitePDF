@@ -56,6 +56,7 @@ pub fn layout_text(
     let Ok(font_ref) = FontRef::new(font_bytes(font)) else {
         return TextLayoutPlan {
             glyphs: Vec::new(),
+            wrapped_lines: Vec::new(),
             font,
             font_size_pt: size_pt,
             color,
@@ -75,11 +76,13 @@ pub fn layout_text(
     let line_right = norm_bounds.left + max_width;
 
     let mut glyphs = Vec::new();
+    let mut wrapped_lines = Vec::new();
     let mut baseline_y = norm_bounds.top + ascent;
 
     for raw_line in text.split('\n') {
         let mut cursor_x = norm_bounds.left;
         let mut wrapped_line = false;
+        let mut current_line = String::new();
 
         for token in tokenize_line(raw_line) {
             if token.is_whitespace {
@@ -98,6 +101,7 @@ pub fn layout_text(
                             y_pt: baseline_y,
                             advance_pt,
                         });
+                        current_line.push(ch);
                         cursor_x += advance_pt;
                     }
                 }
@@ -115,6 +119,7 @@ pub fn layout_text(
             }
 
             if cursor_x > norm_bounds.left + 0.01 && cursor_x + token_width > line_right + 0.01 {
+                wrapped_lines.push(std::mem::take(&mut current_line));
                 cursor_x = norm_bounds.left;
                 baseline_y += line_height;
                 wrapped_line = true;
@@ -122,6 +127,7 @@ pub fn layout_text(
 
             for (ch, original_gid, advance_pt) in measured {
                 if cursor_x > norm_bounds.left + 0.01 && cursor_x + advance_pt > line_right + 0.01 {
+                    wrapped_lines.push(std::mem::take(&mut current_line));
                     cursor_x = norm_bounds.left;
                     baseline_y += line_height;
                     wrapped_line = true;
@@ -134,15 +140,18 @@ pub fn layout_text(
                     y_pt: baseline_y,
                     advance_pt,
                 });
+                current_line.push(ch);
                 cursor_x += advance_pt;
             }
         }
 
+        wrapped_lines.push(current_line);
         baseline_y += line_height;
     }
 
     TextLayoutPlan {
         glyphs,
+        wrapped_lines,
         font,
         font_size_pt: size_pt,
         color,
@@ -318,6 +327,26 @@ mod tests {
                 distinct_lines.len() >= 2,
                 "narrow 100pt box should wrap text across multiple lines for {family:?}"
             );
+            assert_eq!(
+                plan.wrapped_lines.len(),
+                distinct_lines.len(),
+                "wrapped_lines count must match distinct glyph baseline count for {family:?}"
+            );
+
+            let mut grouped: std::collections::BTreeMap<i32, String> =
+                std::collections::BTreeMap::new();
+            for g in &plan.glyphs {
+                grouped
+                    .entry(round_to_i16(g.y_pt * 10.0).into())
+                    .or_default()
+                    .push(g.unicode);
+            }
+            let glyph_lines: Vec<String> = grouped.into_values().collect();
+            assert_eq!(
+                plan.wrapped_lines, glyph_lines,
+                "wrapped_lines must match exact glyph line breaks for {family:?}"
+            );
+
             for glyph in &plan.glyphs {
                 assert!(
                     glyph.x_pt >= bounds.left - 0.1 && glyph.x_pt <= bounds.right + 0.1,
@@ -326,6 +355,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn layout_text_preserves_explicit_empty_lines_in_wrapped_lines() {
+        let bounds = PageRectPt {
+            left: 0.0,
+            top: 0.0,
+            right: 300.0,
+            bottom: 200.0,
+        };
+        let plan = layout_text(
+            "Line one\n\nLine three",
+            SketchFontFamily::Roboto,
+            14.0,
+            Rgba8::new(0, 0, 0, 255),
+            bounds,
+        );
+        assert_eq!(
+            plan.wrapped_lines,
+            vec![
+                String::from("Line one"),
+                String::new(),
+                String::from("Line three"),
+            ]
+        );
     }
 
     #[test]

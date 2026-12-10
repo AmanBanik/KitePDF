@@ -8,7 +8,7 @@ use kite_sketch::pdf_export::{
 };
 use kite_sketch::{
     ArrowHeadStyle, FillStyle, InkSample, SketchDocument, SketchElement, SketchFontFamily,
-    SketchKind, SketchStyle,
+    SketchKind, SketchStyle, StrokePattern,
 };
 use lopdf::{dictionary, Document, Object};
 
@@ -535,4 +535,237 @@ fn verify_resave_replaces_without_duplication(previously_saved_bytes: &[u8]) {
         p2_annots.is_empty(),
         "old /KiteMeta annots on page 2 must be stripped"
     );
+}
+
+fn pt_rect(left: f32, top: f32, right: f32, bottom: f32) -> PageRectPt {
+    PageRectPt {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn pastel_hachure_box(
+    id: u64,
+    seed: u64,
+    bounds: PageRectPt,
+    stroke: Rgba8,
+    fill: Rgba8,
+) -> SketchElement {
+    SketchElement {
+        id,
+        page_index: 0,
+        seed,
+        kind: SketchKind::Rectangle {
+            bounds,
+            corner_radius_pt: 8.0,
+        },
+        style: SketchStyle {
+            stroke,
+            fill: Some(fill),
+            fill_style: FillStyle::Hachure,
+            stroke_pattern: StrokePattern::Solid,
+            stroke_width_pt: 2.5,
+            ..SketchStyle::default()
+        },
+    }
+}
+
+fn build_multi_element_pastel_diagram() -> SketchDocument {
+    let charcoal = Rgba8::new(30, 41, 59, 255); // #1e293b
+    let mut diagram = SketchDocument::new();
+
+    // 1–3. Pastel blue/amber/green Hachure boxes with #1e293b charcoal outlines.
+    let boxes = [
+        (
+            101,
+            4101,
+            pt_rect(36.0, 40.0, 170.0, 120.0),
+            Rgba8::new(147, 197, 253, 210),
+        ),
+        (
+            102,
+            4102,
+            pt_rect(196.0, 40.0, 330.0, 120.0),
+            Rgba8::new(252, 211, 77, 210),
+        ),
+        (
+            103,
+            4103,
+            pt_rect(36.0, 145.0, 170.0, 225.0),
+            Rgba8::new(134, 239, 172, 210),
+        ),
+    ];
+    for (id, seed, bounds, fill) in boxes {
+        diagram.add_element(pastel_hachure_box(id, seed, bounds, charcoal, fill));
+    }
+
+    // 4. Dashed ghost rectangle (no fill, Dashed pattern, #1e293b outline).
+    diagram.add_element(SketchElement {
+        id: 104,
+        page_index: 0,
+        seed: 4104,
+        kind: SketchKind::Rectangle {
+            bounds: pt_rect(196.0, 145.0, 330.0, 225.0),
+            corner_radius_pt: 4.0,
+        },
+        style: SketchStyle {
+            stroke: charcoal,
+            fill: None,
+            fill_style: FillStyle::None,
+            stroke_pattern: StrokePattern::Dashed,
+            stroke_width_pt: 2.25,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 5. Charcoal arrow connecting boxes.
+    diagram.add_element(SketchElement {
+        id: 105,
+        page_index: 0,
+        seed: 4105,
+        kind: SketchKind::Line {
+            start: Point2D { x: 45.0, y: 248.0 },
+            end: Point2D { x: 320.0, y: 248.0 },
+            arrow: ArrowHeadStyle::Single,
+        },
+        style: SketchStyle {
+            stroke: charcoal,
+            fill: None,
+            fill_style: FillStyle::None,
+            stroke_pattern: StrokePattern::Solid,
+            stroke_width_pt: 2.75,
+            ..SketchStyle::default()
+        },
+    });
+
+    // 6. Multi-line HandLettered label in charcoal #1e293b.
+    diagram.add_element(SketchElement {
+        id: 106,
+        page_index: 0,
+        seed: 4106,
+        kind: SketchKind::FreeText {
+            bounds: pt_rect(42.0, 266.0, 326.0, 340.0),
+            text: String::from("Stage 1: Parse\nStage 2: Sketch & Export"),
+            font: SketchFontFamily::HandLettered,
+            font_size_pt: 15.0,
+        },
+        style: SketchStyle {
+            stroke: charcoal,
+            fill: None,
+            fill_style: FillStyle::None,
+            stroke_pattern: StrokePattern::Solid,
+            ..SketchStyle::default()
+        },
+    });
+
+    diagram
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "PDFium C FFI unsupported under Miri")]
+fn multi_element_pastel_diagram_ap_roundtrip_and_pdfium_render() {
+    let base_pdf = make_multipage_synthetic_pdf(1);
+    let diagram = build_multi_element_pastel_diagram();
+
+    let saved_res = save_annotations_to_pdf_bytes(&base_pdf, &diagram);
+    assert!(
+        saved_res.is_ok(),
+        "save_annotations_to_pdf_bytes failed for pastel diagram: {:?}",
+        saved_res.as_ref().err()
+    );
+    let Ok(saved_bytes) = saved_res else {
+        return;
+    };
+
+    // 1. Verify import preserves stroke_pattern, independent stroke/fill colors, and seed.
+    let imported_res = import_annotations_from_pdf_bytes(&saved_bytes);
+    assert!(
+        imported_res.is_ok(),
+        "import_annotations_from_pdf_bytes failed for pastel diagram: {:?}",
+        imported_res.as_ref().err()
+    );
+    let Ok(imported) = imported_res else {
+        return;
+    };
+    assert_eq!(
+        imported, diagram,
+        "roundtripped pastel diagram must exactly match original"
+    );
+    for (orig, rest) in diagram.elements.iter().zip(imported.elements.iter()) {
+        assert_eq!(
+            rest.seed, orig.seed,
+            "element {} seed must survive roundtrip",
+            orig.id
+        );
+        assert_eq!(
+            rest.style.stroke_pattern, orig.style.stroke_pattern,
+            "element {} stroke_pattern must survive roundtrip",
+            orig.id
+        );
+        assert_eq!(
+            rest.style.stroke, orig.style.stroke,
+            "element {} stroke color must survive roundtrip",
+            orig.id
+        );
+        assert_eq!(
+            rest.style.fill, orig.style.fill,
+            "element {} fill color must survive roundtrip",
+            orig.id
+        );
+    }
+
+    // 2. Render with PDFium and verify non-white pastel fills & charcoal #1e293b outlines.
+    let engine_res = PdfEngine::new(PdfEngineConfig::default());
+    assert!(
+        engine_res.is_ok(),
+        "PdfEngine must initialize: {:?}",
+        engine_res.as_ref().err()
+    );
+    let Ok(engine) = engine_res else {
+        return;
+    };
+    let open_res = engine.open_bytes(saved_bytes, None);
+    assert!(
+        open_res.is_ok(),
+        "PdfEngine must open pastel diagram PDF: {:?}",
+        open_res.as_ref().err()
+    );
+    let Ok((doc_id, _, _)) = open_res else {
+        return;
+    };
+
+    let tile = render_tile_zero(&engine, doc_id, 0);
+    let charcoal_px = count_matching_pixels(tile.rgba(), |r, g, b| {
+        r < 95 && g < 105 && b < 120 && b >= r
+    });
+    let pastel_blue_px = count_matching_pixels(tile.rgba(), |r, g, b| {
+        b > r.saturating_add(40) && b > g.saturating_add(20) && r > 110
+    });
+    let pastel_amber_px = count_matching_pixels(tile.rgba(), |r, g, b| {
+        r > 210 && g > 170 && r > b.saturating_add(60) && g > b.saturating_add(40)
+    });
+    let pastel_green_px = count_matching_pixels(tile.rgba(), |r, g, b| {
+        g > r.saturating_add(35) && g > b.saturating_add(20) && r > 110
+    });
+
+    assert!(
+        charcoal_px > 500,
+        "expected visible #1e293b charcoal outline/arrow/text pixels, got {charcoal_px}"
+    );
+    assert!(
+        pastel_blue_px > 100,
+        "expected visible pastel blue Hachure fill pixels, got {pastel_blue_px}"
+    );
+    assert!(
+        pastel_amber_px > 100,
+        "expected visible pastel amber Hachure fill pixels, got {pastel_amber_px}"
+    );
+    assert!(
+        pastel_green_px > 100,
+        "expected visible pastel green Hachure fill pixels, got {pastel_green_px}"
+    );
+
+    let _ = engine.close_document(doc_id);
 }

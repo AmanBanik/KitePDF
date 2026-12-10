@@ -6,6 +6,7 @@ export component Sidebar inherits Rectangle {
     in property <[UiOutlineItem]> outline-items;
     in-out property <string> search-query: "";
     in property <[UiSearchHit]> search-hits;
+    out property <bool> search-has-focus: search-input.has-focus;
 
     callback select-section(int);
     callback jump-to-page(int);

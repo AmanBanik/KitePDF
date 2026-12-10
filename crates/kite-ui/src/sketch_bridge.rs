@@ -6,8 +6,9 @@ use std::path::Path;
 
 use kite_core_types::{PageIndex, PageRectPt, Point2D, Rgba8};
 use kite_sketch::{
-    build_render_plan, pdf_export, ArrowHeadStyle, ElementId, InkSample, SketchDocument,
-    SketchElement, SketchFontFamily, SketchKind, SketchStyle, VectorOp,
+    build_render_plan, geometry::apply_stroke_pattern, pdf_export, ArrowHeadStyle, ElementId,
+    InkSample, SketchDocument, SketchElement, SketchFontFamily, SketchKind, SketchStyle,
+    StrokePattern, VectorOp,
 };
 
 use crate::compositor::PageLayoutRect;
@@ -78,6 +79,8 @@ pub struct LiveSketchPreview<'a> {
         &'a SketchStyle,
         u64,
     )>,
+    /// Currently selected annotation element ID highlighted with a dashed cobalt frame.
+    pub selected_element_id: Option<ElementId>,
 }
 
 /// Converts a top-down PDF page coordinate (`pt`) on `layout` into viewport-local pixels.
@@ -193,6 +196,7 @@ pub fn build_pane_sketch_overlays(
 
         if let Some(preview) = live_preview {
             append_live_preview_for_page(
+                doc,
                 preview,
                 layout,
                 safe_scroll,
@@ -205,13 +209,80 @@ pub fn build_pane_sketch_overlays(
     (overlay, live_paths)
 }
 
+/// Builds a dashed cobalt (`#0a84ff`, alpha `220`) selection rectangle overlay path
+/// around `element`'s rendered bounding box (padded by `4.0 pt` on all sides).
+pub fn build_selection_box_overlay(
+    element: &SketchElement,
+    layout: &PageLayoutRect,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+) -> Option<UiSketchPath> {
+    if element.page_index != layout.page_index {
+        return None;
+    }
+    let plan = build_render_plan(element);
+    let bb = plan.bounding_box_pt;
+    let pad = 4.0_f32;
+    let left = bb.left - pad;
+    let top = bb.top - pad;
+    let right = bb.right + pad;
+    let bottom = bb.bottom + pad;
+    if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
+        return None;
+    }
+
+    let tl = Point2D { x: left, y: top };
+    let tr = Point2D { x: right, y: top };
+    let br = Point2D {
+        x: right,
+        y: bottom,
+    };
+    let bl = Point2D { x: left, y: bottom };
+    let rect_ops = [
+        VectorOp::MoveTo(tl),
+        VectorOp::LineTo(tr),
+        VectorOp::LineTo(br),
+        VectorOp::LineTo(bl),
+        VectorOp::LineTo(tl),
+    ];
+    let dashed_ops = apply_stroke_pattern(&rect_ops, StrokePattern::Dashed);
+    if dashed_ops.is_empty() {
+        return None;
+    }
+    let path_data = vector_ops_to_svg_path(&dashed_ops, layout, scroll_y_px, rotation_steps_cw);
+    if path_data.is_empty() {
+        return None;
+    }
+    let scale = layout.scale_px_per_pt.max(0.01);
+    Some(UiSketchPath {
+        path_data,
+        stroke_color: Rgba8::new(10, 132, 255, 220),
+        stroke_width_px: (1.5 * scale).clamp(1.25, 2.5),
+        fill_color: None,
+        opacity: 1.0,
+    })
+}
+
 fn append_live_preview_for_page(
+    doc: &SketchDocument,
     preview: LiveSketchPreview<'_>,
     layout: &PageLayoutRect,
     scroll_y_px: f32,
     rotation_steps_cw: u8,
     out_paths: &mut Vec<UiSketchPath>,
 ) {
+    if let Some(selected_id) = preview.selected_element_id {
+        if let Some(elem) = doc
+            .elements_on_page(layout.page_index)
+            .find(|e| e.id == selected_id)
+        {
+            if let Some(selection_path) =
+                build_selection_box_overlay(elem, layout, scroll_y_px, rotation_steps_cw)
+            {
+                out_paths.push(selection_path);
+            }
+        }
+    }
     if let Some((page_index, samples, predicted_tip, style)) = preview.live_ink {
         if page_index == layout.page_index && !samples.is_empty() {
             let temp_element = SketchElement {
@@ -319,6 +390,45 @@ pub fn build_shape_element(
     })
 }
 
+fn vector_ops_to_svg_path(
+    ops: &[VectorOp],
+    layout: &PageLayoutRect,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+) -> String {
+    let mut svg = String::with_capacity(ops.len() * 24);
+    for (idx, op) in ops.iter().enumerate() {
+        if idx > 0 {
+            svg.push(' ');
+        }
+        match *op {
+            VectorOp::MoveTo(pt) => {
+                let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
+                let _ = write!(svg, "M {:.2} {:.2}", p.x, p.y);
+            }
+            VectorOp::LineTo(pt) => {
+                let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
+                let _ = write!(svg, "L {:.2} {:.2}", p.x, p.y);
+            }
+            VectorOp::CubicTo { c1, c2, to } => {
+                let p1 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c1);
+                let p2 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c2);
+                let p3 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, to);
+                let _ = write!(
+                    svg,
+                    "C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
+                    p1.x, p1.y, p2.x, p2.y, p3.x, p3.y
+                );
+            }
+            VectorOp::Close => {
+                svg.push('Z');
+            }
+            _ => {}
+        }
+    }
+    svg
+}
+
 fn append_element_to_overlay(
     element: &SketchElement,
     layout: &PageLayoutRect,
@@ -334,36 +444,7 @@ fn append_element_to_overlay(
         if vpath.ops.is_empty() {
             continue;
         }
-        let mut svg = String::with_capacity(vpath.ops.len() * 24);
-        for (idx, op) in vpath.ops.iter().enumerate() {
-            if idx > 0 {
-                svg.push(' ');
-            }
-            match *op {
-                VectorOp::MoveTo(pt) => {
-                    let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
-                    let _ = write!(svg, "M {:.2} {:.2}", p.x, p.y);
-                }
-                VectorOp::LineTo(pt) => {
-                    let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
-                    let _ = write!(svg, "L {:.2} {:.2}", p.x, p.y);
-                }
-                VectorOp::CubicTo { c1, c2, to } => {
-                    let p1 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c1);
-                    let p2 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c2);
-                    let p3 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, to);
-                    let _ = write!(
-                        svg,
-                        "C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
-                        p1.x, p1.y, p2.x, p2.y, p3.x, p3.y
-                    );
-                }
-                VectorOp::Close => {
-                    svg.push('Z');
-                }
-                _ => {}
-            }
-        }
+        let svg = vector_ops_to_svg_path(&vpath.ops, layout, scroll_y_px, rotation_steps_cw);
 
         let (stroke_color, stroke_width_px) = match vpath.stroke {
             Some((c, w_pt)) => (c, (w_pt * scale).max(0.5)),
@@ -403,13 +484,18 @@ fn append_element_to_overlay(
         let width_px = (bottom_right.x - top_left.x).abs().max(24.0);
         let height_px = (bottom_right.y - top_left.y).abs().max(16.0);
 
-        let raw_text = match &element.kind {
-            SketchKind::FreeText { text, .. } | SketchKind::Callout { text, .. } => text.clone(),
-            _ => String::new(),
+        let fallback_text = match &element.kind {
+            SketchKind::FreeText { text, .. } | SketchKind::Callout { text, .. } => text.as_str(),
+            _ => "",
         };
-        if !raw_text.is_empty() {
+        let display_text = if text_plan.wrapped_lines.is_empty() {
+            fallback_text.to_owned()
+        } else {
+            text_plan.wrapped_lines.join("\n")
+        };
+        if !display_text.is_empty() {
             overlay.texts.push(UiSketchText {
-                text: raw_text,
+                text: display_text,
                 x_px,
                 y_px,
                 width_px,
@@ -622,6 +708,7 @@ mod tests {
         let preview = LiveSketchPreview {
             live_ink: Some((0, &samples, Some(Point2D { x: 52.0, y: 36.0 }), &live_style)),
             live_shape: None,
+            selected_element_id: Some(1),
         };
 
         let (overlay, live_paths) =
@@ -639,9 +726,80 @@ mod tests {
             "page y minus scroll applied"
         );
         assert!(
-            live_paths.len() >= 2,
-            "live ink stroke and 1-frame predicted tip segment emitted"
+            live_paths.len() >= 3,
+            "selection box, live ink stroke, and 1-frame predicted tip segment emitted"
         );
+        assert!(
+            live_paths
+                .iter()
+                .any(|p| p.stroke_color == Rgba8::new(10, 132, 255, 220)),
+            "dashed cobalt selection box emitted in live_paths"
+        );
+    }
+
+    #[test]
+    fn selection_box_overlay_pads_bounds_and_uses_dashed_cobalt() {
+        let elem = SketchElement {
+            id: 7,
+            page_index: 0,
+            seed: 12,
+            kind: SketchKind::Rectangle {
+                bounds: PageRectPt {
+                    left: 40.0,
+                    top: 50.0,
+                    right: 120.0,
+                    bottom: 90.0,
+                },
+                corner_radius_pt: 0.0,
+            },
+            style: SketchStyle::default(),
+        };
+        let layout = test_layout();
+        let path = build_selection_box_overlay(&elem, &layout, 0.0, 0);
+        assert!(path.is_some(), "selection box built for matching page");
+        if let Some(sel) = path {
+            assert_eq!(sel.stroke_color, Rgba8::new(10, 132, 255, 220));
+            assert!(sel.fill_color.is_none());
+            // Multiple 'M' subpaths confirm dashed segments were emitted
+            assert!(sel.path_data.matches("M ").count() > 1);
+        }
+    }
+
+    #[test]
+    fn ui_sketch_text_uses_exact_wrapped_lines_from_layout_plan() {
+        let mut doc = SketchDocument::new();
+        let element = SketchElement {
+            id: 11,
+            page_index: 0,
+            seed: 5,
+            kind: SketchKind::FreeText {
+                bounds: PageRectPt {
+                    left: 20.0,
+                    top: 30.0,
+                    right: 110.0,
+                    bottom: 120.0,
+                },
+                text: String::from("Distributed Systems Lecture Notes Wrap Parity Check"),
+                font: SketchFontFamily::HandLettered,
+                font_size_pt: 14.0,
+            },
+            style: SketchStyle::default(),
+        };
+        let expected_plan = build_render_plan(&element);
+        let expected_wrapped = expected_plan
+            .text
+            .as_ref()
+            .map(|t| t.wrapped_lines.join("\n"))
+            .unwrap_or_default();
+        assert!(
+            expected_wrapped.contains('\n'),
+            "narrow box should wrap into multiple lines"
+        );
+        doc.add_element(element);
+
+        let (overlay, _) = build_pane_sketch_overlays(&doc, &[test_layout()], 0.0, 800.0, 0, None);
+        assert_eq!(overlay.texts.len(), 1);
+        assert_eq!(overlay.texts[0].text, expected_wrapped);
     }
 
     #[test]
