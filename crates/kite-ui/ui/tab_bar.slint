@@ -42,6 +42,8 @@ export component TabBar inherits Rectangle {
     in property <bool> split-active: false;
     in property <bool> sidebar-open: false;
     in property <bool> dark-mode: true;
+    in property <int> theme-mode: 0;
+    in property <int> accent-idx: 0;
 
     callback select-tab(int);
     callback close-tab(int);
@@ -50,6 +52,7 @@ export component TabBar inherits Rectangle {
     callback toggle-split();
     callback toggle-sidebar();
     callback toggle-theme();
+    callback cycle-accent();
 
     height: 42px;
     background: KiteTheme.chrome-bg;
@@ -70,24 +73,49 @@ export component TabBar inherits Rectangle {
             }
         }
 
-        // Minimalist product mark
+        // Minimalist product mark (cropped kite emblem + two-tone wordmark)
         VerticalLayout {
             alignment: center;
             Rectangle {
-                height: 24px;
+                height: 26px;
                 border-radius: KiteTheme.radius-sm;
                 background: KiteTheme.accent-soft;
+                border-width: 1px;
+                border-color: KiteTheme.hairline;
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    Text {
-                        text: "KitePDF";
-                        color: KiteTheme.accent;
-                        font-family: KiteTheme.font-sans;
-                        font-size: 11px;
-                        font-weight: 700;
-                        letter-spacing: 0.4px;
-                        vertical-alignment: center;
+                    padding-left: 7px;
+                    padding-right: 9px;
+                    spacing: 5px;
+                    alignment: center;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../../../assets/icons/kitepdf-icon-64.png");
+                            width: 18px;
+                            height: 18px;
+                            image-fit: contain;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 0px;
+                        Text {
+                            text: "Kite";
+                            color: KiteTheme.text-primary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "PDF";
+                            color: KiteTheme.accent;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 11px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
@@ -241,11 +269,38 @@ export component TabBar inherits Rectangle {
             }
         }
 
-        // Theme toggle
+        // Accent tint swatch cycler
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 26px;
+                height: KiteTheme.tab-height;
+                border-radius: KiteTheme.radius-sm;
+                background: accent-touch.has-hover ? KiteTheme.hover-bg : transparent;
+
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    background: KiteTheme.accent;
+                    border-width: 1.5px;
+                    border-color: KiteTheme.hairline-strong;
+                }
+
+                accent-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.cycle-accent(); }
+                }
+            }
+        }
+
+        // Theme mode cycler (Auto/System -> Light -> Dark)
         VerticalLayout {
             alignment: center;
             ChromeIconButton {
-                label: root.dark-mode ? "Light" : "Dark";
+                label: root.theme-mode == 0 ? "Auto" : (root.theme-mode == 1 ? "Light" : "Dark");
+                active: root.theme-mode != 0;
+                min-w: 44px;
                 clicked => { root.toggle-theme(); }
             }
         }

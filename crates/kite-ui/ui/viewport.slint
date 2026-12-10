@@ -92,17 +92,37 @@ export component Viewport inherits Rectangle {
                 border-color: KiteTheme.hairline-strong;
 
                 VerticalLayout {
-                    padding: 28px;
+                    padding: 30px;
                     spacing: 14px;
                     alignment: center;
 
-                    Text {
-                        text: "KitePDF";
-                        color: KiteTheme.accent;
-                        font-family: KiteTheme.font-sans;
-                        font-size: 20px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../../../assets/icons/kitepdf-icon-256.png");
+                            width: 84px;
+                            height: 84px;
+                            image-fit: contain;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 0px;
+                        Text {
+                            text: "Kite";
+                            color: KiteTheme.text-primary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 22px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: "PDF";
+                            color: KiteTheme.accent;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 22px;
+                            font-weight: 700;
+                        }
                     }
 
                     Text {

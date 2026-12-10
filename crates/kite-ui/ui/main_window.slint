@@ -32,13 +32,16 @@ export {
 
 export component MainWindow inherits Window {
     title: "KitePDF";
+    icon: @image-url("../../../assets/icons/kitepdf-icon-256.png");
     preferred-width: 1280px;
     preferred-height: 840px;
     min-width: 720px;
     min-height: 520px;
     background: KiteTheme.canvas-bg;
 
-    in-out property <bool> dark-mode: true;
+    in-out property <int> theme-mode: 0;
+    in-out property <int> accent-idx: 0;
+    out property <bool> dark-mode: KiteTheme.dark-mode;
     in property <[UiTab]> tabs;
     in property <bool> sidebar-open: false;
     in-out property <int> sidebar-section: 0;
@@ -142,6 +145,7 @@ export component MainWindow inherits Window {
     callback toggle-split();
     callback toggle-sidebar();
     callback toggle-theme();
+    callback cycle-accent();
     callback toggle-zen();
 
     callback select-sidebar-section(int);
@@ -216,8 +220,12 @@ export component MainWindow inherits Window {
     callback toolkit-export-pptx-execute(int, int);
     callback dismiss-toolkit-dialog();
 
-    changed dark-mode => {
-        KiteTheme.dark-mode = root.dark-mode;
+    changed theme-mode => {
+        KiteTheme.theme-mode = root.theme-mode;
+    }
+
+    changed accent-idx => {
+        KiteTheme.accent-idx = root.accent-idx;
     }
 
     changed password-dialog-open => {
@@ -363,7 +371,9 @@ export component MainWindow inherits Window {
                 tabs: root.tabs;
                 split-active: root.split-active;
                 sidebar-open: root.sidebar-open;
-                dark-mode: root.dark-mode;
+                dark-mode: KiteTheme.dark-mode;
+                theme-mode: root.theme-mode;
+                accent-idx: root.accent-idx;
 
                 select-tab(id) => { root.select-tab(id); }
                 close-tab(id) => { root.close-tab(id); }
@@ -372,6 +382,7 @@ export component MainWindow inherits Window {
                 toggle-split => { root.toggle-split(); }
                 toggle-sidebar => { root.toggle-sidebar(); }
                 toggle-theme => { root.toggle-theme(); }
+                cycle-accent => { root.cycle-accent(); }
             }
 
             // Main workspace row: collapsible sidebar + reading canvas

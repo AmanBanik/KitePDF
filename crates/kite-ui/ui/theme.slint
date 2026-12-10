@@ -1,6 +1,7 @@
 // KitePDF macOS-Inspired Minimalist & Vivid Design Tokens
 // Unified across Linux and Windows without relying on deprecated native styles.
 
+import { Palette } from "std-widgets.slint";
 import "../../../assets/fonts/PatrickHand-Regular.ttf";
 import "../../../assets/fonts/Roboto-Regular.ttf";
 
@@ -71,13 +72,19 @@ export struct UiSketchText {
 }
 
 export global KiteTheme {
-    in-out property <bool> dark-mode: true;
+    // 0 = System (follows OS color scheme), 1 = Light, 2 = Dark
+    in-out property <int> theme-mode: 0;
+    // 0 = Kite Blue, 1 = Indigo, 2 = Teal, 3 = Mint, 4 = Coral
+    in-out property <int> accent-idx: 0;
 
-    // Layered neutral surfaces (frosted/translucent look)
-    out property <color> canvas-bg: dark-mode ? #141519 : #eef0f4;
-    out property <color> chrome-bg: dark-mode ? #1c1e24e8 : #f7f8fae8;
-    out property <color> sidebar-bg: dark-mode ? #181a20e0 : #f2f4f8e0;
-    out property <color> elevated-bg: dark-mode ? #252831f2 : #fffffff5;
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+    out property <bool> dark-mode: theme-mode == 0 ? system-dark : (theme-mode == 2);
+
+    // Layered neutral surfaces (frosted/translucent macOS look)
+    out property <color> canvas-bg: dark-mode ? #121418 : #eef1f6;
+    out property <color> chrome-bg: dark-mode ? #1b1d23eb : #f8f9fce8;
+    out property <color> sidebar-bg: dark-mode ? #17191fe6 : #f3f5f9e6;
+    out property <color> elevated-bg: dark-mode ? #242730f5 : #fffffff7;
     out property <color> hover-bg: dark-mode ? #ffffff12 : #0000000a;
     out property <color> active-tab-bg: dark-mode ? #2c303c : #ffffff;
     out property <color> paper-bg: #ffffff;
@@ -87,20 +94,40 @@ export global KiteTheme {
     // Crisp 1px hairline borders
     out property <color> hairline: dark-mode ? #ffffff14 : #00000014;
     out property <color> hairline-strong: dark-mode ? #ffffff26 : #00000024;
-    out property <color> focus-ring: dark-mode ? #0a84ff88 : #007aff66;
+    out property <color> focus-ring:
+        accent-idx == 1 ? (dark-mode ? #5e5ce688 : #5856d666) :
+        accent-idx == 2 ? (dark-mode ? #32ade688 : #0099cc66) :
+        accent-idx == 3 ? (dark-mode ? #30d15888 : #248a3d66) :
+        accent-idx == 4 ? (dark-mode ? #ff648288 : #e03e6266) :
+        (dark-mode ? #0a84ff88 : #007aff66);
 
     // Typography
-    out property <color> text-primary: dark-mode ? #f2f4f8 : #181a1f;
-    out property <color> text-secondary: dark-mode ? #9ba3b4 : #5c6370;
+    out property <color> text-primary: dark-mode ? #f2f4f8 : #182635;
+    out property <color> text-secondary: dark-mode ? #9ba3b4 : #5c6573;
     out property <color> text-muted: dark-mode ? #687082 : #8d95a5;
     out property <string> font-sans: "Roboto";
     out property <string> font-sketch: "Patrick Hand";
     out property <string> font-mono: "JetBrains Mono";
 
-    // Vivid accents
-    out property <color> accent: dark-mode ? #0a84ff : #007aff;
-    out property <color> accent-hover: dark-mode ? #3399ff : #0066d6;
-    out property <color> accent-soft: dark-mode ? #0a84ff26 : #007aff1f;
+    // Vivid macOS accents (default Kite Blue sampled from KitePDF emblem)
+    out property <color> accent:
+        accent-idx == 1 ? (dark-mode ? #5e5ce6 : #5856d6) :
+        accent-idx == 2 ? (dark-mode ? #32ade6 : #0099cc) :
+        accent-idx == 3 ? (dark-mode ? #30d158 : #248a3d) :
+        accent-idx == 4 ? (dark-mode ? #ff6482 : #e03e62) :
+        (dark-mode ? #0a84ff : #007aff);
+    out property <color> accent-hover:
+        accent-idx == 1 ? (dark-mode ? #7d7aff : #4644b8) :
+        accent-idx == 2 ? (dark-mode ? #5bc2f0 : #007ea8) :
+        accent-idx == 3 ? (dark-mode ? #4ade80 : #1d7231) :
+        accent-idx == 4 ? (dark-mode ? #ff859d : #c53052) :
+        (dark-mode ? #3399ff : #0066d6);
+    out property <color> accent-soft:
+        accent-idx == 1 ? (dark-mode ? #5e5ce626 : #5856d61f) :
+        accent-idx == 2 ? (dark-mode ? #32ade626 : #0099cc1f) :
+        accent-idx == 3 ? (dark-mode ? #30d15826 : #248a3d1f) :
+        accent-idx == 4 ? (dark-mode ? #ff648226 : #e03e621f) :
+        (dark-mode ? #0a84ff26 : #007aff1f);
     out property <color> success: #30d158;
     out property <color> warning: #ff9f0a;
     out property <color> danger: #ff453a;

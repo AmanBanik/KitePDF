@@ -78,7 +78,8 @@ use crate::toolkit_bridge::{
     PasscodeValidationUi, PdfTabSource,
 };
 use crate::workspace::{
-    load_session, save_session, PaneId, PinSnippetItem, TabDocument, TabId, WorkspaceState,
+    load_session, save_session, PaneId, PinSnippetItem, TabDocument, TabId, ThemePreference,
+    WorkspaceState,
 };
 
 /// Typed errors produced by `KitePDF`'s UI, compositor, GPU setup, and OS integration layers.
@@ -447,6 +448,14 @@ impl AppController {
         let Ok(snapshot) = load_session(session_path) else {
             return;
         };
+        self.workspace.theme_preference = snapshot.theme_mode.unwrap_or({
+            if snapshot.dark_mode {
+                ThemePreference::Dark
+            } else {
+                ThemePreference::Light
+            }
+        });
+        self.workspace.accent_preset = snapshot.accent;
         self.workspace.dark_mode = snapshot.dark_mode;
         let mut restored_tabs = Vec::new();
         for path in &snapshot.open_paths {
@@ -639,7 +648,8 @@ impl AppController {
             })
             .collect();
         window.set_tabs(ModelRc::from(Rc::new(VecModel::from(tabs))));
-        window.set_dark_mode(self.workspace.dark_mode);
+        window.set_theme_mode(self.workspace.theme_preference.to_index());
+        window.set_accent_idx(self.workspace.accent_preset.to_index());
         window.set_sidebar_open(self.workspace.sidebar_open);
         window.set_zen_mode(self.workspace.zen_mode);
         window.set_split_active(self.workspace.split.enabled);
@@ -1134,7 +1144,25 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         window.on_toggle_theme(move || {
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
-                ctrl.workspace.dark_mode = !ctrl.workspace.dark_mode;
+                ctrl.workspace.theme_preference = ctrl.workspace.theme_preference.cycle();
+                ctrl.workspace.dark_mode = match ctrl.workspace.theme_preference {
+                    ThemePreference::Light => false,
+                    ThemePreference::Dark | ThemePreference::System => true,
+                };
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_cycle_accent(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.workspace.accent_preset = ctrl.workspace.accent_preset.cycle();
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);

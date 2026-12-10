@@ -128,10 +128,86 @@ pub struct PinSnippetItem {
     pub title: String,
 }
 
+/// User theme mode controlling light/dark UI appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ThemePreference {
+    /// Automatically follow the host OS dark/light preference.
+    #[default]
+    System,
+    /// Force crisp macOS-inspired light surfaces.
+    Light,
+    /// Force layered obsidian dark surfaces.
+    Dark,
+}
+
+impl ThemePreference {
+    /// Converts this theme preference to its Slint UI index (`0=System`, `1=Light`, `2=Dark`).
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    /// Advances `System -> Light -> Dark -> System`.
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
+
+/// User-selectable macOS-inspired vivid accent tint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum AccentPreset {
+    /// Signature `KitePDF` electric blue (`#0A84FF` / `#007AFF`).
+    #[default]
+    KiteBlue,
+    /// Deep royal indigo (`#5E5CE6` / `#5856D6`).
+    Indigo,
+    /// Vivid cyan-teal (`#32ADE6` / `#0099CC`).
+    Teal,
+    /// Emerald mint (`#30D158` / `#248A3D`).
+    Mint,
+    /// Warm coral rose (`#FF6482` / `#E03E62`).
+    Coral,
+}
+
+impl AccentPreset {
+    /// Converts this accent preset to its Slint UI index (`0..=4`).
+    pub fn to_index(self) -> i32 {
+        match self {
+            Self::KiteBlue => 0,
+            Self::Indigo => 1,
+            Self::Teal => 2,
+            Self::Mint => 3,
+            Self::Coral => 4,
+        }
+    }
+
+    /// Cycles through the curated macOS accent swatches.
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::KiteBlue => Self::Indigo,
+            Self::Indigo => Self::Teal,
+            Self::Teal => Self::Mint,
+            Self::Mint => Self::Coral,
+            Self::Coral => Self::KiteBlue,
+        }
+    }
+}
+
 /// Complete pure-Rust workspace state for tabs, split panes, pins, and UI toggles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceState {
-    /// Open document tabs in strip display order.
+    /// Ordered list of open document tabs.
     pub tabs: Vec<TabDocument>,
     /// Currently selected tab in the active pane.
     pub active_tab: Option<TabId>,
@@ -139,7 +215,11 @@ pub struct WorkspaceState {
     pub split: SplitState,
     /// Floating Exam-Mode Pin Snippet cards.
     pub pins: Vec<PinSnippetItem>,
-    /// Whether the dark theme is active (defaults to `true`).
+    /// Theme preference (`System`, `Light`, or `Dark`, defaulting to `System`).
+    pub theme_preference: ThemePreference,
+    /// Curated macOS-style vivid accent tint.
+    pub accent_preset: AccentPreset,
+    /// Fallback/explicit dark-mode flag synchronized with `theme_preference`.
     pub dark_mode: bool,
     /// Whether the outline/search sidebar is expanded (defaults to `false`).
     pub sidebar_open: bool,
@@ -155,6 +235,8 @@ impl Default for WorkspaceState {
             active_tab: None,
             split: SplitState::default(),
             pins: Vec::new(),
+            theme_preference: ThemePreference::default(),
+            accent_preset: AccentPreset::default(),
             dark_mode: true,
             sidebar_open: false,
             zen_mode: false,
@@ -574,6 +656,8 @@ impl WorkspaceState {
             open_paths,
             active_index,
             dark_mode: self.dark_mode,
+            theme_mode: Some(self.theme_preference),
+            accent: self.accent_preset,
         }
     }
 }
@@ -585,8 +669,14 @@ pub struct SessionSnapshot {
     pub open_paths: Vec<PathBuf>,
     /// Zero-based index into `open_paths` of the active tab.
     pub active_index: usize,
-    /// Persisted dark-mode preference.
+    /// Persisted dark-mode preference (kept for backward compatibility).
     pub dark_mode: bool,
+    /// Persisted 3-way theme mode (`System`, `Light`, or `Dark`).
+    #[serde(default)]
+    pub theme_mode: Option<ThemePreference>,
+    /// Persisted macOS accent tint preset.
+    #[serde(default)]
+    pub accent: AccentPreset,
 }
 
 /// Persists `snap` as pretty-printed JSON at `path`, creating parent directories if needed.
@@ -819,6 +909,8 @@ mod tests {
     fn session_snapshot_roundtrip() {
         let mut ws = WorkspaceState::new();
         ws.dark_mode = false;
+        ws.theme_preference = ThemePreference::Light;
+        ws.accent_preset = AccentPreset::Indigo;
         let _t1 = ws.open_tab(
             1,
             Some(PathBuf::from("/tmp/one.pdf")),
@@ -842,6 +934,8 @@ mod tests {
         );
         assert_eq!(snap.active_index, 1);
         assert!(!snap.dark_mode, "dark_mode false preserved");
+        assert_eq!(snap.theme_mode, Some(ThemePreference::Light));
+        assert_eq!(snap.accent, AccentPreset::Indigo);
 
         let temp_file =
             std::env::temp_dir().join(format!("kitepdf_session_test_{}.json", std::process::id()));
@@ -849,5 +943,30 @@ mod tests {
         let loaded = load_session(&temp_file).expect("load session");
         let _ = fs::remove_file(&temp_file);
         assert_eq!(loaded, snap);
+    }
+
+    #[test]
+    fn theme_and_accent_cycling_roundtrips() {
+        let mut t = ThemePreference::default();
+        assert_eq!(t, ThemePreference::System);
+        t = t.cycle();
+        assert_eq!(t, ThemePreference::Light);
+        t = t.cycle();
+        assert_eq!(t, ThemePreference::Dark);
+        t = t.cycle();
+        assert_eq!(t, ThemePreference::System);
+
+        let mut a = AccentPreset::default();
+        assert_eq!(a, AccentPreset::KiteBlue);
+        for expected in [
+            AccentPreset::Indigo,
+            AccentPreset::Teal,
+            AccentPreset::Mint,
+            AccentPreset::Coral,
+            AccentPreset::KiteBlue,
+        ] {
+            a = a.cycle();
+            assert_eq!(a, expected);
+        }
     }
 }
