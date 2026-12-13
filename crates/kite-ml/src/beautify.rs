@@ -285,80 +285,113 @@ fn detect_script_role(bounds: PageRectPt, row_cy: f32, row_h: f32) -> ScriptRole
     }
 }
 
-fn group_clusters_into_rows(clusters: Vec<StrokeCluster>) -> Vec<Vec<StrokeCluster>> {
-    let mut heights: Vec<f32> = clusters.iter().map(|c| rect_h(c.bounds)).collect();
+fn group_clusters_into_rows(evaluated: Vec<EvaluatedCluster>) -> Vec<Vec<EvaluatedCluster>> {
+    let mut heights: Vec<f32> = evaluated.iter().map(|e| rect_h(e.cluster.bounds)).collect();
     let global_med_h = median_sorted(&mut heights).clamp(16.0, 48.0);
 
-    let mut rows: Vec<(f32, Vec<StrokeCluster>)> = Vec::new();
-    for cluster in clusters {
-        let cy = f32::midpoint(cluster.bounds.top, cluster.bounds.bottom);
-        if let Some((row_cy, row_items)) = rows
-            .iter_mut()
-            .find(|(rcy, _)| (cy - *rcy).abs() <= 0.65 * global_med_h)
-        {
-            let count = f32::from(u16::try_from(row_items.len()).unwrap_or(u16::MAX));
-            *row_cy = (*row_cy * count + cy) / (count + 1.0);
-            row_items.push(cluster);
+    let mut rows: Vec<(f32, usize, Vec<EvaluatedCluster>)> = Vec::new();
+    for ev in evaluated {
+        let cy = f32::midpoint(ev.cluster.bounds.top, ev.cluster.bounds.bottom);
+        let is_small_script = rect_h(ev.cluster.bounds) < 0.72 * global_med_h;
+        let max_dy = if is_small_script {
+            0.95 * global_med_h
         } else {
-            rows.push((cy, vec![cluster]));
+            0.65 * global_med_h
+        };
+        if let Some((row_cy, base_count, row_items)) = rows
+            .iter_mut()
+            .filter(|(rcy, _, _)| (cy - *rcy).abs() <= max_dy)
+            .min_by(|a, b| (cy - a.0).abs().total_cmp(&(cy - b.0).abs()))
+        {
+            if !is_small_script {
+                let count = f32::from(u16::try_from(*base_count).unwrap_or(u16::MAX));
+                *row_cy = (*row_cy * count + cy) / (count + 1.0);
+                *base_count += 1;
+            }
+            row_items.push(ev);
+        } else {
+            rows.push((cy, usize::from(!is_small_script), vec![ev]));
         }
     }
-    rows.into_iter().map(|(_, r)| r).collect()
+    rows.into_iter().map(|(_, _, r)| r).collect()
 }
 
-fn pack_row_clusters(
-    engine: &MathSnapEngine,
-    mut row: Vec<StrokeCluster>,
+fn horizontal_overlap_ratio(a: PageRectPt, b: PageRectPt) -> f32 {
+    let overlap = (a.right.min(b.right) - a.left.max(b.left)).max(0.0);
+    let min_w = rect_w(a).min(rect_w(b)).max(1.0);
+    overlap / min_w
+}
+
+#[derive(Clone)]
+struct EvaluatedCluster {
+    cluster: StrokeCluster,
+    symbol: String,
+    latex: String,
+    confidence: f32,
+}
+
+#[derive(Clone, Copy)]
+enum ScriptMode {
+    Flat,
+    AllowSubSuper,
+}
+
+#[derive(Clone, Copy)]
+struct RowPackContext {
+    row_cy: f32,
+    row_font_pt: f32,
+    anchor_left: f32,
+    script_mode: ScriptMode,
+}
+
+fn pack_evaluated_slice(
+    items: &[EvaluatedCluster],
+    ctx: RowPackContext,
     config: BeautifyConfig,
     packed_items: &mut Vec<BeautifiedItem>,
     latex_parts: &mut Vec<String>,
-) -> Result<(usize, usize, f32), MlError> {
-    row.sort_by(|a, b| a.bounds.left.total_cmp(&b.bounds.left));
-    let mut row_heights: Vec<f32> = row.iter().map(|c| rect_h(c.bounds)).collect();
-    let row_font_pt = median_sorted(&mut row_heights).clamp(16.0, 48.0);
-    let mut row_cys: Vec<f32> = row
-        .iter()
-        .map(|c| f32::midpoint(c.bounds.top, c.bounds.bottom))
-        .collect();
-    let row_cy = median_sorted(&mut row_cys);
+) -> (usize, usize) {
+    let mut sorted: Vec<&EvaluatedCluster> = items.iter().collect();
+    sorted.sort_by(|a, b| a.cluster.bounds.left.total_cmp(&b.cluster.bounds.left));
 
-    let mut cursor_x = row[0].bounds.left;
+    let mut cursor_x = ctx.anchor_left;
     let mut prev_orig_right: Option<f32> = None;
     let mut recognized = 0_usize;
     let mut preserved = 0_usize;
-    let mut latency_ms = 0.0_f32;
 
-    for cluster in &row {
+    for ev in sorted {
+        let cluster = &ev.cluster;
         if let Some(prev_r) = prev_orig_right {
             let raw_gap = (cluster.bounds.left - prev_r).max(0.0);
-            if raw_gap > row_font_pt * 1.45 {
-                cursor_x += row_font_pt * 0.42;
+            if raw_gap > ctx.row_font_pt * 1.45 {
+                cursor_x += ctx.row_font_pt * 0.42;
             }
         }
 
-        let samples = cluster_to_stroke_samples(cluster);
-        let res = engine.recognize(&samples, 3)?;
-        latency_ms += res.latency_ms;
-
-        let role = detect_script_role(cluster.bounds, row_cy, row_font_pt);
+        let role = match ctx.script_mode {
+            ScriptMode::AllowSubSuper => {
+                detect_script_role(cluster.bounds, ctx.row_cy, ctx.row_font_pt)
+            }
+            ScriptMode::Flat => ScriptRole::Normal,
+        };
         let role_scale = match role {
             ScriptRole::Normal => 1.0_f32,
             ScriptRole::Superscript | ScriptRole::Subscript => 0.68_f32,
         };
         let source_ids: Vec<u64> = cluster.items.iter().map(|i| i.id).collect();
 
-        if res.confidence >= config.min_confidence {
+        if ev.confidence >= config.min_confidence {
             recognized += 1;
-            let font_size_pt = (row_font_pt * role_scale).clamp(11.0, 48.0);
-            let advance_w = if is_wide_operator(&res.symbol) {
+            let font_size_pt = (ctx.row_font_pt * role_scale).clamp(11.0, 48.0);
+            let advance_w = if is_wide_operator(&ev.symbol) {
                 font_size_pt * 0.80
             } else {
                 font_size_pt * 0.62
             };
             let target_cy = match role {
-                ScriptRole::Normal => row_cy,
-                ScriptRole::Superscript => row_cy - 0.30 * row_font_pt,
-                ScriptRole::Subscript => row_cy + 0.30 * row_font_pt,
+                ScriptRole::Normal => ctx.row_cy,
+                ScriptRole::Superscript => ctx.row_cy - 0.30 * ctx.row_font_pt,
+                ScriptRole::Subscript => ctx.row_cy + 0.30 * ctx.row_font_pt,
             };
             let box_h = font_size_pt.max(14.0);
             let top = (target_cy - 0.5 * box_h).max(0.0);
@@ -368,21 +401,21 @@ fn pack_row_clusters(
                 right: cursor_x + advance_w,
                 bottom: top + box_h,
             };
-            let pad_after = if is_wide_operator(&res.symbol) {
-                row_font_pt * 0.18
+            let pad_after = if is_wide_operator(&ev.symbol) {
+                ctx.row_font_pt * 0.18
             } else {
-                row_font_pt * 0.10
+                ctx.row_font_pt * 0.10
             };
             cursor_x = bounds.right + pad_after;
-            latex_parts.push(res.latex.clone());
+            latex_parts.push(ev.latex.clone());
             packed_items.push(BeautifiedItem {
                 source_ids,
                 bounds,
                 kind: BeautifiedTokenKind::Text {
-                    symbol: res.symbol,
-                    latex: res.latex,
+                    symbol: ev.symbol.clone(),
+                    latex: ev.latex.clone(),
                     font_size_pt,
-                    confidence: res.confidence,
+                    confidence: ev.confidence,
                 },
             });
         } else {
@@ -390,7 +423,7 @@ fn pack_row_clusters(
             let orig = cluster.bounds;
             let orig_cy = f32::midpoint(orig.top, orig.bottom);
             let target_cy = match role {
-                ScriptRole::Normal => row_cy,
+                ScriptRole::Normal => ctx.row_cy,
                 ScriptRole::Superscript | ScriptRole::Subscript => orig_cy,
             };
             let dx = cursor_x - orig.left;
@@ -401,7 +434,7 @@ fn pack_row_clusters(
                 right: orig.right + dx,
                 bottom: orig.bottom + dy,
             };
-            cursor_x = bounds.right + row_font_pt * 0.12;
+            cursor_x = bounds.right + ctx.row_font_pt * 0.12;
             latex_parts.push("?".to_owned());
             packed_items.push(BeautifiedItem {
                 source_ids,
@@ -416,12 +449,237 @@ fn pack_row_clusters(
         prev_orig_right = Some(cluster.bounds.right);
     }
 
-    Ok((recognized, preserved, latency_ms))
+    (recognized, preserved)
+}
+
+fn evaluate_clusters(
+    engine: &MathSnapEngine,
+    clusters: Vec<StrokeCluster>,
+) -> Result<(Vec<EvaluatedCluster>, f32), MlError> {
+    let mut evaluated = Vec::with_capacity(clusters.len());
+    let mut latency_ms = 0.0_f32;
+    for cluster in clusters {
+        let samples = cluster_to_stroke_samples(&cluster);
+        let res = engine.recognize(&samples, 3)?;
+        latency_ms += res.latency_ms;
+        evaluated.push(EvaluatedCluster {
+            cluster,
+            symbol: res.symbol,
+            latex: res.latex,
+            confidence: res.confidence,
+        });
+    }
+    Ok((evaluated, latency_ms))
+}
+
+fn median_cluster_cy(items: &[EvaluatedCluster]) -> f32 {
+    let mut cys: Vec<f32> = items
+        .iter()
+        .map(|e| f32::midpoint(e.cluster.bounds.top, e.cluster.bounds.bottom))
+        .collect();
+    median_sorted(&mut cys)
+}
+
+fn median_cluster_height(items: &[EvaluatedCluster]) -> f32 {
+    let mut heights: Vec<f32> = items.iter().map(|e| rect_h(e.cluster.bounds)).collect();
+    median_sorted(&mut heights)
+}
+
+struct FractionExtractionResult {
+    consumed: Vec<bool>,
+    latex_groups: Vec<String>,
+    recognized: usize,
+    preserved: usize,
+}
+
+fn find_fraction_operands(
+    evaluated: &[EvaluatedCluster],
+    consumed: &[bool],
+    bar_idx: usize,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let bar = &evaluated[bar_idx];
+    let bar_b = bar.cluster.bounds;
+    let is_bar = bar.symbol == "-" && rect_w(bar_b) >= 2.0 * rect_h(bar_b).max(1.0);
+    if !is_bar {
+        return None;
+    }
+    let span = rect_w(bar_b).max(24.0);
+    let mut num_indices = Vec::new();
+    let mut den_indices = Vec::new();
+    for (idx, cand) in evaluated.iter().enumerate() {
+        if idx == bar_idx || consumed[idx] {
+            continue;
+        }
+        let cb = cand.cluster.bounds;
+        if horizontal_overlap_ratio(bar_b, cb) < 0.30 {
+            continue;
+        }
+        if cb.bottom <= bar_b.top + 8.0 && (bar_b.top - cb.bottom) <= span * 1.4 {
+            num_indices.push(idx);
+        } else if cb.top >= bar_b.bottom - 8.0 && (cb.top - bar_b.bottom) <= span * 1.4 {
+            den_indices.push(idx);
+        }
+    }
+    if num_indices.is_empty() || den_indices.is_empty() {
+        None
+    } else {
+        Some((num_indices, den_indices))
+    }
+}
+
+fn pack_fraction_group(
+    evaluated: &[EvaluatedCluster],
+    bar_idx: usize,
+    num_indices: &[usize],
+    den_indices: &[usize],
+    config: BeautifyConfig,
+    packed_items: &mut Vec<BeautifiedItem>,
+) -> (String, usize, usize) {
+    let bar = &evaluated[bar_idx];
+    let bar_b = bar.cluster.bounds;
+    let num_items: Vec<EvaluatedCluster> =
+        num_indices.iter().map(|&i| evaluated[i].clone()).collect();
+    let den_items: Vec<EvaluatedCluster> =
+        den_indices.iter().map(|&i| evaluated[i].clone()).collect();
+    let bar_ev = [EvaluatedCluster {
+        cluster: bar.cluster.clone(),
+        symbol: "-".to_owned(),
+        latex: "-".to_owned(),
+        confidence: bar.confidence.max(config.min_confidence),
+    }];
+
+    let mut num_latex = Vec::new();
+    let (r1, p1) = pack_evaluated_slice(
+        &num_items,
+        RowPackContext {
+            row_cy: median_cluster_cy(&num_items),
+            row_font_pt: median_cluster_height(&num_items).clamp(14.0, 36.0),
+            anchor_left: bar_b.left,
+            script_mode: ScriptMode::Flat,
+        },
+        config,
+        packed_items,
+        &mut num_latex,
+    );
+    let mut bar_latex = Vec::new();
+    let (r_bar, p_bar) = pack_evaluated_slice(
+        &bar_ev,
+        RowPackContext {
+            row_cy: f32::midpoint(bar_b.top, bar_b.bottom),
+            row_font_pt: rect_h(bar_b).clamp(12.0, 24.0),
+            anchor_left: bar_b.left,
+            script_mode: ScriptMode::Flat,
+        },
+        config,
+        packed_items,
+        &mut bar_latex,
+    );
+    let mut den_latex = Vec::new();
+    let (r2, p2) = pack_evaluated_slice(
+        &den_items,
+        RowPackContext {
+            row_cy: median_cluster_cy(&den_items),
+            row_font_pt: median_cluster_height(&den_items).clamp(14.0, 36.0),
+            anchor_left: bar_b.left,
+            script_mode: ScriptMode::Flat,
+        },
+        config,
+        packed_items,
+        &mut den_latex,
+    );
+
+    let latex = format!(
+        "\\frac{{{}}}{{{}}}",
+        num_latex.join(" "),
+        den_latex.join(" ")
+    );
+    (latex, r1 + r_bar + r2, p1 + p_bar + p2)
+}
+
+fn extract_fraction_groups(
+    evaluated: &[EvaluatedCluster],
+    config: BeautifyConfig,
+    packed_items: &mut Vec<BeautifiedItem>,
+) -> FractionExtractionResult {
+    let mut consumed = vec![false; evaluated.len()];
+    let mut latex_groups = Vec::new();
+    let mut recognized = 0_usize;
+    let mut preserved = 0_usize;
+
+    for bar_idx in 0..evaluated.len() {
+        if consumed[bar_idx] {
+            continue;
+        }
+        let Some((num_indices, den_indices)) =
+            find_fraction_operands(evaluated, &consumed, bar_idx)
+        else {
+            continue;
+        };
+
+        consumed[bar_idx] = true;
+        for &idx in &num_indices {
+            consumed[idx] = true;
+        }
+        for &idx in &den_indices {
+            consumed[idx] = true;
+        }
+
+        let (latex, rec, pres) = pack_fraction_group(
+            evaluated,
+            bar_idx,
+            &num_indices,
+            &den_indices,
+            config,
+            packed_items,
+        );
+        recognized += rec;
+        preserved += pres;
+        latex_groups.push(latex);
+    }
+
+    FractionExtractionResult {
+        consumed,
+        latex_groups,
+        recognized,
+        preserved,
+    }
+}
+
+fn pack_remaining_rows(
+    remaining: Vec<EvaluatedCluster>,
+    config: BeautifyConfig,
+    packed_items: &mut Vec<BeautifiedItem>,
+) -> (Vec<String>, usize, usize) {
+    let mut row_latex_lines = Vec::new();
+    let mut recognized = 0_usize;
+    let mut preserved = 0_usize;
+
+    for row in group_clusters_into_rows(remaining) {
+        let anchor_left = row
+            .iter()
+            .map(|c| c.cluster.bounds.left)
+            .fold(f32::INFINITY, f32::min);
+        let ctx = RowPackContext {
+            row_cy: median_cluster_cy(&row),
+            row_font_pt: median_cluster_height(&row).clamp(16.0, 48.0),
+            anchor_left,
+            script_mode: ScriptMode::AllowSubSuper,
+        };
+        let mut row_parts = Vec::new();
+        let (rec, pres) = pack_evaluated_slice(&row, ctx, config, packed_items, &mut row_parts);
+        recognized += rec;
+        preserved += pres;
+        if !row_parts.is_empty() {
+            row_latex_lines.push(row_parts.join(" "));
+        }
+    }
+
+    (row_latex_lines, recognized, preserved)
 }
 
 /// Clusters multi-stroke freehand ink into individual glyph candidates, runs pure-Rust
-/// `tract-onnx` recognition on each cluster, leaves low-confidence glyphs as intact raw ink,
-/// and packs all resulting tokens cleanly in reading order with sub/superscript vertical placement.
+/// `tract-onnx` recognition on each cluster, detects 2D fraction bars (`\frac{}{}`),
+/// leaves low-confidence glyphs as intact raw ink, and packs all resulting tokens cleanly.
 ///
 /// # Errors
 ///
@@ -443,29 +701,27 @@ pub fn beautify_ink_sequence(
         });
     }
 
-    let rows = group_clusters_into_rows(clusters);
+    let (evaluated, total_latency_ms) = evaluate_clusters(engine, clusters)?;
     let mut packed_items: Vec<BeautifiedItem> = Vec::new();
-    let mut recognized_count = 0_usize;
-    let mut preserved_count = 0_usize;
-    let mut total_latency_ms = 0.0_f32;
-    let mut row_latex_lines: Vec<String> = Vec::new();
+    let frac = extract_fraction_groups(&evaluated, config, &mut packed_items);
 
-    for row in rows {
-        let mut row_parts: Vec<String> = Vec::new();
-        let (rec, pres, ms) =
-            pack_row_clusters(engine, row, config, &mut packed_items, &mut row_parts)?;
-        recognized_count += rec;
-        preserved_count += pres;
-        total_latency_ms += ms;
-        if !row_parts.is_empty() {
-            row_latex_lines.push(row_parts.join(" "));
-        }
-    }
+    let remaining: Vec<EvaluatedCluster> = evaluated
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, ev)| if frac.consumed[i] { None } else { Some(ev) })
+        .collect();
+
+    let (mut row_latex_lines, row_rec, row_pres) = if remaining.is_empty() {
+        (Vec::new(), 0, 0)
+    } else {
+        pack_remaining_rows(remaining, config, &mut packed_items)
+    };
+    row_latex_lines.extend(frac.latex_groups);
 
     Ok(BeautifyOutcome {
         items: packed_items,
-        recognized_count,
-        preserved_count,
+        recognized_count: frac.recognized + row_rec,
+        preserved_count: frac.preserved + row_pres,
         total_latency_ms,
         combined_latex: row_latex_lines.join("\n"),
     })
@@ -688,6 +944,48 @@ mod tests {
         assert!(
             outcome.combined_latex.contains('\n'),
             "expected newline separating distinct rows, got {:?}",
+            outcome.combined_latex
+        );
+    }
+
+    #[test]
+    fn fraction_bar_groups_numerator_and_denominator_into_latex_frac() {
+        let models_dir = workspace_models_dir();
+        let model_path = model_dir_file(&models_dir, "stroke_math_snap.onnx");
+        let vocab_path = model_dir_file(&models_dir, "stroke_vocab.json");
+        if !model_path.is_file() || !vocab_path.is_file() {
+            return;
+        }
+        let engine = MathSnapEngine::load(&model_path, &vocab_path).expect("load model");
+        // Numerator: '1' vertical bar above; Fraction bar: wide '-' in middle; Denominator: '2' curve below.
+        let num_1 = stroke_line(80.0, 40.0, 80.0, 82.0, 12);
+        let frac_bar = stroke_line(50.0, 100.0, 110.0, 100.0, 14);
+        let den_bar = stroke_line(60.0, 130.0, 100.0, 130.0, 12);
+        let outcome = beautify_ink_sequence(
+            &engine,
+            &[
+                RawInkItem {
+                    id: 1,
+                    points: num_1,
+                },
+                RawInkItem {
+                    id: 2,
+                    points: frac_bar,
+                },
+                RawInkItem {
+                    id: 3,
+                    points: den_bar,
+                },
+            ],
+            BeautifyConfig {
+                min_confidence: 0.35,
+            },
+        )
+        .expect("fraction beautify");
+        assert_eq!(outcome.items.len(), 3);
+        assert!(
+            outcome.combined_latex.contains("\\frac{"),
+            "expected \\frac{{}}{{}} grouping, got {:?}",
             outcome.combined_latex
         );
     }

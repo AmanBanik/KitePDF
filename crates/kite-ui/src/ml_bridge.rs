@@ -273,54 +273,46 @@ fn collect_target_ink_indices(
     indices
 }
 
-/// Runs multi-stroke `"Beautify Writing"` over the lasso `region_pt` (or all current-page
-/// ink strokes when `region_pt` is `None`), converting high-confidence clusters to crisp
-/// compact text while keeping low-confidence strokes as intact, tightly packed raw ink.
-///
-/// # Errors
-///
-/// Returns [`MlError::InvalidInput`] if no matching ink strokes exist or propagates
-/// [`MlError::Inference`].
-pub fn beautify_writing_in_tab(
-    engine: &MathSnapEngine,
+fn try_append_contiguous_word(
+    new_text_elements: &mut [SketchElement],
+    symbol: &str,
+    bounds: PageRectPt,
+    font_size_pt: f32,
+) -> bool {
+    if !symbol.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let Some(prev_el) = new_text_elements.last_mut() else {
+        return false;
+    };
+    let SketchKind::FreeText {
+        bounds: ref mut prev_b,
+        text: ref mut prev_t,
+        font_size_pt: prev_fs,
+        ..
+    } = prev_el.kind
+    else {
+        return false;
+    };
+    if !prev_t.chars().all(|c| c.is_ascii_alphanumeric())
+        || (prev_b.top - bounds.top).abs() > prev_fs * 0.25
+        || (prev_fs - font_size_pt).abs() > 1.0
+        || bounds.left - prev_b.right > font_size_pt * 0.42
+    {
+        return false;
+    }
+    prev_t.push_str(symbol);
+    prev_b.right = prev_b.right.max(bounds.right);
+    true
+}
+
+fn apply_beautified_tokens(
     tab: &mut TabDocument,
-    region_pt: Option<PageRectPt>,
-    preferred_id: Option<ElementId>,
+    outcome: kite_ml::BeautifyOutcome,
+    by_id: &HashMap<ElementId, SketchElement>,
+    target_page: u32,
     next_element_id: &mut ElementId,
-    config: BeautifyConfig,
-) -> Result<BeautifyTabSummary, MlError> {
-    let target_indices = collect_target_ink_indices(tab, region_pt, preferred_id);
-    if target_indices.is_empty() {
-        return Err(MlError::InvalidInput(
-            "no handwritten ink found in selection to beautify".to_owned(),
-        ));
-    }
-
-    let mut raw_items = Vec::with_capacity(target_indices.len());
-    let mut by_id: HashMap<ElementId, SketchElement> = HashMap::with_capacity(target_indices.len());
-    let mut target_page = tab.current_page;
-
-    for &idx in &target_indices {
-        let el = &tab.annotations.elements[idx];
-        target_page = el.page_index;
-        if let SketchKind::Ink { ref samples } = el.kind {
-            raw_items.push(RawInkItem {
-                id: el.id,
-                points: samples.iter().map(|s| s.point).collect(),
-            });
-            by_id.insert(el.id, el.clone());
-        }
-    }
-
-    let outcome = beautify_ink_sequence(engine, &raw_items, config)?;
-    if outcome.recognized_count == 0 && outcome.preserved_count == 0 {
-        return Err(MlError::InvalidInput(
-            "selected strokes contained no convertible clusters".to_owned(),
-        ));
-    }
-
-    tab.undo_redo.push_snapshot(&tab.annotations);
-
+) {
     let mut ids_to_remove: HashSet<ElementId> = HashSet::new();
     let mut shifted_offsets: HashMap<ElementId, (f32, f32)> = HashMap::new();
     let mut new_text_elements: Vec<SketchElement> = Vec::new();
@@ -341,6 +333,14 @@ pub fn beautify_writing_in_tab(
             } => {
                 for id in token.source_ids {
                     ids_to_remove.insert(id);
+                }
+                if try_append_contiguous_word(
+                    &mut new_text_elements,
+                    &symbol,
+                    token.bounds,
+                    font_size_pt,
+                ) {
+                    continue;
                 }
                 let assigned_id = *next_element_id;
                 *next_element_id = next_element_id.saturating_add(1);
@@ -388,12 +388,67 @@ pub fn beautify_writing_in_tab(
 
     tab.annotations.elements.extend(new_text_elements);
     tab.dirty = true;
+}
+
+/// Runs multi-stroke `"Beautify Writing"` over the lasso `region_pt` (or all current-page
+/// ink strokes when `region_pt` is `None`), converting high-confidence clusters to crisp
+/// compact text while keeping low-confidence strokes as intact, tightly packed raw ink.
+///
+/// # Errors
+///
+/// Returns [`MlError::InvalidInput`] if no matching ink strokes exist or propagates
+/// [`MlError::Inference`].
+pub fn beautify_writing_in_tab(
+    engine: &MathSnapEngine,
+    tab: &mut TabDocument,
+    region_pt: Option<PageRectPt>,
+    preferred_id: Option<ElementId>,
+    next_element_id: &mut ElementId,
+    config: BeautifyConfig,
+) -> Result<BeautifyTabSummary, MlError> {
+    let target_indices = collect_target_ink_indices(tab, region_pt, preferred_id);
+    if target_indices.is_empty() {
+        return Err(MlError::InvalidInput(
+            "no handwritten ink found in selection to beautify".to_owned(),
+        ));
+    }
+
+    let mut raw_items = Vec::with_capacity(target_indices.len());
+    let mut by_id: HashMap<ElementId, SketchElement> = HashMap::with_capacity(target_indices.len());
+    let mut target_page = tab.current_page;
+
+    for &idx in &target_indices {
+        let el = &tab.annotations.elements[idx];
+        target_page = el.page_index;
+        if let SketchKind::Ink { ref samples } = el.kind {
+            raw_items.push(RawInkItem {
+                id: el.id,
+                points: samples.iter().map(|s| s.point).collect(),
+            });
+            by_id.insert(el.id, el.clone());
+        }
+    }
+
+    let outcome = beautify_ink_sequence(engine, &raw_items, config)?;
+    if outcome.recognized_count == 0 && outcome.preserved_count == 0 {
+        return Err(MlError::InvalidInput(
+            "selected strokes contained no convertible clusters".to_owned(),
+        ));
+    }
+
+    let recognized_count = outcome.recognized_count;
+    let preserved_count = outcome.preserved_count;
+    let total_latency_ms = outcome.total_latency_ms;
+    let combined_latex = outcome.combined_latex.clone();
+
+    tab.undo_redo.push_snapshot(&tab.annotations);
+    apply_beautified_tokens(tab, outcome, &by_id, target_page, next_element_id);
 
     Ok(BeautifyTabSummary {
-        recognized_count: outcome.recognized_count,
-        preserved_count: outcome.preserved_count,
-        total_latency_ms: outcome.total_latency_ms,
-        combined_latex: outcome.combined_latex,
+        recognized_count,
+        preserved_count,
+        total_latency_ms,
+        combined_latex,
     })
 }
 

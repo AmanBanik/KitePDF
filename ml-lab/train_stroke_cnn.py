@@ -119,7 +119,7 @@ def train_model(
     y_train: np.ndarray,
     x_val: np.ndarray,
     y_val: np.ndarray,
-    epochs: int = 24,
+    epochs: int = 26,
     batch_size: int = 128,
     lr: float = 3.5e-3,
     seed: int = 42,
@@ -135,9 +135,9 @@ def train_model(
         return w, b
 
     w1, b1 = _init_conv(32, NUM_CHANNELS, 5)
-    w2, b2 = _init_conv(48, 32, 5)
-    w3, b3 = _init_conv(80, 48, 3)
-    w_fc = rng.normal(0.0, math.sqrt(2.0 / 80.0), size=(80, n_classes)).astype(np.float32)
+    w2, b2 = _init_conv(56, 32, 5)
+    w3, b3 = _init_conv(96, 56, 3)
+    w_fc = rng.normal(0.0, math.sqrt(2.0 / 96.0), size=(96, n_classes)).astype(np.float32)
     b_fc = np.zeros(n_classes, dtype=np.float32)
 
     params: dict[str, np.ndarray] = {
@@ -161,7 +161,7 @@ def train_model(
 
         c3, col3 = _conv1d_forward(p2, params["w3"], params["b3"], pad=1)
         r3 = np.maximum(c3, 0.0)
-        gap = r3.mean(axis=2)  # (B, 80)
+        gap = r3.mean(axis=2)  # (B, 96)
 
         logits = gap @ params["w_fc"] + params["b_fc"]
         cache = (xb.shape[2], col1, c1, m1, p1.shape[2], col2, c2, m2, p2.shape[2], col3, c3, gap)

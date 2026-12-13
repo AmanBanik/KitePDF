@@ -11,7 +11,7 @@
 //! without duplicating annotations across repeated saves or disturbing unrelated
 //! third-party annotations.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -101,6 +101,37 @@ pub fn save_annotations_to_pdf_bytes(
     Ok(out)
 }
 
+struct SharedPdfFont {
+    subset: SubsetFontOutput,
+    font_id: ObjectId,
+}
+
+fn collect_shared_fonts_for_document(
+    pdf_doc: &mut Document,
+    doc_annotations: &SketchDocument,
+) -> Result<HashMap<SketchFontFamily, SharedPdfFont>, SketchError> {
+    let mut glyphs_by_family: HashMap<SketchFontFamily, Vec<(u16, char)>> = HashMap::new();
+    for element in &doc_annotations.elements {
+        let plan = build_render_plan(element);
+        if let Some(text_plan) = plan.text {
+            if !text_plan.glyphs.is_empty() {
+                let entry = glyphs_by_family.entry(text_plan.font).or_default();
+                for g in text_plan.glyphs {
+                    entry.push((g.original_gid, g.unicode));
+                }
+            }
+        }
+    }
+
+    let mut shared = HashMap::with_capacity(glyphs_by_family.len());
+    for (family, pairs) in glyphs_by_family {
+        let subset = subset_font_for_glyphs(family, &pairs)?;
+        let font_id = embed_subset_type0_font(pdf_doc, 1, family, &subset)?;
+        shared.insert(family, SharedPdfFont { subset, font_id });
+    }
+    Ok(shared)
+}
+
 /// Serializes `doc_annotations` in-place into `pdf_doc`, replacing any prior
 /// `/KiteMeta` annotations while preserving unrelated PDF annotations.
 ///
@@ -147,6 +178,9 @@ pub fn save_annotations_to_pdf_document(
         strip_kite_annotations_from_page(pdf_doc, page_id);
     }
 
+    // Embed at most one shared Type0/CIDFontType2 subtree per SketchFontFamily across all elements.
+    let shared_fonts = collect_shared_fonts_for_document(pdf_doc, doc_annotations)?;
+
     for (page_id, elements) in elements_by_page {
         let page_box = page_boxes.get(&page_id).copied().unwrap_or(PdfPageBox {
             media_left: 0.0,
@@ -156,7 +190,8 @@ pub fn save_annotations_to_pdf_document(
 
         let mut new_annot_refs = Vec::with_capacity(elements.len());
         for element in elements {
-            let annot_id = build_and_insert_annotation(pdf_doc, page_id, page_box, element)?;
+            let annot_id =
+                build_and_insert_annotation(pdf_doc, page_id, page_box, element, &shared_fonts)?;
             new_annot_refs.push(Object::Reference(annot_id));
         }
 
@@ -251,11 +286,13 @@ fn build_and_insert_annotation(
     page_id: ObjectId,
     page_box: PdfPageBox,
     element: &SketchElement,
+    shared_fonts: &HashMap<SketchFontFamily, SharedPdfFont>,
 ) -> Result<ObjectId, SketchError> {
     let plan = build_render_plan(element);
     let pdf_bbox = compute_pdf_bbox(&plan, page_box);
 
-    let ap_stream_id = build_appearance_stream(pdf_doc, element, &plan, page_box, pdf_bbox)?;
+    let ap_stream_id =
+        build_appearance_stream(pdf_doc, element, &plan, page_box, pdf_bbox, shared_fonts)?;
 
     let mut annot = Dictionary::new();
     annot.set("Type", "Annot");
@@ -483,6 +520,7 @@ fn build_appearance_stream(
     plan: &ElementRenderPlan,
     page_box: PdfPageBox,
     pdf_bbox: [f32; 4],
+    shared_fonts: &HashMap<SketchFontFamily, SharedPdfFont>,
 ) -> Result<ObjectId, SketchError> {
     let mut ops = String::with_capacity(plan.paths.len() * 128 + 128);
     let mut gs_registry = ExtGStateRegistry::new();
@@ -494,16 +532,27 @@ fn build_appearance_stream(
     let mut embedded_font_id: Option<ObjectId> = None;
     if let Some(text_plan) = &plan.text {
         if !text_plan.glyphs.is_empty() {
-            let glyph_pairs: Vec<(u16, char)> = text_plan
-                .glyphs
-                .iter()
-                .map(|g| (g.original_gid, g.unicode))
-                .collect();
-            let subset = subset_font_for_glyphs(text_plan.font, &glyph_pairs)?;
-            let font_id = embed_subset_type0_font(pdf_doc, element.seed, text_plan.font, &subset)?;
-            embedded_font_id = Some(font_id);
-
-            emit_text_ops(&mut ops, text_plan, &subset, page_box, &mut gs_registry);
+            if let Some(shared) = shared_fonts.get(&text_plan.font) {
+                embedded_font_id = Some(shared.font_id);
+                emit_text_ops(
+                    &mut ops,
+                    text_plan,
+                    &shared.subset,
+                    page_box,
+                    &mut gs_registry,
+                );
+            } else {
+                let glyph_pairs: Vec<(u16, char)> = text_plan
+                    .glyphs
+                    .iter()
+                    .map(|g| (g.original_gid, g.unicode))
+                    .collect();
+                let subset = subset_font_for_glyphs(text_plan.font, &glyph_pairs)?;
+                let font_id =
+                    embed_subset_type0_font(pdf_doc, element.seed, text_plan.font, &subset)?;
+                embedded_font_id = Some(font_id);
+                emit_text_ops(&mut ops, text_plan, &subset, page_box, &mut gs_registry);
+            }
         }
     }
 
@@ -629,7 +678,13 @@ fn emit_text_ops(
         "q\n/{gs_name} gs\nBT\n/F1 {font_size:.3} Tf\n{r:.4} {g:.4} {b:.4} rg"
     );
 
+    let first_baseline = text_plan.glyphs.first().map_or(f32::MAX, |g| g.y_pt);
+    let max_baseline_y = text_plan.bounds_pt.bottom + 0.5;
     for glyph in &text_plan.glyphs {
+        // Clip overflow wrapped lines matching Slint's viewport box clipping while preserving line 1.
+        if glyph.y_pt > first_baseline + 1.0 && glyph.y_pt > max_baseline_y {
+            continue;
+        }
         let remapped_gid = subset
             .gid_map
             .get(&glyph.original_gid)
@@ -2087,5 +2142,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shares_single_embedded_font_object_across_multiple_freetext_annotations() {
+        let pdf_bytes = create_blank_pdf_bytes(&[[0.0, 0.0, 595.0, 842.0]], None);
+        let mut doc = SketchDocument::new();
+        for i in 0_u16..8 {
+            let fi = f32::from(i);
+            let id = u64::from(i) + 1;
+            doc.add_element(SketchElement {
+                id,
+                page_index: 0,
+                seed: id + 10,
+                kind: SketchKind::FreeText {
+                    bounds: PageRectPt {
+                        left: 40.0 + fi * 35.0,
+                        top: 80.0,
+                        right: 72.0 + fi * 35.0,
+                        bottom: 110.0,
+                    },
+                    text: format!("T{i}"),
+                    font: SketchFontFamily::Roboto,
+                    font_size_pt: 14.0,
+                },
+                style: SketchStyle::default(),
+            });
+        }
+
+        let saved = save_annotations_to_pdf_bytes(&pdf_bytes, &doc).expect("save PDF");
+        let pdf_doc = Document::load_mem(&saved).expect("reload PDF");
+        let type0_count = pdf_doc
+            .objects
+            .values()
+            .filter(|obj| {
+                obj.as_dict()
+                    .ok()
+                    .and_then(|d| d.get(b"Subtype").ok())
+                    .and_then(|s| s.as_name().ok())
+                    == Some(b"Type0")
+            })
+            .count();
+        assert_eq!(
+            type0_count, 1,
+            "8 FreeText elements in same family must share 1 Type0 font subtree"
+        );
     }
 }

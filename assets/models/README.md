@@ -17,7 +17,7 @@ This writes the following artifacts into `assets/models/`:
 | :--- | :--- | :--- | :--- |
 | `stroke_math_snap.onnx` | INT8-quantized 1D-CNN STEM & symbol recognizer | Pure-Rust `tract-onnx` | `< 1 MB` (`~35 KB`), `< 10 ms` CPU |
 | `stroke_math_snap_fp32.onnx` | FP32 parity reference for Python tests | Offline tests only | `~120 KB` |
-| `stroke_vocab.json` | Canonical 64-class STEM, variable & quantum symbol table | Shared Rust / Python | `< 6 KB` |
+| `stroke_vocab.json` | Canonical 94-class ASCII + STEM/quantum symbol table | Shared Rust / Python | `< 8 KB` |
 | `ocr_rec_fixture.onnx` | Deterministic CTC `[B,3,48,W]` OCR test fixture | Offline CI / `ort` tests | `< 40 KB` |
 | `ocr_dict.txt` | Character dictionary matching OCR CTC logits | Rust `ort` + tests | `< 1 KB` |
 

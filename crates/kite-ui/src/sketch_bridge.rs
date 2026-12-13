@@ -1,6 +1,7 @@
 //! Bridge between `kite-sketch` deterministic Sketch-Vector geometry, Slint UI
 //! vector overlays, per-tab undo/redo history, and ISO 32000 PDF `/AP` saves.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -522,11 +523,90 @@ fn modulate_alpha(color: Rgba8, opacity: f32) -> Rgba8 {
     Rgba8::new(color.r, color.g, color.b, a)
 }
 
-/// Bounded per-tab snapshot undo/redo stack for [`SketchDocument`] edits.
+/// Compact element-level diff capturing only added, removed, or modified elements.
+#[derive(Debug, Clone, PartialEq)]
+struct SketchDelta {
+    /// Element IDs removed when rolling back to the prior state.
+    remove_ids: Vec<ElementId>,
+    /// `(index, element)` pairs restored or inserted when applying the inverse delta.
+    restore_elements: Vec<(usize, SketchElement)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum HistoryEntry {
+    PendingFull(SketchDocument),
+    Delta(SketchDelta),
+}
+
+fn compute_reverse_delta(before: &SketchDocument, after: &SketchDocument) -> SketchDelta {
+    let mut after_map: HashMap<ElementId, &SketchElement> =
+        HashMap::with_capacity(after.elements.len());
+    for el in &after.elements {
+        after_map.insert(el.id, el);
+    }
+    let mut before_ids = std::collections::HashSet::with_capacity(before.elements.len());
+    let mut restore_elements = Vec::new();
+    for (idx, el) in before.elements.iter().enumerate() {
+        before_ids.insert(el.id);
+        match after_map.get(&el.id) {
+            Some(&after_el) if *after_el == *el => {}
+            _ => restore_elements.push((idx, el.clone())),
+        }
+    }
+    let mut remove_ids = Vec::new();
+    for el in &after.elements {
+        if !before_ids.contains(&el.id) {
+            remove_ids.push(el.id);
+        }
+    }
+    SketchDelta {
+        remove_ids,
+        restore_elements,
+    }
+}
+
+fn apply_delta_transition(
+    current: &SketchDocument,
+    delta: &SketchDelta,
+) -> (SketchDocument, SketchDelta) {
+    let mut prev = current.clone();
+    if !delta.remove_ids.is_empty() {
+        let remove_set: std::collections::HashSet<ElementId> =
+            delta.remove_ids.iter().copied().collect();
+        prev.elements.retain(|el| !remove_set.contains(&el.id));
+    }
+    let mut restore_map: HashMap<ElementId, usize> =
+        HashMap::with_capacity(delta.restore_elements.len());
+    for &(orig_idx, ref el) in &delta.restore_elements {
+        restore_map.insert(el.id, orig_idx);
+    }
+    for el in &mut prev.elements {
+        if let Some(&idx_hint) = restore_map.get(&el.id) {
+            if let Some((_, replacement)) = delta
+                .restore_elements
+                .iter()
+                .find(|(idx, rel)| *idx == idx_hint && rel.id == el.id)
+            {
+                *el = replacement.clone();
+                restore_map.remove(&el.id);
+            }
+        }
+    }
+    for &(orig_idx, ref el) in &delta.restore_elements {
+        if restore_map.contains_key(&el.id) {
+            let insert_at = orig_idx.min(prev.elements.len());
+            prev.elements.insert(insert_at, el.clone());
+        }
+    }
+    let inverse = compute_reverse_delta(current, &prev);
+    (prev, inverse)
+}
+
+/// Bounded per-tab delta-compressed undo/redo stack for [`SketchDocument`] edits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UndoRedoStack {
-    undo_stack: Vec<SketchDocument>,
-    redo_stack: Vec<SketchDocument>,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<SketchDelta>,
     max_depth: usize,
 }
 
@@ -542,7 +622,7 @@ impl UndoRedoStack {
         Self::with_max_depth(DEFAULT_UNDO_HISTORY_LIMIT)
     }
 
-    /// Creates an empty [`UndoRedoStack`] retaining up to `max_depth` snapshots.
+    /// Creates an empty [`UndoRedoStack`] retaining up to `max_depth` steps.
     pub fn with_max_depth(max_depth: usize) -> Self {
         Self {
             undo_stack: Vec::new(),
@@ -552,53 +632,75 @@ impl UndoRedoStack {
     }
 
     /// Records `snapshot` prior to mutating the active [`SketchDocument`] and clears redo history.
+    ///
+    /// Automatically compresses any preceding full snapshot into a lightweight element delta
+    /// so long annotation sessions do not hold `max_depth` full document clones in RAM.
     pub fn push_snapshot(&mut self, snapshot: &SketchDocument) {
+        if let Some(last) = self.undo_stack.last_mut() {
+            if let HistoryEntry::PendingFull(older) = last {
+                let delta = compute_reverse_delta(older, snapshot);
+                *last = HistoryEntry::Delta(delta);
+            }
+        }
         if self.undo_stack.len() >= self.max_depth {
             let overflow = self.undo_stack.len() + 1 - self.max_depth;
             self.undo_stack.drain(0..overflow);
         }
-        self.undo_stack.push(snapshot.clone());
+        self.undo_stack
+            .push(HistoryEntry::PendingFull(snapshot.clone()));
         self.redo_stack.clear();
     }
 
-    /// Reverts `current` to the previous snapshot, pushing `current` onto the redo stack.
+    /// Reverts `current` to the previous state, pushing the forward delta onto the redo stack.
     ///
     /// Returns `true` if an undo step was applied.
     pub fn undo(&mut self, current: &mut SketchDocument) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(current.clone());
+        let prev = match entry {
+            HistoryEntry::PendingFull(prev_doc) => {
+                let forward_delta = compute_reverse_delta(current, &prev_doc);
+                self.redo_stack.push(forward_delta);
+                prev_doc
+            }
+            HistoryEntry::Delta(rev_delta) => {
+                let (prev_doc, forward_delta) = apply_delta_transition(current, &rev_delta);
+                self.redo_stack.push(forward_delta);
+                prev_doc
+            }
+        };
         *current = prev;
         true
     }
 
-    /// Re-applies the next snapshot from the redo stack, pushing `current` onto the undo stack.
+    /// Re-applies the next step from the redo stack, pushing its reverse delta onto the undo stack.
     ///
     /// Returns `true` if a redo step was applied.
     pub fn redo(&mut self, current: &mut SketchDocument) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(forward_delta) = self.redo_stack.pop() else {
             return false;
         };
+        let (next_doc, rev_delta) = apply_delta_transition(current, &forward_delta);
         if self.undo_stack.len() >= self.max_depth {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push(current.clone());
-        *current = next;
+        self.undo_stack.push(HistoryEntry::Delta(rev_delta));
+        *current = next_doc;
         true
     }
 
-    /// Returns `true` when at least one undo snapshot is available.
+    /// Returns `true` when at least one undo step is available.
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
-    /// Returns `true` when at least one redo snapshot is available.
+    /// Returns `true` when at least one redo step is available.
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
 
-    /// Clears all stored undo and redo snapshots.
+    /// Clears all stored undo and redo history.
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -855,5 +957,41 @@ mod tests {
         assert!(stack.undo(&mut doc));
         stack.push_snapshot(&doc);
         assert!(!stack.can_redo(), "new snapshot clears redo history");
+    }
+
+    #[test]
+    fn delta_undo_redo_compresses_history_across_many_edits() {
+        let mut stack = UndoRedoStack::new();
+        let mut doc = SketchDocument::new();
+        for i in 1_u64..=20 {
+            stack.push_snapshot(&doc);
+            doc.add_element(SketchElement {
+                id: i,
+                page_index: 0,
+                seed: i,
+                kind: SketchKind::Line {
+                    start: Point2D { x: 0.0, y: 0.0 },
+                    end: Point2D { x: 10.0, y: 10.0 },
+                    arrow: ArrowHeadStyle::None,
+                },
+                style: SketchStyle::default(),
+            });
+        }
+        assert_eq!(doc.elements.len(), 20);
+        let full_count = stack
+            .undo_stack
+            .iter()
+            .filter(|e| matches!(e, HistoryEntry::PendingFull(_)))
+            .count();
+        assert_eq!(full_count, 1, "at most one PendingFull tip retained");
+
+        for expected in (0_usize..20).rev() {
+            assert!(stack.undo(&mut doc));
+            assert_eq!(doc.elements.len(), expected);
+        }
+        for expected in 1_usize..=20 {
+            assert!(stack.redo(&mut doc));
+            assert_eq!(doc.elements.len(), expected);
+        }
     }
 }

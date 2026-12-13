@@ -7,7 +7,7 @@
     "pen_up"
   ],
   "quantized_onnx": "stroke_math_snap.onnx",
-  "quantized_sha256": "d3d4fbc9807762b611fb2e54abb1a4bff9da8298c6946c935559b6afc4d197c6",
+  "quantized_sha256": "dacdccde697b1d8612afe10c8545795fcfdb2362fc622da3a188dffebbce04d1",
   "symbols": [
     {
       "symbol": "0",
@@ -90,6 +90,11 @@
       "category": "variable"
     },
     {
+      "symbol": "g",
+      "latex": "g",
+      "category": "variable"
+    },
+    {
       "symbol": "h",
       "latex": "h",
       "category": "variable"
@@ -100,13 +105,53 @@
       "category": "variable"
     },
     {
+      "symbol": "j",
+      "latex": "j",
+      "category": "variable"
+    },
+    {
       "symbol": "k",
       "latex": "k",
       "category": "variable"
     },
     {
+      "symbol": "l",
+      "latex": "l",
+      "category": "variable"
+    },
+    {
       "symbol": "m",
       "latex": "m",
+      "category": "variable"
+    },
+    {
+      "symbol": "n",
+      "latex": "n",
+      "category": "variable"
+    },
+    {
+      "symbol": "o",
+      "latex": "o",
+      "category": "variable"
+    },
+    {
+      "symbol": "p",
+      "latex": "p",
+      "category": "variable"
+    },
+    {
+      "symbol": "q",
+      "latex": "q",
+      "category": "variable"
+    },
+    {
+      "symbol": "r",
+      "latex": "r",
+      "category": "variable"
+    },
+    {
+      "symbol": "s",
+      "latex": "s",
       "category": "variable"
     },
     {
@@ -125,6 +170,11 @@
       "category": "variable"
     },
     {
+      "symbol": "w",
+      "latex": "w",
+      "category": "variable"
+    },
+    {
       "symbol": "x",
       "latex": "x",
       "category": "variable"
@@ -140,9 +190,109 @@
       "category": "variable"
     },
     {
-      "symbol": "n",
-      "latex": "n",
-      "category": "variable"
+      "symbol": "A",
+      "latex": "A",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "B",
+      "latex": "B",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "C",
+      "latex": "C",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "D",
+      "latex": "D",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "E",
+      "latex": "E",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "F",
+      "latex": "F",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "G",
+      "latex": "G",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "H",
+      "latex": "H",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "I",
+      "latex": "I",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "L",
+      "latex": "L",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "M",
+      "latex": "M",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "N",
+      "latex": "N",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "P",
+      "latex": "P",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "Q",
+      "latex": "Q",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "R",
+      "latex": "R",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "S",
+      "latex": "S",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "T",
+      "latex": "T",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "V",
+      "latex": "V",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "X",
+      "latex": "X",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "Y",
+      "latex": "Y",
+      "category": "uppercase"
+    },
+    {
+      "symbol": "Z",
+      "latex": "Z",
+      "category": "uppercase"
     },
     {
       "symbol": "+",
