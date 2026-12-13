@@ -5,9 +5,15 @@
 //! - [`stroke_snap`]: pure-Rust `tract-onnx` online-stroke recognizer (`< 10 ms` CPU, `< 10 MB`).
 //! - [`selection_ocr`]: strictly on-demand lazy-loaded `ort` selection OCR with 5-minute idle unload.
 
+pub mod beautify;
 pub mod cv;
 pub mod selection_ocr;
 pub mod stroke_snap;
+
+pub use beautify::{
+    beautify_ink_sequence, BeautifiedItem, BeautifiedTokenKind, BeautifyConfig, BeautifyOutcome,
+    RawInkItem,
+};
 
 pub use cv::{
     apply_scan_filters, deskew_image, diagram_preserving_dark_mode, enhance_scanned_page,

@@ -201,6 +201,7 @@ enum LassoMode {
     None,
     PinSnippet,
     SelectionOcr,
+    BeautifyWriting,
 }
 
 struct PendingTextAnnotation {
@@ -480,6 +481,7 @@ impl AppController {
         });
         self.workspace.accent_preset = snapshot.accent;
         self.workspace.dark_mode = snapshot.dark_mode;
+        self.workspace.auto_beautify_writing = snapshot.auto_beautify_writing;
         let mut restored_tabs = Vec::new();
         for path in &snapshot.open_paths {
             match self.open_pdf_path(path) {
@@ -692,6 +694,8 @@ impl AppController {
         let _ = self.ml.unload_ocr_if_idle(Instant::now());
         window.set_lasso_active(self.lasso_mode == LassoMode::PinSnippet);
         window.set_ocr_lasso_active(self.lasso_mode == LassoMode::SelectionOcr);
+        window.set_beautify_lasso_active(self.lasso_mode == LassoMode::BeautifyWriting);
+        window.set_auto_beautify(self.workspace.auto_beautify_writing);
         window.set_ocr_result_text(SharedString::from(self.ocr_result_text.as_str()));
         window.set_ocr_result_meta(SharedString::from(self.ocr_result_meta.as_str()));
         window.set_status_banner(SharedString::from(self.status_banner.as_str()));
@@ -1609,6 +1613,53 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
     {
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
+        window.on_toggle_beautify_lasso(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if ctrl.lasso_mode == LassoMode::BeautifyWriting {
+                    ctrl.lasso_mode = LassoMode::None;
+                    if ctrl.stylus.active_tool == SketchTool::Lasso {
+                        ctrl.stylus.set_active_tool(SketchTool::Browse);
+                    }
+                    ctrl.status_banner.clear();
+                } else {
+                    ctrl.lasso_mode = LassoMode::BeautifyWriting;
+                    ctrl.stylus.set_active_tool(SketchTool::Lasso);
+                    ctrl.status_banner = String::from(
+                        "Drag a box around handwritten ink to beautify recognized characters",
+                    );
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toggle_auto_beautify(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.workspace.auto_beautify_writing = !ctrl.workspace.auto_beautify_writing;
+                ctrl.stylus.close_radial_menu();
+                let enabled = ctrl.workspace.auto_beautify_writing;
+                ctrl.status_banner = if enabled {
+                    String::from("Auto-Ink ON: high-confidence strokes convert on pen lift")
+                } else {
+                    String::from("Auto-Ink OFF: raw ink preserved — use Beautify / B-Box on demand")
+                };
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
         window.on_toggle_scan_clean(move || {
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
@@ -1928,6 +1979,8 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             let mode = ctrl_rc.borrow().lasso_mode;
             if mode == LassoMode::SelectionOcr {
                 run_ocr_from_lasso(&ctrl_rc, pane, x, y, w, h);
+            } else if mode == LassoMode::BeautifyWriting {
+                run_beautify_from_lasso(&ctrl_rc, pane, x, y, w, h);
             } else {
                 create_pin_from_lasso(&ctrl_rc, pane, x, y, w, h);
             }
@@ -2178,32 +2231,84 @@ fn schedule_ocr_idle_unload(ctrl_rc: &Rc<RefCell<AppController>>, delay: std::ti
     ctrl_rc.borrow_mut().ocr_idle_timer = Some(timer);
 }
 
+fn format_beautify_banner(summary: &crate::ml_bridge::BeautifyTabSummary) -> String {
+    format!(
+        "Beautified {} glyph(s), kept {} raw ink ({:.1} ms) — Ctrl+Z undo / Ctrl+Y redo",
+        summary.recognized_count, summary.preserved_count, summary.total_latency_ms
+    )
+}
+
 fn math_snap_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
     let mut ctrl = ctrl_rc.borrow_mut();
+    ctrl.stylus.close_radial_menu();
     let pane = ctrl.workspace.split.active_pane;
     let preferred_id = ctrl.stylus.selected_element_id;
-    let next_id = ctrl.next_element_id;
+    let mut next_id = ctrl.next_element_id;
     let Some(mut tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
-        ctrl.status_banner = String::from("Open a PDF before using Math-Snap");
+        ctrl.status_banner = String::from("Open a PDF before beautifying handwriting");
         return;
     };
 
-    let result = ctrl.ml.snap_tab_ink(&mut tab, preferred_id, next_id);
+    let config = kite_ml::BeautifyConfig::default();
+    let result = ctrl
+        .ml
+        .beautify_tab_writing(&mut tab, None, preferred_id, &mut next_id, config);
     match result {
-        Ok(outcome) => {
-            ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
+        Ok(summary) => {
+            ctrl.next_element_id = next_id;
             if let Some(target_tab) = ctrl.workspace.tab_for_pane_mut(pane) {
                 *target_tab = tab;
             }
             ctrl.stylus.clear_selection();
-            let pct = (outcome.confidence * 100.0).round();
-            ctrl.status_banner = format!(
-                "Snapped '{}' ({pct:.0}% · {:.1} ms) — Ctrl+Z raw ink / Ctrl+Y redo",
-                outcome.symbol, outcome.latency_ms
-            );
+            ctrl.status_banner = format_beautify_banner(&summary);
         }
         Err(err) => {
-            ctrl.status_banner = format!("Math-Snap: {err}");
+            ctrl.status_banner = format!("Beautify Writing: {err}");
+        }
+    }
+}
+
+fn run_beautify_from_lasso(
+    ctrl_rc: &Rc<RefCell<AppController>>,
+    pane: PaneId,
+    vp_x: f32,
+    vp_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    ctrl.lasso_mode = LassoMode::None;
+    if ctrl.stylus.active_tool == SketchTool::Lasso {
+        ctrl.stylus.set_active_tool(SketchTool::Browse);
+    }
+
+    let Some((_, _page_index, region_pt)) =
+        resolve_lasso_page_rect(&ctrl, pane, vp_x, vp_y, vp_w, vp_h)
+    else {
+        ctrl.status_banner = String::from("Beautify box missed page bounds");
+        return;
+    };
+
+    let mut next_id = ctrl.next_element_id;
+    let Some(mut tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
+        return;
+    };
+
+    let config = kite_ml::BeautifyConfig::default();
+    match ctrl
+        .ml
+        .beautify_tab_writing(&mut tab, Some(region_pt), None, &mut next_id, config)
+    {
+        Ok(summary) => {
+            ctrl.next_element_id = next_id;
+            if let Some(target_tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                *target_tab = tab;
+            }
+            ctrl.stylus.clear_selection();
+            ctrl.status_banner = format_beautify_banner(&summary);
+        }
+        Err(err) => {
+            ctrl.status_banner = format!("Beautify Writing: {err}");
         }
     }
 }
@@ -2693,6 +2798,32 @@ fn dispatch_pointer_sample(
     focus_text
 }
 
+fn commit_and_maybe_auto_beautify(ctrl: &mut AppController, pane: PaneId, element: SketchElement) {
+    let committed_id = element.id;
+    commit_sketch_element(ctrl, pane, element);
+    if !ctrl.workspace.auto_beautify_writing {
+        return;
+    }
+    let converted_id = ctrl.next_element_id;
+    let Some(mut tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
+        return;
+    };
+    if let Ok(Some(outcome)) =
+        ctrl.ml
+            .maybe_auto_beautify_stroke(&mut tab, committed_id, converted_id, 0.78)
+    {
+        ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
+        if let Some(target_tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+            *target_tab = tab;
+        }
+        let pct = (outcome.confidence * 100.0).round();
+        ctrl.status_banner = format!(
+            "Auto-Beautified '{}' ({pct:.0}% · {:.1} ms) — Ctrl+Z raw ink",
+            outcome.symbol, outcome.latency_ms
+        );
+    }
+}
+
 fn apply_stylus_action(
     ctrl: &mut AppController,
     pane: PaneId,
@@ -2719,7 +2850,7 @@ fn apply_stylus_action(
             page_index,
             samples,
         } => {
-            commit_sketch_element(
+            commit_and_maybe_auto_beautify(
                 ctrl,
                 pane,
                 SketchElement {

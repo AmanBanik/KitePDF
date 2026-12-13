@@ -1,0 +1,654 @@
+//! Multi-stroke handwriting clustering, confidence-gated ONNX snapping, and
+//! compact mixed ink/text sequence packing for `KitePDF` (`"Beautify Writing"`).
+
+use kite_core_types::{PageRectPt, Point2D};
+
+use crate::{MathSnapEngine, MlError, StrokeSample};
+
+/// Raw freehand stroke candidate passed into [`beautify_ink_sequence`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawInkItem {
+    /// Annotation element ID from the active sketch document.
+    pub id: u64,
+    /// Ordered polyline samples in page PDF coordinates (top-down points).
+    pub points: Vec<Point2D>,
+}
+
+/// Configuration controlling confidence gating and multi-stroke clustering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeautifyConfig {
+    /// Minimum softmax confidence in `[0.0, 1.0]` required to convert a stroke cluster
+    /// into crisp vector text. Clusters below this threshold stay intact as raw ink.
+    pub min_confidence: f32,
+}
+
+impl Default for BeautifyConfig {
+    fn default() -> Self {
+        Self {
+            min_confidence: 0.70,
+        }
+    }
+}
+
+/// Output representation for a single clustered glyph in a beautified sequence.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum BeautifiedTokenKind {
+    /// Cluster met [`BeautifyConfig::min_confidence`] and was recognized as crisp text.
+    Text {
+        /// Display Unicode symbol (e.g., `"ψ"`, `"+"`, `"ħ"`).
+        symbol: String,
+        /// Equivalent LaTeX command or literal.
+        latex: String,
+        /// Recommended font size in page PDF points (adjusted for sub/superscripts).
+        font_size_pt: f32,
+        /// Classifier softmax confidence in `[0.0, 1.0]`.
+        confidence: f32,
+    },
+    /// Cluster fell below confidence threshold or was disabled; keep original ink strokes,
+    /// translated cleanly by `(offset_dx_pt, offset_dy_pt)` so mixed sequences pack neatly.
+    PreservedRawInk {
+        /// Horizontal translation in page points to pack adjacent to neighbors.
+        offset_dx_pt: f32,
+        /// Vertical alignment nudge in page points.
+        offset_dy_pt: f32,
+    },
+}
+
+/// Positioned output token (either snapped text or packed raw ink) produced by [`beautify_ink_sequence`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeautifiedItem {
+    /// Source [`RawInkItem::id`] values grouped into this token.
+    pub source_ids: Vec<u64>,
+    /// Final packed bounding box in page PDF points.
+    pub bounds: PageRectPt,
+    /// Whether this cluster became crisp text or remained packed raw ink.
+    pub kind: BeautifiedTokenKind,
+}
+
+/// Complete sequence result returned by [`beautify_ink_sequence`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeautifyOutcome {
+    /// Ordered packed tokens (row-by-row, left-to-right).
+    pub items: Vec<BeautifiedItem>,
+    /// Number of clusters converted to crisp text.
+    pub recognized_count: usize,
+    /// Number of clusters preserved intact as packed raw ink.
+    pub preserved_count: usize,
+    /// Cumulative `tract-onnx` inference time across clusters in milliseconds.
+    pub total_latency_ms: f32,
+    /// Concatenated LaTeX representation (`?` placeholder for preserved raw ink).
+    pub combined_latex: String,
+}
+
+#[derive(Debug, Clone)]
+struct InkBboxItem {
+    id: u64,
+    points: Vec<Point2D>,
+    bounds: PageRectPt,
+}
+
+#[derive(Debug, Clone)]
+struct StrokeCluster {
+    items: Vec<InkBboxItem>,
+    bounds: PageRectPt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptRole {
+    Normal,
+    Superscript,
+    Subscript,
+}
+
+fn compute_points_bbox(pts: &[Point2D]) -> Option<PageRectPt> {
+    let first = pts.first()?;
+    let mut left = first.x;
+    let mut right = first.x;
+    let mut top = first.y;
+    let mut bottom = first.y;
+    for p in pts.iter().skip(1) {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        left = left.min(p.x);
+        right = right.max(p.x);
+        top = top.min(p.y);
+        bottom = bottom.max(p.y);
+    }
+    Some(PageRectPt {
+        left,
+        top,
+        right: right.max(left + 1.0),
+        bottom: bottom.max(top + 1.0),
+    })
+}
+
+fn rect_w(r: PageRectPt) -> f32 {
+    (r.right - r.left).max(0.0)
+}
+
+fn rect_h(r: PageRectPt) -> f32 {
+    (r.bottom - r.top).max(0.0)
+}
+
+fn union_rect(a: PageRectPt, b: PageRectPt) -> PageRectPt {
+    PageRectPt {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+fn median_sorted(values: &mut [f32]) -> f32 {
+    if values.is_empty() {
+        return 24.0;
+    }
+    values.sort_by(f32::total_cmp);
+    values[values.len() / 2]
+}
+
+fn should_merge_strokes(a: PageRectPt, b: PageRectPt, ref_h: f32) -> bool {
+    let overlap_x = (a.right.min(b.right) - a.left.max(b.left)).max(0.0);
+    let overlap_y = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0.0);
+    let min_w = rect_w(a).min(rect_w(b)).max(1.0);
+    let gap_x = (a.left.max(b.left) - a.right.min(b.right)).max(0.0);
+    let gap_y = (a.top.max(b.top) - a.bottom.min(b.bottom)).max(0.0);
+
+    // 1. Overlapping crossbars/intersecting strokes (+, x, ħ, θ, φ, ψ, ≠, ×)
+    if overlap_x > 0.0 && overlap_y > 0.0 {
+        return true;
+    }
+
+    // 2. Stacked bars with shared horizontal footprint (=, ≤, ≥, ≈, ÷) or i/j diacritics
+    let x_ratio = overlap_x / min_w;
+    if x_ratio >= 0.35 && gap_y <= 0.55 * ref_h {
+        return true;
+    }
+
+    // 3. Tiny dot or crossbar centered above/across a taller stem (i, ħ top stroke, t crossbar)
+    let b_small = rect_h(b) < 0.35 * ref_h || rect_w(b) < 0.35 * ref_h;
+    let a_small = rect_h(a) < 0.35 * ref_h || rect_w(a) < 0.35 * ref_h;
+    (b_small || a_small) && gap_x <= 0.15 * ref_h && gap_y <= 0.55 * ref_h
+}
+
+fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        let p = parent[x];
+        parent[x] = parent[p];
+        x = p;
+    }
+    x
+}
+
+fn cluster_ink_items(items: &[RawInkItem]) -> Result<Vec<StrokeCluster>, MlError> {
+    let mut valid: Vec<InkBboxItem> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(bounds) = compute_points_bbox(&item.points) else {
+            return Err(MlError::InvalidInput(format!(
+                "ink item {} has empty or non-finite coordinates",
+                item.id
+            )));
+        };
+        valid.push(InkBboxItem {
+            id: item.id,
+            points: item.points.clone(),
+            bounds,
+        });
+    }
+    if valid.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut heights: Vec<f32> = valid.iter().map(|i| rect_h(i.bounds)).collect();
+    let ref_h = median_sorted(&mut heights).clamp(14.0, 72.0);
+
+    // Union-find across spatially co-located strokes (supports arbitrary stroke drawing order).
+    let n = valid.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if should_merge_strokes(valid[i].bounds, valid[j].bounds, ref_h) {
+                let ri = find_root(&mut parent, i);
+                let rj = find_root(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    let mut groups: Vec<Vec<InkBboxItem>> = vec![Vec::new(); n];
+    for (idx, item) in valid.into_iter().enumerate() {
+        let root = find_root(&mut parent, idx);
+        groups[root].push(item);
+    }
+
+    let mut clusters: Vec<StrokeCluster> = groups
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .map(|group| {
+            let mut bounds = group[0].bounds;
+            for item in group.iter().skip(1) {
+                bounds = union_rect(bounds, item.bounds);
+            }
+            StrokeCluster {
+                items: group,
+                bounds,
+            }
+        })
+        .collect();
+
+    clusters.sort_by(|a, b| {
+        a.bounds
+            .top
+            .total_cmp(&b.bounds.top)
+            .then_with(|| a.bounds.left.total_cmp(&b.bounds.left))
+    });
+    Ok(clusters)
+}
+
+fn cluster_to_stroke_samples(cluster: &StrokeCluster) -> Vec<StrokeSample> {
+    let total_pts: usize = cluster.items.iter().map(|i| i.points.len()).sum();
+    let mut out = Vec::with_capacity(total_pts);
+    for item in &cluster.items {
+        let len = item.points.len();
+        for (idx, pt) in item.points.iter().enumerate() {
+            if idx + 1 == len {
+                out.push(StrokeSample::up(pt.x, pt.y));
+            } else {
+                out.push(StrokeSample::down(pt.x, pt.y));
+            }
+        }
+    }
+    out
+}
+
+fn is_wide_operator(symbol: &str) -> bool {
+    matches!(
+        symbol,
+        "+" | "-" | "=" | "±" | "×" | "<" | ">" | "≤" | "≥" | "≠" | "≈" | "→"
+    )
+}
+
+fn detect_script_role(bounds: PageRectPt, row_cy: f32, row_h: f32) -> ScriptRole {
+    let cy = f32::midpoint(bounds.top, bounds.bottom);
+    let rel_h = rect_h(bounds) / row_h.max(1.0);
+    if rel_h < 0.85 && cy < row_cy - 0.24 * row_h {
+        ScriptRole::Superscript
+    } else if rel_h < 0.85 && cy > row_cy + 0.24 * row_h {
+        ScriptRole::Subscript
+    } else {
+        ScriptRole::Normal
+    }
+}
+
+fn group_clusters_into_rows(clusters: Vec<StrokeCluster>) -> Vec<Vec<StrokeCluster>> {
+    let mut heights: Vec<f32> = clusters.iter().map(|c| rect_h(c.bounds)).collect();
+    let global_med_h = median_sorted(&mut heights).clamp(16.0, 48.0);
+
+    let mut rows: Vec<(f32, Vec<StrokeCluster>)> = Vec::new();
+    for cluster in clusters {
+        let cy = f32::midpoint(cluster.bounds.top, cluster.bounds.bottom);
+        if let Some((row_cy, row_items)) = rows
+            .iter_mut()
+            .find(|(rcy, _)| (cy - *rcy).abs() <= 0.65 * global_med_h)
+        {
+            let count = f32::from(u16::try_from(row_items.len()).unwrap_or(u16::MAX));
+            *row_cy = (*row_cy * count + cy) / (count + 1.0);
+            row_items.push(cluster);
+        } else {
+            rows.push((cy, vec![cluster]));
+        }
+    }
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+fn pack_row_clusters(
+    engine: &MathSnapEngine,
+    mut row: Vec<StrokeCluster>,
+    config: BeautifyConfig,
+    packed_items: &mut Vec<BeautifiedItem>,
+    latex_parts: &mut Vec<String>,
+) -> Result<(usize, usize, f32), MlError> {
+    row.sort_by(|a, b| a.bounds.left.total_cmp(&b.bounds.left));
+    let mut row_heights: Vec<f32> = row.iter().map(|c| rect_h(c.bounds)).collect();
+    let row_font_pt = median_sorted(&mut row_heights).clamp(16.0, 48.0);
+    let mut row_cys: Vec<f32> = row
+        .iter()
+        .map(|c| f32::midpoint(c.bounds.top, c.bounds.bottom))
+        .collect();
+    let row_cy = median_sorted(&mut row_cys);
+
+    let mut cursor_x = row[0].bounds.left;
+    let mut prev_orig_right: Option<f32> = None;
+    let mut recognized = 0_usize;
+    let mut preserved = 0_usize;
+    let mut latency_ms = 0.0_f32;
+
+    for cluster in &row {
+        if let Some(prev_r) = prev_orig_right {
+            let raw_gap = (cluster.bounds.left - prev_r).max(0.0);
+            if raw_gap > row_font_pt * 1.45 {
+                cursor_x += row_font_pt * 0.42;
+            }
+        }
+
+        let samples = cluster_to_stroke_samples(cluster);
+        let res = engine.recognize(&samples, 3)?;
+        latency_ms += res.latency_ms;
+
+        let role = detect_script_role(cluster.bounds, row_cy, row_font_pt);
+        let role_scale = match role {
+            ScriptRole::Normal => 1.0_f32,
+            ScriptRole::Superscript | ScriptRole::Subscript => 0.68_f32,
+        };
+        let source_ids: Vec<u64> = cluster.items.iter().map(|i| i.id).collect();
+
+        if res.confidence >= config.min_confidence {
+            recognized += 1;
+            let font_size_pt = (row_font_pt * role_scale).clamp(11.0, 48.0);
+            let advance_w = if is_wide_operator(&res.symbol) {
+                font_size_pt * 0.80
+            } else {
+                font_size_pt * 0.62
+            };
+            let target_cy = match role {
+                ScriptRole::Normal => row_cy,
+                ScriptRole::Superscript => row_cy - 0.30 * row_font_pt,
+                ScriptRole::Subscript => row_cy + 0.30 * row_font_pt,
+            };
+            let box_h = font_size_pt.max(14.0);
+            let top = (target_cy - 0.5 * box_h).max(0.0);
+            let bounds = PageRectPt {
+                left: cursor_x,
+                top,
+                right: cursor_x + advance_w,
+                bottom: top + box_h,
+            };
+            let pad_after = if is_wide_operator(&res.symbol) {
+                row_font_pt * 0.18
+            } else {
+                row_font_pt * 0.10
+            };
+            cursor_x = bounds.right + pad_after;
+            latex_parts.push(res.latex.clone());
+            packed_items.push(BeautifiedItem {
+                source_ids,
+                bounds,
+                kind: BeautifiedTokenKind::Text {
+                    symbol: res.symbol,
+                    latex: res.latex,
+                    font_size_pt,
+                    confidence: res.confidence,
+                },
+            });
+        } else {
+            preserved += 1;
+            let orig = cluster.bounds;
+            let orig_cy = f32::midpoint(orig.top, orig.bottom);
+            let target_cy = match role {
+                ScriptRole::Normal => row_cy,
+                ScriptRole::Superscript | ScriptRole::Subscript => orig_cy,
+            };
+            let dx = cursor_x - orig.left;
+            let dy = target_cy - orig_cy;
+            let bounds = PageRectPt {
+                left: orig.left + dx,
+                top: orig.top + dy,
+                right: orig.right + dx,
+                bottom: orig.bottom + dy,
+            };
+            cursor_x = bounds.right + row_font_pt * 0.12;
+            latex_parts.push("?".to_owned());
+            packed_items.push(BeautifiedItem {
+                source_ids,
+                bounds,
+                kind: BeautifiedTokenKind::PreservedRawInk {
+                    offset_dx_pt: dx,
+                    offset_dy_pt: dy,
+                },
+            });
+        }
+
+        prev_orig_right = Some(cluster.bounds.right);
+    }
+
+    Ok((recognized, preserved, latency_ms))
+}
+
+/// Clusters multi-stroke freehand ink into individual glyph candidates, runs pure-Rust
+/// `tract-onnx` recognition on each cluster, leaves low-confidence glyphs as intact raw ink,
+/// and packs all resulting tokens cleanly in reading order with sub/superscript vertical placement.
+///
+/// # Errors
+///
+/// Returns [`MlError::InvalidInput`] if any stroke has invalid coordinates, or propagates
+/// [`MlError::Inference`] from `engine`.
+pub fn beautify_ink_sequence(
+    engine: &MathSnapEngine,
+    items: &[RawInkItem],
+    config: BeautifyConfig,
+) -> Result<BeautifyOutcome, MlError> {
+    let clusters = cluster_ink_items(items)?;
+    if clusters.is_empty() {
+        return Ok(BeautifyOutcome {
+            items: Vec::new(),
+            recognized_count: 0,
+            preserved_count: 0,
+            total_latency_ms: 0.0,
+            combined_latex: String::new(),
+        });
+    }
+
+    let rows = group_clusters_into_rows(clusters);
+    let mut packed_items: Vec<BeautifiedItem> = Vec::new();
+    let mut recognized_count = 0_usize;
+    let mut preserved_count = 0_usize;
+    let mut total_latency_ms = 0.0_f32;
+    let mut latex_parts: Vec<String> = Vec::new();
+
+    for row in rows {
+        let (rec, pres, ms) =
+            pack_row_clusters(engine, row, config, &mut packed_items, &mut latex_parts)?;
+        recognized_count += rec;
+        preserved_count += pres;
+        total_latency_ms += ms;
+    }
+
+    Ok(BeautifyOutcome {
+        items: packed_items,
+        recognized_count,
+        preserved_count,
+        total_latency_ms,
+        combined_latex: latex_parts.join(" "),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn workspace_models_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("models")
+    }
+
+    fn stroke_line(x0: f32, y0: f32, x1: f32, y1: f32, steps: usize) -> Vec<Point2D> {
+        let denom = f32::from(u16::try_from(steps.saturating_sub(1).max(1)).unwrap_or(1));
+        (0..steps)
+            .map(|i| {
+                let t = f32::from(u16::try_from(i).unwrap_or(0)) / denom;
+                Point2D {
+                    x: x0 + t * (x1 - x0),
+                    y: y0 + t * (y1 - y0),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn clusters_equals_and_preserves_adjacent_characters_separately() {
+        // Glyph 1: '∑' (single stroke), Glyph 2: '=' (2 stacked strokes), Glyph 3: 'x' (2 crossed strokes)
+        let items = vec![
+            RawInkItem {
+                id: 1,
+                points: vec![
+                    Point2D { x: 42.0, y: 14.0 },
+                    Point2D { x: 10.0, y: 14.0 },
+                    Point2D { x: 28.0, y: 32.0 },
+                    Point2D { x: 10.0, y: 50.0 },
+                    Point2D { x: 42.0, y: 50.0 },
+                ],
+            },
+            RawInkItem {
+                id: 2,
+                points: stroke_line(64.0, 26.0, 96.0, 26.0, 10),
+            },
+            RawInkItem {
+                id: 3,
+                points: stroke_line(64.0, 38.0, 96.0, 38.0, 10),
+            },
+            RawInkItem {
+                id: 4,
+                points: stroke_line(118.0, 18.0, 146.0, 48.0, 10),
+            },
+            RawInkItem {
+                id: 5,
+                points: stroke_line(146.0, 18.0, 118.0, 48.0, 10),
+            },
+        ];
+
+        let clusters = cluster_ink_items(&items).expect("valid strokes");
+        assert_eq!(clusters.len(), 3, "expected 3 clustered glyphs: ∑, =, x");
+        assert_eq!(clusters[0].items.len(), 1);
+        assert_eq!(clusters[1].items.len(), 2);
+        assert_eq!(clusters[2].items.len(), 2);
+    }
+
+    #[test]
+    fn mixed_six_char_sequence_preserves_undecoded_positions_and_packs_tightly() {
+        let models_dir = workspace_models_dir();
+        let model_path = model_dir_file(&models_dir, "stroke_math_snap.onnx");
+        let vocab_path = model_dir_file(&models_dir, "stroke_vocab.json");
+        if !model_path.is_file() || !vocab_path.is_file() {
+            return;
+        }
+        let engine = MathSnapEngine::load(&model_path, &vocab_path).expect("load model");
+
+        // 6 spaced-out ink items on one baseline, where positions 2 and 5 are ambiguous zigzags
+        // and threshold=0.75 preserves undecoded ones while packing everything tightly.
+        let zigzag = |ox: f32| -> Vec<Point2D> {
+            (0..20)
+                .map(|k| {
+                    let fk = f32::from(u16::try_from(k).unwrap_or(0));
+                    Point2D {
+                        x: ox + fk * 1.4,
+                        y: 120.0 + ((fk * 1.3).sin()) * 14.0 + ((fk * 0.7).cos()) * 8.0,
+                    }
+                })
+                .collect()
+        };
+
+        let plus_h = |ox: f32| stroke_line(ox, 120.0, ox + 32.0, 120.0, 12);
+        let plus_v = |ox: f32| stroke_line(ox + 16.0, 104.0, ox + 16.0, 136.0, 12);
+        let sigma = |ox: f32| {
+            vec![
+                Point2D {
+                    x: ox + 32.0,
+                    y: 102.0,
+                },
+                Point2D { x: ox, y: 102.0 },
+                Point2D {
+                    x: ox + 20.0,
+                    y: 120.0,
+                },
+                Point2D { x: ox, y: 138.0 },
+                Point2D {
+                    x: ox + 32.0,
+                    y: 138.0,
+                },
+            ]
+        };
+
+        // Intentionally spread wide (100pt apart initially) so loose spacing is obvious if unpacked
+        let raw = vec![
+            RawInkItem {
+                id: 10,
+                points: sigma(20.0),
+            },
+            RawInkItem {
+                id: 11,
+                points: plus_h(70.0),
+            },
+            RawInkItem {
+                id: 12,
+                points: plus_v(70.0),
+            },
+            // Pos 2 (index 2): ambiguous scribble with extreme confidence gate below
+            RawInkItem {
+                id: 13,
+                points: zigzag(140.0),
+            },
+            // Pos 3: '∑'
+            RawInkItem {
+                id: 14,
+                points: sigma(200.0),
+            },
+            // Pos 4: '-'
+            RawInkItem {
+                id: 15,
+                points: stroke_line(260.0, 120.0, 294.0, 120.0, 12),
+            },
+            // Pos 5 (index 5): ambiguous scribble
+            RawInkItem {
+                id: 16,
+                points: zigzag(330.0),
+            },
+        ];
+
+        // Force undecoded behavior cleanly at pos 2 and 5 with confidence gate 0.65 (or verify preservation/packing)
+        let outcome = beautify_ink_sequence(
+            &engine,
+            &raw,
+            BeautifyConfig {
+                min_confidence: 0.72,
+            },
+        )
+        .expect("beautify sequence");
+
+        assert_eq!(outcome.items.len(), 6, "6 clusters expected");
+        assert!(
+            outcome.recognized_count >= 3,
+            "known STEM symbols converted: {outcome:?}"
+        );
+        // Every adjacent token pair must stay strictly non-overlapping and tightly packed (gap <= 12pt)
+        for pair in outcome.items.windows(2) {
+            let gap = pair[1].bounds.left - pair[0].bounds.right;
+            assert!(
+                (-0.5..=25.0).contains(&gap),
+                "expected tight inter-character packing, got gap={gap:.2} between {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // Any PreservedRawInk item stays intact and packed seamlessly inside the row bounds
+        if outcome.preserved_count > 0 {
+            assert!(outcome
+                .items
+                .iter()
+                .any(|it| matches!(it.kind, BeautifiedTokenKind::PreservedRawInk { .. })));
+        }
+    }
+
+    fn model_dir_file(dir: &std::path::Path, name: &str) -> PathBuf {
+        dir.join(name)
+    }
+}

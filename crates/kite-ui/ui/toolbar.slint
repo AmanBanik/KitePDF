@@ -101,6 +101,8 @@ export component FloatingToolbar inherits Rectangle {
     in property <int> preset: 0;
     in property <bool> lasso-active: false;
     in property <bool> ocr-lasso-active: false;
+    in property <bool> beautify-lasso-active: false;
+    in property <bool> auto-beautify: false;
     in property <bool> scan-clean: false;
     in property <bool> page-dark-mode: false;
     in property <bool> zen-mode: false;
@@ -130,6 +132,8 @@ export component FloatingToolbar inherits Rectangle {
     callback set-preset(int);
     callback toggle-lasso();
     callback toggle-ocr-lasso();
+    callback toggle-beautify-lasso();
+    callback toggle-auto-beautify();
     callback toggle-scan-clean();
     callback toggle-page-dark();
     callback math-snap-stroke();
@@ -322,10 +326,28 @@ export component FloatingToolbar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 PillButton {
-                    label: "Snap";
+                    label: "Beautify";
                     enabled: root.can-math-snap;
-                    min-w: 40px;
+                    min-w: 56px;
                     clicked => { root.math-snap-stroke(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.beautify-lasso-active ? "Box..." : "B-Box";
+                    active: root.beautify-lasso-active;
+                    min-w: 44px;
+                    clicked => { root.toggle-beautify-lasso(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.auto-beautify ? "Auto:On" : "Auto:Off";
+                    active: root.auto-beautify;
+                    min-w: 54px;
+                    clicked => { root.toggle-auto-beautify(); }
                 }
             }
             VerticalLayout {

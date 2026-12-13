@@ -247,6 +247,10 @@ impl AccentPreset {
 
 /// Complete pure-Rust workspace state for tabs, split panes, pins, and UI toggles.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent workspace UI & handwriting conversion flags"
+)]
 pub struct WorkspaceState {
     /// Ordered list of open document tabs.
     pub tabs: Vec<TabDocument>,
@@ -266,6 +270,8 @@ pub struct WorkspaceState {
     pub sidebar_open: bool,
     /// Whether distraction-free Zen mode is enabled (defaults to `false`).
     pub zen_mode: bool,
+    /// Whether live pen-up strokes automatically beautify into crisp symbols/text.
+    pub auto_beautify_writing: bool,
     next_tab_id: TabId,
 }
 
@@ -281,6 +287,7 @@ impl Default for WorkspaceState {
             dark_mode: true,
             sidebar_open: false,
             zen_mode: false,
+            auto_beautify_writing: false,
             next_tab_id: 1,
         }
     }
@@ -701,6 +708,7 @@ impl WorkspaceState {
             dark_mode: self.dark_mode,
             theme_mode: Some(self.theme_preference),
             accent: self.accent_preset,
+            auto_beautify_writing: self.auto_beautify_writing,
         }
     }
 }
@@ -720,6 +728,9 @@ pub struct SessionSnapshot {
     /// Persisted macOS accent tint preset.
     #[serde(default)]
     pub accent: AccentPreset,
+    /// Whether live pen-up handwriting conversion is enabled.
+    #[serde(default)]
+    pub auto_beautify_writing: bool,
 }
 
 /// Persists `snap` as pretty-printed JSON at `path`, creating parent directories if needed.

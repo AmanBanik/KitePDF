@@ -12,8 +12,12 @@ export component RadialPieMenu inherits Rectangle {
     in property <length> center-x: 0px;
     in property <length> center-y: 0px;
     in property <int> active-tool: 1;
+    in property <bool> can-beautify: false;
+    in property <bool> auto-beautify: false;
 
     callback select-tool(int);
+    callback beautify-writing();
+    callback toggle-auto-beautify();
     callback dismiss();
 
     property <length> menu-size: 216px;
@@ -146,6 +150,83 @@ export component RadialPieMenu inherits Rectangle {
             hub-touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.select-tool(0); }
+            }
+        }
+    }
+
+    // Contextual right-click / two-finger action strip docked beneath radial disc
+    if (root.open): Rectangle {
+        property <length> strip-w: 224px;
+        property <length> disc-y: clamp(root.center-y - root.half-size, 12px, max(12px, root.height - root.menu-size - 56px));
+
+        x: clamp(root.center-x - self.strip-w / 2, 12px, max(12px, root.width - self.strip-w - 12px));
+        y: min(root.height - 40px, self.disc-y + root.menu-size + 8px);
+        width: self.strip-w;
+        height: 32px;
+        border-radius: KiteTheme.radius-md;
+        background: KiteTheme.elevated-bg;
+        border-width: 1px;
+        border-color: KiteTheme.hairline-strong;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: KiteTheme.paper-shadow;
+
+        TouchArea { }
+
+        HorizontalLayout {
+            padding: 4px;
+            spacing: 4px;
+            alignment: center;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 24px;
+                border-radius: KiteTheme.radius-sm;
+                background: root.can-beautify
+                    ? (bw-touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent)
+                    : KiteTheme.hover-bg;
+                opacity: root.can-beautify ? 1.0 : 0.45;
+
+                Text {
+                    text: "Beautify Writing";
+                    color: root.can-beautify ? KiteTheme.accent-fg : KiteTheme.text-secondary;
+                    font-family: KiteTheme.font-sans;
+                    font-size: 10px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                bw-touch := TouchArea {
+                    enabled: root.can-beautify;
+                    mouse-cursor: root.can-beautify ? pointer : default;
+                    clicked => { root.beautify-writing(); }
+                }
+            }
+
+            Rectangle {
+                width: 78px;
+                height: 24px;
+                border-radius: KiteTheme.radius-sm;
+                background: root.auto-beautify
+                    ? KiteTheme.accent-soft
+                    : (auto-touch.has-hover ? KiteTheme.hover-bg : transparent);
+                border-width: 1px;
+                border-color: root.auto-beautify ? KiteTheme.accent : KiteTheme.hairline;
+
+                Text {
+                    text: root.auto-beautify ? "Auto: On" : "Auto: Off";
+                    color: root.auto-beautify ? KiteTheme.accent : KiteTheme.text-secondary;
+                    font-family: KiteTheme.font-mono;
+                    font-size: 9px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                auto-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-auto-beautify(); }
+                }
             }
         }
     }

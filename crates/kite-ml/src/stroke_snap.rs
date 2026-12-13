@@ -597,7 +597,7 @@ mod tests {
             Ok(e) => e,
             Err(err) => panic!("failed loading quantized stroke model via tract-onnx: {err}"),
         };
-        assert_eq!(engine.vocab_len(), 40);
+        assert_eq!(engine.vocab_len(), 64);
 
         // Synthetic '+' two-stroke crosshair: horizontal + vertical
         let mut plus_stroke = Vec::new();

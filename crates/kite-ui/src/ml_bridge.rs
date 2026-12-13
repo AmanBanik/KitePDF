@@ -2,14 +2,16 @@
 //! raw-ink recovery), lazy-loaded `SelectionOcrEngine` with 5-minute idle unload,
 //! and model asset discovery.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
-use kite_core_types::PageRectPt;
+use kite_core_types::{PageRectPt, Point2D};
 use kite_ml::{
-    deskew_image, MathSnapEngine, MlError, OcrConfig, OcrRecognition, SelectionOcrEngine,
-    StrokeSample, DEFAULT_IDLE_UNLOAD_SECS,
+    beautify_ink_sequence, deskew_image, BeautifiedTokenKind, BeautifyConfig, MathSnapEngine,
+    MlError, OcrConfig, OcrRecognition, RawInkItem, SelectionOcrEngine, StrokeSample,
+    DEFAULT_IDLE_UNLOAD_SECS,
 };
 use kite_sketch::{ElementId, InkSample, SketchElement, SketchFontFamily, SketchKind};
 
@@ -39,6 +41,19 @@ pub struct MathSnapOutcome {
     pub latency_ms: f32,
     /// ID of the newly inserted crisp [`SketchKind::Text`] annotation element.
     pub new_element_id: ElementId,
+}
+
+/// Summary produced after running `"Beautify Writing"` over one stroke, selection, or lasso box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeautifyTabSummary {
+    /// Clusters decoded and replaced with compact crisp text tokens.
+    pub recognized_count: usize,
+    /// Unrecognized clusters preserved as raw ink and tightly packed inline.
+    pub preserved_count: usize,
+    /// Cumulative neural inference duration in milliseconds.
+    pub total_latency_ms: f32,
+    /// Combined LaTeX string (`?` for preserved raw ink positions).
+    pub combined_latex: String,
 }
 
 /// Discovers the directory holding optional ONNX models & vocabularies (`assets/models/`).
@@ -209,6 +224,179 @@ pub fn snap_ink_element_in_tab(
     })
 }
 
+fn rects_intersect(a: PageRectPt, b: PageRectPt) -> bool {
+    a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top
+}
+
+fn collect_target_ink_indices(
+    tab: &TabDocument,
+    region_pt: Option<PageRectPt>,
+    preferred_id: Option<ElementId>,
+) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for (idx, el) in tab.annotations.elements.iter().enumerate() {
+        if el.page_index != tab.current_page {
+            continue;
+        }
+        let SketchKind::Ink { ref samples } = el.kind else {
+            continue;
+        };
+        if let Some(rect) = region_pt {
+            if let Some((l, t, r, b)) = ink_bounding_box(samples) {
+                let ink_rect = PageRectPt {
+                    left: l,
+                    top: t,
+                    right: r,
+                    bottom: b,
+                };
+                if rects_intersect(ink_rect, rect) {
+                    indices.push(idx);
+                }
+            }
+        } else {
+            indices.push(idx);
+        }
+    }
+
+    if indices.is_empty() && region_pt.is_none() {
+        if let Some(pid) = preferred_id {
+            if let Some(idx) = tab
+                .annotations
+                .elements
+                .iter()
+                .position(|el| el.id == pid && matches!(el.kind, SketchKind::Ink { .. }))
+            {
+                indices.push(idx);
+            }
+        }
+    }
+    indices
+}
+
+/// Runs multi-stroke `"Beautify Writing"` over the lasso `region_pt` (or all current-page
+/// ink strokes when `region_pt` is `None`), converting high-confidence clusters to crisp
+/// compact text while keeping low-confidence strokes as intact, tightly packed raw ink.
+///
+/// # Errors
+///
+/// Returns [`MlError::InvalidInput`] if no matching ink strokes exist or propagates
+/// [`MlError::Inference`].
+pub fn beautify_writing_in_tab(
+    engine: &MathSnapEngine,
+    tab: &mut TabDocument,
+    region_pt: Option<PageRectPt>,
+    preferred_id: Option<ElementId>,
+    next_element_id: &mut ElementId,
+    config: BeautifyConfig,
+) -> Result<BeautifyTabSummary, MlError> {
+    let target_indices = collect_target_ink_indices(tab, region_pt, preferred_id);
+    if target_indices.is_empty() {
+        return Err(MlError::InvalidInput(
+            "no handwritten ink found in selection to beautify".to_owned(),
+        ));
+    }
+
+    let mut raw_items = Vec::with_capacity(target_indices.len());
+    let mut by_id: HashMap<ElementId, SketchElement> = HashMap::with_capacity(target_indices.len());
+    let mut target_page = tab.current_page;
+
+    for &idx in &target_indices {
+        let el = &tab.annotations.elements[idx];
+        target_page = el.page_index;
+        if let SketchKind::Ink { ref samples } = el.kind {
+            raw_items.push(RawInkItem {
+                id: el.id,
+                points: samples.iter().map(|s| s.point).collect(),
+            });
+            by_id.insert(el.id, el.clone());
+        }
+    }
+
+    let outcome = beautify_ink_sequence(engine, &raw_items, config)?;
+    if outcome.recognized_count == 0 && outcome.preserved_count == 0 {
+        return Err(MlError::InvalidInput(
+            "selected strokes contained no convertible clusters".to_owned(),
+        ));
+    }
+
+    tab.undo_redo.push_snapshot(&tab.annotations);
+
+    let mut ids_to_remove: HashSet<ElementId> = HashSet::new();
+    let mut shifted_offsets: HashMap<ElementId, (f32, f32)> = HashMap::new();
+    let mut new_text_elements: Vec<SketchElement> = Vec::new();
+
+    for token in outcome.items {
+        let Some(lead_id) = token.source_ids.first().copied() else {
+            continue;
+        };
+        let Some(lead_el) = by_id.get(&lead_id) else {
+            continue;
+        };
+
+        match token.kind {
+            BeautifiedTokenKind::Text {
+                symbol,
+                font_size_pt,
+                ..
+            } => {
+                for id in token.source_ids {
+                    ids_to_remove.insert(id);
+                }
+                let assigned_id = *next_element_id;
+                *next_element_id = next_element_id.saturating_add(1);
+                new_text_elements.push(SketchElement {
+                    id: assigned_id,
+                    page_index: target_page,
+                    seed: lead_el.seed,
+                    kind: SketchKind::FreeText {
+                        bounds: token.bounds,
+                        text: symbol,
+                        font: SketchFontFamily::Roboto,
+                        font_size_pt,
+                    },
+                    style: lead_el.style.clone(),
+                });
+            }
+            BeautifiedTokenKind::PreservedRawInk {
+                offset_dx_pt,
+                offset_dy_pt,
+            } => {
+                for id in token.source_ids {
+                    shifted_offsets.insert(id, (offset_dx_pt, offset_dy_pt));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    tab.annotations
+        .elements
+        .retain(|el| !ids_to_remove.contains(&el.id));
+
+    for el in &mut tab.annotations.elements {
+        if let Some(&(dx, dy)) = shifted_offsets.get(&el.id) {
+            if let SketchKind::Ink { ref mut samples } = el.kind {
+                for sample in samples {
+                    sample.point = Point2D {
+                        x: sample.point.x + dx,
+                        y: sample.point.y + dy,
+                    };
+                }
+            }
+        }
+    }
+
+    tab.annotations.elements.extend(new_text_elements);
+    tab.dirty = true;
+
+    Ok(BeautifyTabSummary {
+        recognized_count: outcome.recognized_count,
+        preserved_count: outcome.preserved_count,
+        total_latency_ms: outcome.total_latency_ms,
+        combined_latex: outcome.combined_latex,
+    })
+}
+
 /// Lazy controller owning optional `tract-onnx` math snap and `ort` selection OCR runtimes.
 #[derive(Debug)]
 pub struct MlBridge {
@@ -320,6 +508,75 @@ impl MlBridge {
             ));
         };
         snap_ink_element_in_tab(engine, tab, preferred_id, new_element_id)
+    }
+
+    /// Runs confidence-gated multi-stroke `"Beautify Writing"` over `region_pt` (or all
+    /// current-page handwritten strokes when `None`), packing mixed raw+decoded sequences.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`MlError::ModelNotFound`], [`MlError::InvalidInput`], or [`MlError::Inference`].
+    pub fn beautify_tab_writing(
+        &mut self,
+        tab: &mut TabDocument,
+        region_pt: Option<PageRectPt>,
+        preferred_id: Option<ElementId>,
+        next_element_id: &mut ElementId,
+        config: BeautifyConfig,
+    ) -> Result<BeautifyTabSummary, MlError> {
+        let _ = self.ensure_math_snap()?;
+        let Some(ref engine) = self.math_snap else {
+            return Err(MlError::Inference(
+                "math snap engine unavailable".to_owned(),
+            ));
+        };
+        beautify_writing_in_tab(
+            engine,
+            tab,
+            region_pt,
+            preferred_id,
+            next_element_id,
+            config,
+        )
+    }
+
+    /// Auto-converts a single freshly committed stroke ONLY if classifier confidence
+    /// passes `min_confidence`; leaves ambiguous strokes untouched as raw ink.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Ok(None)` when confidence is below `min_confidence`, or propagates
+    /// [`MlError::ModelNotFound`] / [`MlError::Inference`].
+    pub fn maybe_auto_beautify_stroke(
+        &mut self,
+        tab: &mut TabDocument,
+        element_id: ElementId,
+        new_element_id: ElementId,
+        min_confidence: f32,
+    ) -> Result<Option<MathSnapOutcome>, MlError> {
+        let _ = self.ensure_math_snap()?;
+        let Some(ref engine) = self.math_snap else {
+            return Err(MlError::Inference(
+                "math snap engine unavailable".to_owned(),
+            ));
+        };
+        let Some(el) = tab
+            .annotations
+            .elements
+            .iter()
+            .find(|el| el.id == element_id && matches!(el.kind, SketchKind::Ink { .. }))
+        else {
+            return Ok(None);
+        };
+        let SketchKind::Ink { ref samples } = el.kind else {
+            return Ok(None);
+        };
+        let stroke_samples = ink_samples_to_stroke_samples(samples);
+        let preview = engine.recognize(&stroke_samples, 1)?;
+        if preview.confidence < min_confidence {
+            return Ok(None);
+        }
+        snap_ink_element_in_tab(engine, tab, Some(element_id), new_element_id).map(Some)
     }
 
     /// Runs on-demand `ort` OCR over an RGBA region crop (with optional scan deskewing).
@@ -488,5 +745,90 @@ mod tests {
             Err(MlError::ModelNotFound(_))
         ));
         let _ = DocumentMetadata::default();
+    }
+
+    #[test]
+    fn beautify_writing_packs_mixed_sequence_and_preserves_undo() {
+        let Some(models_dir) = discover_models_dir() else {
+            return;
+        };
+        if !has_stroke_model(&models_dir) {
+            return;
+        }
+
+        let to_ink = |pts: &[(f32, f32)]| -> Vec<InkSample> {
+            pts.iter()
+                .enumerate()
+                .map(|(i, &(x, y))| InkSample {
+                    point: Point2D { x, y },
+                    pressure: 0.75,
+                    timestamp_ms: u64::try_from(i).unwrap_or(0) * 12,
+                })
+                .collect()
+        };
+
+        let sigma = [
+            (62.0_f32, 100.0_f32),
+            (20.0, 100.0),
+            (46.0, 122.0),
+            (20.0, 144.0),
+            (62.0, 144.0),
+        ];
+        let unknown_scribble: Vec<(f32, f32)> = (0_i16..18)
+            .map(|k| {
+                let fk = f32::from(k);
+                (160.0 + fk * 1.8, 122.0 + (fk * 1.4).sin() * 14.0)
+            })
+            .collect();
+
+        let mut tab = sample_tab_with_ink(to_ink(&sigma));
+        tab.annotations.elements.push(SketchElement {
+            id: 43,
+            page_index: 0,
+            seed: 9,
+            kind: SketchKind::Ink {
+                samples: to_ink(&unknown_scribble),
+            },
+            style: SketchStyle::default(),
+        });
+
+        let mut bridge = MlBridge::with_models_dir(models_dir, Duration::from_secs(300));
+        let mut next_id = 100;
+        let region = PageRectPt {
+            left: 10.0,
+            top: 90.0,
+            right: 220.0,
+            bottom: 160.0,
+        };
+        let summary = bridge
+            .beautify_tab_writing(
+                &mut tab,
+                Some(region),
+                None,
+                &mut next_id,
+                BeautifyConfig {
+                    min_confidence: 0.72,
+                },
+            )
+            .expect("beautify mixed region");
+
+        assert!(summary.recognized_count >= 1, "expected ∑ decoded");
+        assert!(tab.dirty);
+        assert!(tab.annotations.elements.iter().any(|el| matches!(
+            el.kind,
+            SketchKind::FreeText { ref text, .. } if text == "∑"
+        )));
+
+        // Single Ctrl+Z restores the exact pre-beautify elements (ids 42 & 43)
+        assert!(tab.undo_redo.undo(&mut tab.annotations));
+        assert_eq!(tab.annotations.elements.len(), 2);
+        assert_eq!(tab.annotations.elements[0].id, 42);
+        assert_eq!(tab.annotations.elements[1].id, 43);
+
+        // Auto-convert ignores ambiguous ink below strict gate
+        let auto_res = bridge
+            .maybe_auto_beautify_stroke(&mut tab, 43, 200, 0.9999)
+            .expect("auto check");
+        assert!(auto_res.is_none());
     }
 }

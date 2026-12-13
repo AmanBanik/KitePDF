@@ -63,6 +63,8 @@ export component MainWindow inherits Window {
     in property <int> preset: 0;
     in property <bool> lasso-active: false;
     in property <bool> ocr-lasso-active: false;
+    in property <bool> beautify-lasso-active: false;
+    in property <bool> auto-beautify: false;
     in property <bool> scan-clean: false;
     in property <bool> page-dark-mode: false;
     in property <bool> can-math-snap: false;
@@ -179,6 +181,8 @@ export component MainWindow inherits Window {
     callback set-preset(int);
     callback toggle-lasso();
     callback toggle-ocr-lasso();
+    callback toggle-beautify-lasso();
+    callback toggle-auto-beautify();
     callback toggle-scan-clean();
     callback toggle-page-dark();
     callback math-snap-stroke();
@@ -447,7 +451,7 @@ export component MainWindow inherits Window {
                         split-orientation: root.split-orientation;
                         split-ratio <=> root.split-ratio;
                         active-pane-id: root.active-pane-id;
-                        lasso-active: root.lasso-active || root.ocr-lasso-active;
+                        lasso-active: root.lasso-active || root.ocr-lasso-active || root.beautify-lasso-active;
                         active-tool: root.active-tool;
                         text-editor-open: root.text-editor-open;
                         text-editor-x: root.text-editor-x;
@@ -506,8 +510,12 @@ export component MainWindow inherits Window {
                         center-x: root.radial-center-x;
                         center-y: root.radial-center-y;
                         active-tool: root.radial-active-tool;
+                        can-beautify: root.can-math-snap;
+                        auto-beautify: root.auto-beautify;
 
                         select-tool(t) => { root.radial-select-tool(t); }
+                        beautify-writing => { root.math-snap-stroke(); }
+                        toggle-auto-beautify => { root.toggle-auto-beautify(); }
                         dismiss => { root.radial-dismiss(); }
                     }
 
@@ -633,6 +641,8 @@ export component MainWindow inherits Window {
                         preset: root.preset;
                         lasso-active: root.lasso-active;
                         ocr-lasso-active: root.ocr-lasso-active;
+                        beautify-lasso-active: root.beautify-lasso-active;
+                        auto-beautify: root.auto-beautify;
                         scan-clean: root.scan-clean;
                         page-dark-mode: root.page-dark-mode;
                         can-math-snap: root.can-math-snap;
@@ -660,6 +670,8 @@ export component MainWindow inherits Window {
                         set-preset(p) => { root.set-preset(p); }
                         toggle-lasso => { root.toggle-lasso(); }
                         toggle-ocr-lasso => { root.toggle-ocr-lasso(); }
+                        toggle-beautify-lasso => { root.toggle-beautify-lasso(); }
+                        toggle-auto-beautify => { root.toggle-auto-beautify(); }
                         toggle-scan-clean => { root.toggle-scan-clean(); }
                         toggle-page-dark => { root.toggle-page-dark(); }
                         math-snap-stroke => { root.math-snap-stroke(); }

@@ -7,7 +7,7 @@
     "pen_up"
   ],
   "quantized_onnx": "stroke_math_snap.onnx",
-  "quantized_sha256": "838810b7328c86aec05dc448346550edda2daabf0378fd2aac7d738b020c21cf",
+  "quantized_sha256": "d3d4fbc9807762b611fb2e54abb1a4bff9da8298c6946c935559b6afc4d197c6",
   "symbols": [
     {
       "symbol": "0",
@@ -60,6 +60,71 @@
       "category": "digit"
     },
     {
+      "symbol": "a",
+      "latex": "a",
+      "category": "variable"
+    },
+    {
+      "symbol": "b",
+      "latex": "b",
+      "category": "variable"
+    },
+    {
+      "symbol": "c",
+      "latex": "c",
+      "category": "variable"
+    },
+    {
+      "symbol": "d",
+      "latex": "d",
+      "category": "variable"
+    },
+    {
+      "symbol": "e",
+      "latex": "e",
+      "category": "variable"
+    },
+    {
+      "symbol": "f",
+      "latex": "f",
+      "category": "variable"
+    },
+    {
+      "symbol": "h",
+      "latex": "h",
+      "category": "variable"
+    },
+    {
+      "symbol": "i",
+      "latex": "i",
+      "category": "variable"
+    },
+    {
+      "symbol": "k",
+      "latex": "k",
+      "category": "variable"
+    },
+    {
+      "symbol": "m",
+      "latex": "m",
+      "category": "variable"
+    },
+    {
+      "symbol": "t",
+      "latex": "t",
+      "category": "variable"
+    },
+    {
+      "symbol": "u",
+      "latex": "u",
+      "category": "variable"
+    },
+    {
+      "symbol": "v",
+      "latex": "v",
+      "category": "variable"
+    },
+    {
       "symbol": "x",
       "latex": "x",
       "category": "variable"
@@ -87,6 +152,16 @@
     {
       "symbol": "-",
       "latex": "-",
+      "category": "operator"
+    },
+    {
+      "symbol": "±",
+      "latex": "\\pm",
+      "category": "operator"
+    },
+    {
+      "symbol": "×",
+      "latex": "\\times",
       "category": "operator"
     },
     {
@@ -200,14 +275,59 @@
       "category": "greek"
     },
     {
+      "symbol": "β",
+      "latex": "\\beta",
+      "category": "greek"
+    },
+    {
+      "symbol": "γ",
+      "latex": "\\gamma",
+      "category": "greek"
+    },
+    {
       "symbol": "θ",
       "latex": "\\theta",
+      "category": "greek"
+    },
+    {
+      "symbol": "λ",
+      "latex": "\\lambda",
+      "category": "greek"
+    },
+    {
+      "symbol": "μ",
+      "latex": "\\mu",
+      "category": "greek"
+    },
+    {
+      "symbol": "σ",
+      "latex": "\\sigma",
+      "category": "greek"
+    },
+    {
+      "symbol": "φ",
+      "latex": "\\phi",
+      "category": "greek"
+    },
+    {
+      "symbol": "ψ",
+      "latex": "\\psi",
+      "category": "greek"
+    },
+    {
+      "symbol": "ω",
+      "latex": "\\omega",
       "category": "greek"
     },
     {
       "symbol": "Δ",
       "latex": "\\Delta",
       "category": "greek"
+    },
+    {
+      "symbol": "ħ",
+      "latex": "\\hbar",
+      "category": "quantum"
     }
   ]
 }
