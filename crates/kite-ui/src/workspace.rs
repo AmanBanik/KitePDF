@@ -40,8 +40,22 @@ pub enum PaneId {
     Secondary,
 }
 
+/// Secret string wrapper that scrubs memory on drop and redacts [`std::fmt::Debug`] output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedSecret(pub zeroize::Zeroizing<String>);
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Per-tab document view state and metadata.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-tab rendering, dirty, and encryption state flags"
+)]
 pub struct TabDocument {
     /// Session-unique tab identifier.
     pub tab_id: TabId,
@@ -59,6 +73,8 @@ pub struct TabDocument {
     pub outline: Vec<OutlineNode>,
     /// Currently focused zero-based page index.
     pub current_page: PageIndex,
+    /// Horizontal scroll offset in device-independent pixels.
+    pub scroll_x_px: f32,
     /// Vertical scroll offset in device-independent pixels.
     pub scroll_y_px: f32,
     /// Active zoom policy (`CustomPct`, `FitWidth`, or `FitPage`).
@@ -83,6 +99,14 @@ pub struct TabDocument {
     pub source_bytes: Option<Vec<u8>>,
     /// Whether the document has unsaved edits or annotations.
     pub dirty: bool,
+    /// Whether the document was originally opened from an encrypted PDF.
+    pub was_encrypted: bool,
+    /// Passcode used to unlock an encrypted PDF, preserved for re-encryption on save.
+    pub unlocked_passcode: Option<RedactedSecret>,
+    /// Passcode protection mode active when the encrypted PDF was unlocked.
+    pub unlocked_encrypt_mode: Option<kite_crypto::ProtectionMode>,
+    /// Usage permissions preserved from the unlocked encrypted PDF.
+    pub unlocked_permissions: Option<kite_crypto::PdfPermissions>,
 }
 
 /// Split-pane layout state for side-by-side or stacked comparison.
@@ -336,6 +360,7 @@ impl WorkspaceState {
             pages,
             outline,
             current_page: 0,
+            scroll_x_px: 0.0,
             scroll_y_px: 0.0,
             zoom: ZoomMode::default(),
             effective_zoom_pct: 100,
@@ -348,6 +373,10 @@ impl WorkspaceState {
             undo_redo: UndoRedoStack::new(),
             source_bytes: None,
             dirty: false,
+            was_encrypted: false,
+            unlocked_passcode: None,
+            unlocked_encrypt_mode: None,
+            unlocked_permissions: None,
         };
 
         self.tabs.push(tab);
@@ -446,6 +475,25 @@ impl WorkspaceState {
     pub fn active_tab_doc_mut(&mut self) -> Option<&mut TabDocument> {
         let active_id = self.active_tab?;
         self.tabs.iter_mut().find(|t| t.tab_id == active_id)
+    }
+
+    /// Returns the active tab if it has unsaved changes, or the first dirty open tab.
+    pub fn active_or_any_dirty_tab(&self) -> Option<&TabDocument> {
+        if let Some(active) = self.active_tab_doc() {
+            if active.dirty {
+                return Some(active);
+            }
+        }
+        self.tabs.iter().find(|t| t.dirty)
+    }
+
+    /// Returns `(tab_id, title)` pairs for all open tabs that have unsaved changes.
+    pub fn dirty_tabs(&self) -> Vec<(TabId, String)> {
+        self.tabs
+            .iter()
+            .filter(|t| t.dirty)
+            .map(|t| (t.tab_id, t.title.clone()))
+            .collect()
     }
 
     /// Returns a reference to the tab assigned to `pane`, if any.
@@ -1054,5 +1102,73 @@ mod tests {
         assert_eq!(legacy, AccentPreset::DeepOcean);
         let legacy_teal: AccentPreset = serde_json::from_str("\"Teal\"").expect("legacy alias");
         assert_eq!(legacy_teal, AccentPreset::NeonCitrus);
+    }
+
+    #[test]
+    fn redacted_secret_and_tab_encryption_defaults() {
+        let secret = RedactedSecret(zeroize::Zeroizing::new(String::from("9xK2m4")));
+        let debug_str = format!("{secret:?}");
+        assert_eq!(debug_str, "[REDACTED]", "debug must redact secret");
+        assert!(
+            !debug_str.contains("9xK2m4"),
+            "debug must never leak secret characters"
+        );
+
+        let mut ws = WorkspaceState::new();
+        let t1 = ws.open_tab(
+            1,
+            Some(PathBuf::from("/docs/locked.pdf")),
+            &sample_meta(Some("Locked"), 1),
+            vec![sample_page(595.0, 842.0)],
+            Vec::new(),
+        );
+        let tab = ws.active_tab_doc().expect("active tab");
+        assert_eq!(tab.tab_id, t1);
+        assert!(tab.scroll_x_px.abs() < f32::EPSILON, "scroll_x defaults 0");
+        assert!(!tab.was_encrypted, "was_encrypted defaults false");
+        assert!(tab.unlocked_passcode.is_none());
+        assert!(tab.unlocked_encrypt_mode.is_none());
+        assert!(tab.unlocked_permissions.is_none());
+    }
+
+    #[test]
+    fn dirty_tab_helpers_prioritize_active_then_any() {
+        let mut ws = WorkspaceState::new();
+        let t1 = ws.open_tab(
+            1,
+            None,
+            &sample_meta(Some("First"), 1),
+            vec![sample_page(595.0, 842.0)],
+            Vec::new(),
+        );
+        let t2 = ws.open_tab(
+            2,
+            None,
+            &sample_meta(Some("Second"), 1),
+            vec![sample_page(595.0, 842.0)],
+            Vec::new(),
+        );
+
+        assert!(ws.active_or_any_dirty_tab().is_none(), "clean workspace");
+        assert!(ws.dirty_tabs().is_empty(), "no dirty tabs initially");
+
+        ws.tabs[0].dirty = true;
+        assert_eq!(
+            ws.active_or_any_dirty_tab().map(|t| t.tab_id),
+            Some(t1),
+            "falls back to non-active dirty tab"
+        );
+
+        ws.tabs[1].dirty = true;
+        assert!(ws.select_tab(t2));
+        assert_eq!(
+            ws.active_or_any_dirty_tab().map(|t| t.tab_id),
+            Some(t2),
+            "prefers active dirty tab"
+        );
+        assert_eq!(
+            ws.dirty_tabs(),
+            vec![(t1, String::from("First")), (t2, String::from("Second"))]
+        );
     }
 }

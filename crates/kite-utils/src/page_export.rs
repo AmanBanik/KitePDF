@@ -17,6 +17,9 @@ const MIN_EXPORT_DPI: u16 = 72;
 const MAX_EXPORT_DPI: u16 = 600;
 const DPI_AT_MAX_ZOOM: f64 = 432.0;
 
+/// Maximum RGBA8 pixel buffer size (`256 MiB`, or `64M` pixels) permitted per exported page or image.
+pub const MAX_EXPORT_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
 /// Target raster image format for [`export_pages_as_images`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +55,8 @@ pub struct ExportPagesOptions {
 /// # Errors
 /// Returns [`UtilsError::UnsupportedDpi`] if `dpi` is outside `72..=600`;
 /// [`UtilsError::Engine`] if `doc_id` is unknown, `page_index` is out of bounds, or tile
-/// rasterization fails; or [`UtilsError::ImageEncode`] if pixel buffer sizing or scaling fails.
+/// rasterization fails; or [`UtilsError::ImageEncode`] if pixel buffer sizing exceeds
+/// [`MAX_EXPORT_RGBA_BYTES`] or scaling fails.
 pub fn render_page_at_dpi_rgba(
     engine: &PdfEngine,
     doc_id: DocId,
@@ -67,14 +71,65 @@ pub fn render_page_at_dpi_rgba(
     let clamped_zoom = raw_zoom.clamp(u32::from(MIN_ZOOM_PCT), u32::from(MAX_ZOOM_PCT));
     let zoom_pct = u16::try_from(clamped_zoom).unwrap_or(MAX_ZOOM_PCT);
 
-    let tile_00 = fetch_tile(engine, doc_id, page_index, 0, 0, zoom_pct)?;
-    let mut boundary_tiles: Vec<(u16, u16, TileBitmap)> = Vec::new();
+    let grid = probe_page_grid(engine, doc_id, page_index, zoom_pct, dpi)?;
+    let total_bytes = validate_export_rgba_bytes(grid.page_w, grid.page_h)?;
+    let upscale_dims = if u32::from(dpi) > 432 {
+        let scale = f64::from(dpi) / DPI_AT_MAX_ZOOM;
+        let target_w = scale_u32_clamped(grid.page_w, scale)?;
+        let target_h = scale_u32_clamped(grid.page_h, scale)?;
+        let _ = validate_export_rgba_bytes(target_w, target_h)?;
+        Some((target_w, target_h))
+    } else {
+        None
+    };
 
-    // Probe top row (ty = 0) to discover exact page pixel width and tile column count.
+    let mut rgba = vec![0_u8; total_bytes];
+    for (tx, ty, tile) in grid.boundary_tiles {
+        blit_tile(&mut rgba, grid.page_w, tx, ty, &tile)?;
+    }
+
+    for ty in 1..grid.rows {
+        for tx in 1..grid.cols {
+            let tile = fetch_tile(engine, doc_id, page_index, tx, ty, zoom_pct)?;
+            blit_tile(&mut rgba, grid.page_w, tx, ty, &tile)?;
+        }
+    }
+
+    if let Some((target_w, target_h)) = upscale_dims {
+        let _ = validate_export_rgba_bytes(target_w, target_h)?;
+        let src_img = RgbaImage::from_raw(grid.page_w, grid.page_h, rgba).ok_or_else(|| {
+            UtilsError::ImageEncode(String::from("failed to wrap rendered RGBA buffer"))
+        })?;
+        let resized = image::imageops::resize(&src_img, target_w, target_h, FilterType::Lanczos3);
+        return Ok((target_w, target_h, resized.into_raw()));
+    }
+
+    Ok((grid.page_w, grid.page_h, rgba))
+}
+
+struct ProbedPageGrid {
+    page_w: u32,
+    page_h: u32,
+    cols: u16,
+    rows: u16,
+    boundary_tiles: Vec<(u16, u16, TileBitmap)>,
+}
+
+fn probe_page_grid(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    page_index: PageIndex,
+    zoom_pct: u16,
+    dpi: u16,
+) -> Result<ProbedPageGrid, UtilsError> {
+    let tile_00 = fetch_tile(engine, doc_id, page_index, 0, 0, zoom_pct)?;
     let mut page_w = tile_00.width();
-    let mut cols: u16 = 1;
     let first_h = tile_00.height();
-    let mut prev_full_w = tile_00.width() == TILE_SIZE_PX;
+    validate_probed_dimensions(page_w, first_h, dpi)?;
+
+    let mut boundary_tiles: Vec<(u16, u16, TileBitmap)> = Vec::new();
+    let mut cols: u16 = 1;
+    let mut prev_full_w = page_w == TILE_SIZE_PX;
     boundary_tiles.push((0, 0, tile_00));
 
     while prev_full_w {
@@ -88,20 +143,18 @@ pub fn render_page_at_dpi_rgba(
                     .ok_or_else(|| {
                         UtilsError::ImageEncode(String::from("page width overflowed u32"))
                     })?;
+                validate_probed_dimensions(page_w, first_h, dpi)?;
                 cols = cols.checked_add(1).ok_or_else(|| {
                     UtilsError::ImageEncode(String::from("tile column count overflowed u16"))
                 })?;
                 prev_full_w = w == TILE_SIZE_PX;
                 boundary_tiles.push((tx, 0, tile));
             }
-            Err(UtilsError::Engine(EngineError::InvalidBitmapDimensions { .. })) => {
-                break;
-            }
+            Err(UtilsError::Engine(EngineError::InvalidBitmapDimensions { .. })) => break,
             Err(err) => return Err(err),
         }
     }
 
-    // Probe left column (tx = 0, ty >= 1) to discover exact page pixel height and tile row count.
     let mut page_h = first_h;
     let mut rows: u16 = 1;
     let mut prev_full_h = first_h == TILE_SIZE_PX;
@@ -117,49 +170,63 @@ pub fn render_page_at_dpi_rgba(
                     .ok_or_else(|| {
                         UtilsError::ImageEncode(String::from("page height overflowed u32"))
                     })?;
+                validate_probed_dimensions(page_w, page_h, dpi)?;
                 rows = rows.checked_add(1).ok_or_else(|| {
                     UtilsError::ImageEncode(String::from("tile row count overflowed u16"))
                 })?;
                 prev_full_h = h == TILE_SIZE_PX;
                 boundary_tiles.push((0, ty, tile));
             }
-            Err(UtilsError::Engine(EngineError::InvalidBitmapDimensions { .. })) => {
-                break;
-            }
+            Err(UtilsError::Engine(EngineError::InvalidBitmapDimensions { .. })) => break,
             Err(err) => return Err(err),
         }
     }
 
-    let total_bytes = usize::try_from(page_w)
+    Ok(ProbedPageGrid {
+        page_w,
+        page_h,
+        cols,
+        rows,
+        boundary_tiles,
+    })
+}
+
+pub(crate) fn validate_export_rgba_bytes(
+    width_px: u32,
+    height_px: u32,
+) -> Result<usize, UtilsError> {
+    let total_bytes = usize::try_from(width_px)
         .ok()
-        .and_then(|w| usize::try_from(page_h).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|w| {
+            usize::try_from(height_px)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
         .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| UtilsError::ImageEncode(String::from("page RGBA buffer size overflow")))?;
+        .ok_or_else(|| {
+            UtilsError::ImageEncode(format!(
+                "export image dimensions {width_px}x{height_px} overflow RGBA buffer size"
+            ))
+        })?;
 
-    let mut rgba = vec![0_u8; total_bytes];
-    for (tx, ty, tile) in boundary_tiles {
-        blit_tile(&mut rgba, page_w, tx, ty, &tile)?;
+    if total_bytes > MAX_EXPORT_RGBA_BYTES {
+        return Err(UtilsError::ImageEncode(format!(
+            "export image {width_px}x{height_px} ({total_bytes} bytes) exceeds {MAX_EXPORT_RGBA_BYTES}-byte RGBA limit"
+        )));
     }
 
-    for ty in 1..rows {
-        for tx in 1..cols {
-            let tile = fetch_tile(engine, doc_id, page_index, tx, ty, zoom_pct)?;
-            blit_tile(&mut rgba, page_w, tx, ty, &tile)?;
-        }
-    }
+    Ok(total_bytes)
+}
 
+fn validate_probed_dimensions(width_px: u32, height_px: u32, dpi: u16) -> Result<(), UtilsError> {
+    let _ = validate_export_rgba_bytes(width_px, height_px)?;
     if u32::from(dpi) > 432 {
         let scale = f64::from(dpi) / DPI_AT_MAX_ZOOM;
-        let target_w = scale_u32_clamped(page_w, scale)?;
-        let target_h = scale_u32_clamped(page_h, scale)?;
-        let src_img = RgbaImage::from_raw(page_w, page_h, rgba).ok_or_else(|| {
-            UtilsError::ImageEncode(String::from("failed to wrap rendered RGBA buffer"))
-        })?;
-        let resized = image::imageops::resize(&src_img, target_w, target_h, FilterType::Lanczos3);
-        return Ok((target_w, target_h, resized.into_raw()));
+        let target_w = scale_u32_clamped(width_px, scale)?;
+        let target_h = scale_u32_clamped(height_px, scale)?;
+        let _ = validate_export_rgba_bytes(target_w, target_h)?;
     }
-
-    Ok((page_w, page_h, rgba))
+    Ok(())
 }
 
 /// Exports the requested PDF pages one at a time as `PNG`, `WebP`, or `JPEG` files into `out_dir`.
@@ -206,6 +273,7 @@ pub fn export_pages_as_images(
 }
 
 pub(crate) fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, UtilsError> {
+    let _ = validate_export_rgba_bytes(width, height)?;
     let mut out = Vec::new();
     image::codecs::png::PngEncoder::new(&mut out)
         .write_image(rgba, width, height, ExtendedColorType::Rgba8)
@@ -220,6 +288,7 @@ fn encode_rgba_buffer(
     format: ExportImageFormat,
     jpeg_quality: u8,
 ) -> Result<Vec<u8>, UtilsError> {
+    let _ = validate_export_rgba_bytes(width, height)?;
     match format {
         ExportImageFormat::Png => encode_png_rgba(rgba, width, height),
         ExportImageFormat::Webp => {
@@ -502,5 +571,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&out_dir);
         let _ = engine.close_document(doc_id);
+    }
+
+    #[test]
+    fn validate_export_rgba_bytes_enforces_256_mib_cap() {
+        assert_eq!(
+            validate_export_rgba_bytes(8_192, 8_192).expect("exact 256 MiB fits"),
+            MAX_EXPORT_RGBA_BYTES
+        );
+        assert!(matches!(
+            validate_export_rgba_bytes(8_192, 8_193),
+            Err(UtilsError::ImageEncode(_))
+        ));
+        assert!(matches!(
+            validate_export_rgba_bytes(u32::MAX, 2),
+            Err(UtilsError::ImageEncode(_))
+        ));
     }
 }

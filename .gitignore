@@ -20,6 +20,7 @@ __pycache__/
 *.ckpt
 *.safetensors
 *.onnx
+!assets/models/stroke_math_snap.onnx
 !assets/models/README.md
 
 # OS, IDE, Secrets & Local Agent Harness

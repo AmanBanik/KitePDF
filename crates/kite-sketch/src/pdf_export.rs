@@ -174,9 +174,7 @@ pub fn save_annotations_to_pdf_document(
 
     // Strip all prior `/KiteMeta` annotations across every page so deleted
     // annotations do not linger and repeated saves never duplicate elements.
-    for &page_id in pages.values() {
-        strip_kite_annotations_from_page(pdf_doc, page_id);
-    }
+    strip_kite_annotations_on_pages(pdf_doc, pages.values().copied());
 
     // Embed at most one shared Type0/CIDFontType2 subtree per SketchFontFamily across all elements.
     let shared_fonts = collect_shared_fonts_for_document(pdf_doc, doc_annotations)?;
@@ -199,6 +197,43 @@ pub fn save_annotations_to_pdf_document(
     }
 
     Ok(())
+}
+
+/// Strips all `/KiteMeta`-owned annotations across every page of `pdf_bytes`,
+/// leaving third-party PDF annotations (`/Link`, `/Text`, `/Highlight`,
+/// `/Widget`, etc.) completely intact and serializing clean PDF bytes for
+/// `PDFium` rendering without ghost `/AP` pixels underneath `SketchOverlay`.
+///
+/// # Errors
+/// Returns:
+/// - [`SketchError::PdfParse`] if `pdf_bytes` cannot be parsed as a valid PDF.
+/// - [`SketchError::PdfSerialize`] if writing the cleaned PDF fails.
+pub fn strip_kite_annotations_from_pdf_bytes(pdf_bytes: &[u8]) -> Result<Vec<u8>, SketchError> {
+    let mut pdf_doc =
+        Document::load_mem(pdf_bytes).map_err(|err| SketchError::PdfParse(err.to_string()))?;
+    strip_kite_annotations(&mut pdf_doc);
+
+    let mut out = Vec::new();
+    pdf_doc
+        .save_to(&mut out)
+        .map_err(|err| SketchError::PdfSerialize(err.to_string()))?;
+    Ok(out)
+}
+
+/// Strips all `/KiteMeta`-owned annotations across every page of `pdf_doc`,
+/// leaving unrelated third-party annotations intact.
+pub fn strip_kite_annotations(pdf_doc: &mut Document) {
+    let page_ids: Vec<ObjectId> = pdf_doc.get_pages().into_values().collect();
+    strip_kite_annotations_on_pages(pdf_doc, page_ids);
+}
+
+fn strip_kite_annotations_on_pages(
+    pdf_doc: &mut Document,
+    page_ids: impl IntoIterator<Item = ObjectId>,
+) {
+    for page_id in page_ids {
+        strip_kite_annotations_from_page(pdf_doc, page_id);
+    }
 }
 
 /// Reads a PDF from `input_path`, embeds `doc_annotations`, and writes the result
@@ -313,6 +348,9 @@ fn build_and_insert_annotation(
     );
 
     populate_subtype_fields(&mut annot, element, page_box);
+
+    let nm = format!("KitePDF-{}-{}", element.page_index, element.id);
+    annot.set("NM", Object::string_literal(nm));
 
     let meta_json = serde_json::to_vec(element).map_err(|err| {
         SketchError::PdfSerialize(format!("failed to serialize /KiteMeta: {err}"))
@@ -1585,6 +1623,12 @@ mod tests {
                 dict.has(KITE_META_KEY),
                 "exported annotation must carry /KiteMeta"
             );
+            assert!(
+                dict.get(b"NM")
+                    .and_then(Object::as_str)
+                    .is_ok_and(|nm| nm.starts_with(b"KitePDF-0-")),
+                "exported annotation on page 0 must carry /NM starting with KitePDF-0-"
+            );
 
             let ap_stream_id = dict
                 .get_deref(b"AP", pdf_doc)
@@ -2186,6 +2230,318 @@ mod tests {
         assert_eq!(
             type0_count, 1,
             "8 FreeText elements in same family must share 1 Type0 font subtree"
+        );
+    }
+
+    #[test]
+    fn exported_annotations_emit_nm_and_import_accepts_legacy_kitemeta_without_nm() {
+        let base_pdf =
+            create_blank_pdf_bytes(&[[0.0, 0.0, 595.0, 842.0], [0.0, 0.0, 595.0, 842.0]], None);
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 11,
+            page_index: 0,
+            seed: 501,
+            kind: SketchKind::Line {
+                start: Point2D { x: 24.0, y: 36.0 },
+                end: Point2D { x: 180.0, y: 90.0 },
+                arrow: ArrowHeadStyle::Single,
+            },
+            style: SketchStyle::default(),
+        });
+        doc.add_element(SketchElement {
+            id: 42,
+            page_index: 1,
+            seed: 502,
+            kind: SketchKind::Rectangle {
+                bounds: PageRectPt {
+                    left: 50.0,
+                    top: 60.0,
+                    right: 170.0,
+                    bottom: 140.0,
+                },
+                corner_radius_pt: 6.0,
+            },
+            style: SketchStyle::default(),
+        });
+
+        let saved_res = save_annotations_to_pdf_bytes(&base_pdf, &doc);
+        assert!(
+            saved_res.is_ok(),
+            "save must succeed: {:?}",
+            saved_res.err()
+        );
+        let Ok(saved_bytes) = saved_res else {
+            return;
+        };
+
+        let mut pdf_doc = match Document::load_mem(&saved_bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => panic!("saved PDF must reload: {err}"),
+        };
+        let pages = pdf_doc.get_pages();
+
+        let p0_annots = pdf_doc.get_page_annotations(pages[&1]).unwrap_or_default();
+        assert_eq!(p0_annots.len(), 1, "page 0 should have 1 annotation");
+        assert_eq!(
+            p0_annots[0].get(b"NM").and_then(Object::as_str).ok(),
+            Some(b"KitePDF-0-11".as_slice()),
+            "page 0 annotation must carry /NM KitePDF-0-11"
+        );
+        assert!(
+            p0_annots[0].has(KITE_META_KEY),
+            "page 0 annotation must carry /KiteMeta"
+        );
+
+        let p1_annots = pdf_doc.get_page_annotations(pages[&2]).unwrap_or_default();
+        assert_eq!(p1_annots.len(), 1, "page 1 should have 1 annotation");
+        assert_eq!(
+            p1_annots[0].get(b"NM").and_then(Object::as_str).ok(),
+            Some(b"KitePDF-1-42".as_slice()),
+            "page 1 annotation must carry /NM KitePDF-1-42"
+        );
+        assert!(
+            p1_annots[0].has(KITE_META_KEY),
+            "page 1 annotation must carry /KiteMeta"
+        );
+
+        strip_nm_from_all_annotations(&mut pdf_doc);
+
+        let mut legacy_bytes = Vec::new();
+        assert!(
+            pdf_doc.save_to(&mut legacy_bytes).is_ok(),
+            "legacy PDF without /NM must serialize"
+        );
+
+        let imported_legacy = import_annotations_from_pdf_bytes(&legacy_bytes);
+        assert_eq!(
+            imported_legacy.ok(),
+            Some(doc),
+            "/KiteMeta import must remain backward-compatible when /NM is absent"
+        );
+
+        // Stripping also works solely on /KiteMeta ownership even when /NM is absent.
+        let stripped_res = strip_kite_annotations_from_pdf_bytes(&legacy_bytes);
+        assert!(
+            stripped_res.is_ok(),
+            "stripping legacy PDF without /NM must succeed: {:?}",
+            stripped_res.err()
+        );
+        if let Ok(stripped_bytes) = stripped_res {
+            let after_strip = import_annotations_from_pdf_bytes(&stripped_bytes);
+            assert_eq!(
+                after_strip.ok(),
+                Some(SketchDocument::new()),
+                "stripped legacy PDF must contain zero /KiteMeta annotations"
+            );
+        }
+    }
+
+    fn strip_nm_from_all_annotations(pdf_doc: &mut Document) {
+        let page_ids: Vec<ObjectId> = pdf_doc.get_pages().into_values().collect();
+        for page_id in page_ids {
+            let annot_ids: Vec<ObjectId> = pdf_doc
+                .get_dictionary(page_id)
+                .and_then(|p| p.get(b"Annots"))
+                .and_then(Object::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|obj| obj.as_reference().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for annot_id in annot_ids {
+                if let Ok(dict) = pdf_doc.get_dictionary_mut(annot_id) {
+                    dict.remove(b"NM");
+                }
+            }
+        }
+    }
+
+    fn build_multipage_pdf_with_third_party_annots() -> Vec<u8> {
+        let base_pdf = create_blank_pdf_bytes(
+            &[
+                [0.0, 0.0, 595.0, 842.0],
+                [0.0, 0.0, 595.0, 842.0],
+                [0.0, 0.0, 595.0, 842.0],
+            ],
+            None,
+        );
+        let mut pdf_doc = match Document::load_mem(&base_pdf) {
+            Ok(doc) => doc,
+            Err(err) => panic!("base PDF must load: {err}"),
+        };
+        let pages = pdf_doc.get_pages();
+
+        let p0_link = pdf_doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "NM" => Object::string_literal("External-Link-0"),
+            "Rect" => Object::Array(vec![10.into(), 10.into(), 90.into(), 30.into()]),
+            "Contents" => Object::string_literal("TOC Link"),
+        });
+        let p0_highlight = pdf_doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Highlight",
+            "Rect" => Object::Array(vec![100.into(), 500.into(), 260.into(), 520.into()]),
+            "Contents" => Object::string_literal("Reader Highlight"),
+        });
+        if let Ok(p0) = pdf_doc.get_dictionary_mut(pages[&1]) {
+            p0.set(
+                "Annots",
+                Object::Array(vec![
+                    Object::Reference(p0_link),
+                    Object::Reference(p0_highlight),
+                ]),
+            );
+        }
+
+        let p1_text = pdf_doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "NM" => Object::string_literal("External-Note-1"),
+            "Rect" => Object::Array(vec![40.into(), 600.into(), 64.into(), 624.into()]),
+            "Contents" => Object::string_literal("Sticky Note"),
+        });
+        if let Ok(p1) = pdf_doc.get_dictionary_mut(pages[&2]) {
+            p1.set("Annots", Object::Array(vec![Object::Reference(p1_text)]));
+        }
+
+        let p2_widget = pdf_doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Rect" => Object::Array(vec![80.into(), 700.into(), 220.into(), 724.into()]),
+            "T" => Object::string_literal("SignatureField"),
+        });
+        if let Ok(p2) = pdf_doc.get_dictionary_mut(pages[&3]) {
+            p2.set("Annots", Object::Array(vec![Object::Reference(p2_widget)]));
+        }
+
+        let mut with_third_party = Vec::new();
+        assert!(
+            pdf_doc.save_to(&mut with_third_party).is_ok(),
+            "PDF with third-party annotations must serialize"
+        );
+        with_third_party
+    }
+
+    fn verify_preserved_third_party_annotations(stripped_bytes: &[u8]) {
+        let reloaded = match Document::load_mem(stripped_bytes) {
+            Ok(doc) => doc,
+            Err(err) => panic!("stripped PDF must reload: {err}"),
+        };
+        let r_pages = reloaded.get_pages();
+
+        let r_p0 = reloaded
+            .get_page_annotations(r_pages[&1])
+            .unwrap_or_default();
+        assert_eq!(
+            r_p0.len(),
+            2,
+            "page 0 must preserve both third-party annots"
+        );
+        assert_eq!(
+            r_p0[0].get(b"Subtype").and_then(Object::as_name).ok(),
+            Some(b"Link".as_slice()),
+            "page 0 first annotation must remain /Link"
+        );
+        assert_eq!(
+            r_p0[0].get(b"NM").and_then(Object::as_str).ok(),
+            Some(b"External-Link-0".as_slice()),
+            "page 0 /Link /NM must remain intact"
+        );
+        assert_eq!(
+            r_p0[1].get(b"Subtype").and_then(Object::as_name).ok(),
+            Some(b"Highlight".as_slice()),
+            "page 0 second annotation must remain /Highlight"
+        );
+
+        let r_p1 = reloaded
+            .get_page_annotations(r_pages[&2])
+            .unwrap_or_default();
+        assert_eq!(r_p1.len(), 1, "page 1 must preserve third-party /Text");
+        assert_eq!(
+            r_p1[0].get(b"Subtype").and_then(Object::as_name).ok(),
+            Some(b"Text".as_slice()),
+            "page 1 annotation must remain /Text"
+        );
+        assert_eq!(
+            r_p1[0].get(b"NM").and_then(Object::as_str).ok(),
+            Some(b"External-Note-1".as_slice()),
+            "page 1 /Text /NM must remain intact"
+        );
+
+        let r_p2 = reloaded
+            .get_page_annotations(r_pages[&3])
+            .unwrap_or_default();
+        assert_eq!(r_p2.len(), 1, "page 2 must preserve third-party /Widget");
+        assert_eq!(
+            r_p2[0].get(b"Subtype").and_then(Object::as_name).ok(),
+            Some(b"Widget".as_slice()),
+            "page 2 annotation must remain /Widget"
+        );
+    }
+
+    #[test]
+    fn strip_kite_annotations_from_pdf_bytes_preserves_third_party_annotations_across_pages() {
+        let with_third_party = build_multipage_pdf_with_third_party_annots();
+
+        let mut sketch = all_sample_elements();
+        // Move an element to page 2 and delete one on page 0.
+        sketch.elements.retain(|el| el.id != 2);
+        sketch.add_element(SketchElement {
+            id: 88,
+            page_index: 2,
+            seed: 808,
+            kind: SketchKind::FreeText {
+                bounds: PageRectPt {
+                    left: 60.0,
+                    top: 90.0,
+                    right: 260.0,
+                    bottom: 150.0,
+                },
+                text: String::from("Moved note on page 3"),
+                font: SketchFontFamily::Roboto,
+                font_size_pt: 14.0,
+            },
+            style: SketchStyle::default(),
+        });
+
+        let annotated_res = save_annotations_to_pdf_bytes(&with_third_party, &sketch);
+        assert!(
+            annotated_res.is_ok(),
+            "saving sketch annotations onto PDF with third-party annots must succeed: {:?}",
+            annotated_res.err()
+        );
+        let Ok(annotated_bytes) = annotated_res else {
+            return;
+        };
+
+        let stripped_res = strip_kite_annotations_from_pdf_bytes(&annotated_bytes);
+        assert!(
+            stripped_res.is_ok(),
+            "strip_kite_annotations_from_pdf_bytes must succeed: {:?}",
+            stripped_res.err()
+        );
+        let Ok(stripped_bytes) = stripped_res else {
+            return;
+        };
+
+        let reimported = import_annotations_from_pdf_bytes(&stripped_bytes);
+        assert_eq!(
+            reimported.ok(),
+            Some(SketchDocument::new()),
+            "stripped PDF must contain zero /KiteMeta annotations"
+        );
+
+        verify_preserved_third_party_annotations(&stripped_bytes);
+
+        assert!(
+            matches!(
+                strip_kite_annotations_from_pdf_bytes(b"not a pdf"),
+                Err(SketchError::PdfParse(_))
+            ),
+            "invalid PDF bytes must return SketchError::PdfParse"
         );
     }
 }

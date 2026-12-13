@@ -1,9 +1,10 @@
 //! OS print-spool bridge for PDF documents on Linux (`lp`/`lpr`) and Windows.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
@@ -83,7 +84,8 @@ pub fn validate_print_request(req: &PrintRequest) -> Result<(), PrintError> {
 /// Builds CUPS `lp` CLI arguments for a validated [`PrintRequest`] and `target_path`.
 ///
 /// Uses `-n <copies>`, `-P <start>-<end>` when `page_range` is set, `-o fit-to-page` when
-/// `scale_to_fit` is enabled, and appends `target_path`.
+/// `scale_to_fit` is enabled, and appends `"--"` followed by `target_path` so dash-prefixed
+/// filenames cannot be parsed as options.
 ///
 /// # Errors
 /// Returns any validation error from [`validate_print_request`].
@@ -102,6 +104,7 @@ pub fn build_linux_lp_args(
         args.push("-o".to_owned());
         args.push("fit-to-page".to_owned());
     }
+    args.push("--".to_owned());
     args.push(target_path.to_string_lossy().into_owned());
     Ok(args)
 }
@@ -136,11 +139,45 @@ struct TempPrintFile(PathBuf);
 
 impl TempPrintFile {
     fn create(bytes: &[u8]) -> io::Result<Self> {
-        let seq = TEMP_PRINT_SEQ.fetch_add(1, Ordering::Relaxed);
+        const MAX_TEMP_ATTEMPTS: usize = 16;
+
+        let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("kitepdf_print_{pid}_{seq}.pdf"));
-        fs::write(&path, bytes)?;
-        Ok(Self(path))
+
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let seq = TEMP_PRINT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = dir.join(format!("kitepdf_print_{pid}_{seq}_{nanos}.pdf"));
+
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    let write_res = file.write_all(bytes).and_then(|()| file.flush());
+                    drop(file);
+                    if let Err(err) = write_res {
+                        let _ = fs::remove_file(&path);
+                        return Err(err);
+                    }
+                    return Ok(Self(path));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "unable to create unique temporary print file after 16 attempts",
+        ))
     }
 
     fn path(&self) -> &Path {
@@ -200,19 +237,35 @@ fn build_linux_lpr_args(req: &PrintRequest, target_path: &Path) -> Vec<String> {
         args.push("-o".to_owned());
         args.push("fit-to-page".to_owned());
     }
+    args.push("--".to_owned());
     args.push(target_path.to_string_lossy().into_owned());
     args
+}
+
+#[cfg(target_os = "windows")]
+fn windows_powershell_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|val| !val.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
 }
 
 #[cfg(target_os = "windows")]
 fn spool_to_os(_req: &PrintRequest, target_path: &Path) -> Result<(), PrintError> {
     use std::process::Command;
 
-    let escaped = target_path.to_string_lossy().replace('\'', "''");
-    let script = format!("Start-Process -FilePath '{escaped}' -Verb Print -Wait");
-
-    match Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let powershell = windows_powershell_path();
+    match Command::new(&powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Process -LiteralPath $env:KITEPDF_PRINT_PATH -Verb Print -Wait",
+        ])
+        .env("KITEPDF_PRINT_PATH", target_path)
         .output()
     {
         Ok(output) if output.status.success() => Ok(()),
@@ -222,21 +275,13 @@ fn spool_to_os(_req: &PrintRequest, target_path: &Path) -> Result<(), PrintError
                 "Windows print verb failed: {stderr}"
             )))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let path_str = target_path.to_string_lossy().into_owned();
-            let cmd_out = Command::new("cmd")
-                .args(["/C", "start", "", "/MIN", &path_str])
-                .output()?;
-            if cmd_out.status.success() {
-                Ok(())
-            } else {
-                let stderr = String::from_utf8_lossy(&cmd_out.stderr).trim().to_owned();
-                Err(PrintError::SpoolFailed(format!(
-                    "Windows cmd print fallback failed: {stderr}"
-                )))
-            }
-        }
-        Err(err) => Err(PrintError::Io(err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(PrintError::SpoolFailed(format!(
+            "Windows PowerShell not found at {}",
+            powershell.display()
+        ))),
+        Err(err) => Err(PrintError::SpoolFailed(format!(
+            "Windows PowerShell invocation failed: {err}"
+        ))),
     }
 }
 
@@ -295,7 +340,16 @@ mod tests {
         let args = build_linux_lp_args(&req, Path::new("/tmp/doc.pdf")).expect("valid args");
         assert_eq!(
             args,
-            vec!["-n", "3", "-P", "2-5", "-o", "fit-to-page", "/tmp/doc.pdf",]
+            vec![
+                "-n",
+                "3",
+                "-P",
+                "2-5",
+                "-o",
+                "fit-to-page",
+                "--",
+                "/tmp/doc.pdf",
+            ]
         );
 
         let minimal = PrintRequest {
@@ -307,7 +361,51 @@ mod tests {
             include_annotations: false,
         };
         let min_args =
-            build_linux_lp_args(&minimal, Path::new("/tmp/bytes.pdf")).expect("minimal args");
-        assert_eq!(min_args, vec!["-n", "1", "/tmp/bytes.pdf"]);
+            build_linux_lp_args(&minimal, Path::new("-dash-prefixed.pdf")).expect("minimal args");
+        assert_eq!(min_args, vec!["-n", "1", "--", "-dash-prefixed.pdf"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn builds_linux_lpr_arguments_with_end_of_options_marker() {
+        let req = valid_request();
+        let args = build_linux_lpr_args(&req, Path::new("-dash.pdf"));
+        assert_eq!(
+            args,
+            vec!["-#", "3", "-o", "fit-to-page", "--", "-dash.pdf"]
+        );
+
+        let minimal = PrintRequest {
+            path: Some(PathBuf::from("/tmp/plain.pdf")),
+            bytes: None,
+            page_range: None,
+            copies: 2,
+            scale_to_fit: false,
+            include_annotations: false,
+        };
+        assert_eq!(
+            build_linux_lpr_args(&minimal, Path::new("/tmp/plain.pdf")),
+            vec!["-#", "2", "--", "/tmp/plain.pdf"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_print_file_uses_private_mode_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let payload = b"%PDF-1.5\n%test\n";
+        let temp_path = {
+            let temp = TempPrintFile::create(payload).expect("create temp print file");
+            let path = temp.path().to_path_buf();
+            assert!(path.exists());
+
+            let meta = fs::metadata(&path).expect("stat temp print file");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&path).expect("read temp print file"), payload);
+            path
+        };
+
+        assert!(!temp_path.exists());
     }
 }

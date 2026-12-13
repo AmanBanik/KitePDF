@@ -4,7 +4,8 @@
 use kite_core_types::{PageRectPt, Point2D, RenderPreset, Rgba8, TileKey, TilePriority};
 use kite_pdf_engine::{PdfEngine, PdfEngineConfig};
 use kite_sketch::pdf_export::{
-    import_annotations_from_pdf_bytes, save_annotations_to_pdf_bytes, KITE_META_KEY,
+    import_annotations_from_pdf_bytes, save_annotations_to_pdf_bytes,
+    strip_kite_annotations_from_pdf_bytes, KITE_META_KEY,
 };
 use kite_sketch::{
     ArrowHeadStyle, FillStyle, InkSample, SketchDocument, SketchElement, SketchFontFamily,
@@ -768,4 +769,228 @@ fn multi_element_pastel_diagram_ap_roundtrip_and_pdfium_render() {
     );
 
     let _ = engine.close_document(doc_id);
+}
+
+fn attach_third_party_annotations_to_3page_pdf(base_pdf: &[u8]) -> Vec<u8> {
+    let mut pdf_doc = match Document::load_mem(base_pdf) {
+        Ok(doc) => doc,
+        Err(err) => panic!("synthetic 3-page PDF must load: {err}"),
+    };
+    let pages = pdf_doc.get_pages();
+
+    let p0_link = pdf_doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "NM" => Object::string_literal("ThirdParty-Link-0"),
+        "Rect" => Object::Array(vec![12.into(), 12.into(), 88.into(), 34.into()]),
+        "Contents" => Object::string_literal("External TOC Link"),
+    });
+    let p0_highlight = pdf_doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Highlight",
+        "Rect" => Object::Array(vec![40.into(), 420.into(), 220.into(), 440.into()]),
+        "C" => Object::Array(vec![1.0.into(), 1.0.into(), 0.0.into()]),
+        "Contents" => Object::string_literal("Existing Highlight"),
+    });
+    if let Ok(page0) = pdf_doc.get_dictionary_mut(pages[&1]) {
+        page0.set(
+            "Annots",
+            Object::Array(vec![
+                Object::Reference(p0_link),
+                Object::Reference(p0_highlight),
+            ]),
+        );
+    }
+
+    let p1_text = pdf_doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "NM" => Object::string_literal("ThirdParty-Text-1"),
+        "Rect" => Object::Array(vec![24.into(), 500.into(), 48.into(), 524.into()]),
+        "Contents" => Object::string_literal("Reviewer Comment"),
+    });
+    if let Ok(page1) = pdf_doc.get_dictionary_mut(pages[&2]) {
+        page1.set("Annots", Object::Array(vec![Object::Reference(p1_text)]));
+    }
+
+    let p2_widget = pdf_doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "Rect" => Object::Array(vec![36.into(), 600.into(), 196.into(), 624.into()]),
+        "T" => Object::string_literal("FormFieldA"),
+    });
+    if let Ok(page2) = pdf_doc.get_dictionary_mut(pages[&3]) {
+        page2.set("Annots", Object::Array(vec![Object::Reference(p2_widget)]));
+    }
+
+    let mut out = Vec::new();
+    assert!(
+        pdf_doc.save_to(&mut out).is_ok(),
+        "PDF with third-party annotations must serialize"
+    );
+    out
+}
+
+fn assert_kite_nm_and_meta_present(pdf_bytes: &[u8]) {
+    let annotated_doc = match Document::load_mem(pdf_bytes) {
+        Ok(doc) => doc,
+        Err(err) => panic!("annotated PDF must load: {err}"),
+    };
+    let ann_pages = annotated_doc.get_pages();
+    for page_num in 1_u32..=3_u32 {
+        let page_index = page_num - 1;
+        let annots = annotated_doc
+            .get_page_annotations(ann_pages[&page_num])
+            .unwrap_or_default();
+        for dict in annots {
+            if dict.has(KITE_META_KEY) {
+                let nm = dict.get(b"NM").and_then(Object::as_str).ok();
+                let expected_prefix = format!("KitePDF-{page_index}-");
+                assert!(
+                    nm.is_some_and(|val| val.starts_with(expected_prefix.as_bytes())),
+                    "Kite annotation on page {page_index} must carry /NM starting with {expected_prefix}, got {nm:?}"
+                );
+            }
+        }
+    }
+}
+
+fn assert_third_party_annots_intact(stripped_bytes: &[u8]) {
+    let stripped_doc = match Document::load_mem(stripped_bytes) {
+        Ok(doc) => doc,
+        Err(err) => panic!("stripped PDF must load: {err}"),
+    };
+    let s_pages = stripped_doc.get_pages();
+
+    let p0 = stripped_doc
+        .get_page_annotations(s_pages[&1])
+        .unwrap_or_default();
+    assert_eq!(
+        p0.len(),
+        2,
+        "page 0 must retain third-party /Link and /Highlight"
+    );
+    assert_eq!(
+        p0[0].get(b"Subtype").and_then(Object::as_name).ok(),
+        Some(b"Link".as_slice()),
+        "page 0 first annotation must remain /Link"
+    );
+    assert_eq!(
+        p0[0].get(b"NM").and_then(Object::as_str).ok(),
+        Some(b"ThirdParty-Link-0".as_slice()),
+        "page 0 /Link /NM must remain intact"
+    );
+    assert_eq!(
+        p0[1].get(b"Subtype").and_then(Object::as_name).ok(),
+        Some(b"Highlight".as_slice()),
+        "page 0 second annotation must remain /Highlight"
+    );
+
+    let p1 = stripped_doc
+        .get_page_annotations(s_pages[&2])
+        .unwrap_or_default();
+    assert_eq!(p1.len(), 1, "page 1 must retain third-party /Text");
+    assert_eq!(
+        p1[0].get(b"Subtype").and_then(Object::as_name).ok(),
+        Some(b"Text".as_slice()),
+        "page 1 annotation must remain /Text"
+    );
+
+    let p2 = stripped_doc
+        .get_page_annotations(s_pages[&3])
+        .unwrap_or_default();
+    assert_eq!(p2.len(), 1, "page 2 must retain third-party /Widget");
+    assert_eq!(
+        p2[0].get(b"Subtype").and_then(Object::as_name).ok(),
+        Some(b"Widget".as_slice()),
+        "page 2 annotation must remain /Widget"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "PDFium C FFI unsupported under Miri")]
+fn strip_kite_annotations_clears_ghost_ap_pixels_and_preserves_third_party_annots() {
+    let base_pdf = make_multipage_synthetic_pdf(3);
+    let base_with_third_party = attach_third_party_annotations_to_3page_pdf(&base_pdf);
+
+    // First save comprehensive sketch elements across all 3 pages.
+    let initial_sketch = build_comprehensive_sketch_doc();
+    let first_saved_res = save_annotations_to_pdf_bytes(&base_with_third_party, &initial_sketch);
+    assert!(
+        first_saved_res.is_ok(),
+        "initial save must succeed: {:?}",
+        first_saved_res.as_ref().err()
+    );
+    let Ok(first_saved_bytes) = first_saved_res else {
+        return;
+    };
+
+    // Mutate sketch: delete an element on page 1 and move an element from page 0 to page 2.
+    let mut updated_sketch = initial_sketch;
+    updated_sketch.elements.retain(|el| el.id != 5);
+    if let Some(moved) = updated_sketch.elements.iter_mut().find(|el| el.id == 2) {
+        moved.page_index = 2;
+    }
+
+    let second_saved_res = save_annotations_to_pdf_bytes(&first_saved_bytes, &updated_sketch);
+    assert!(
+        second_saved_res.is_ok(),
+        "second save after delete/move must succeed: {:?}",
+        second_saved_res.as_ref().err()
+    );
+    let Ok(annotated_bytes) = second_saved_res else {
+        return;
+    };
+
+    assert_kite_nm_and_meta_present(&annotated_bytes);
+
+    // Strip all Kite annotations before passing base bytes to PDFium under SketchOverlay.
+    let stripped_res = strip_kite_annotations_from_pdf_bytes(&annotated_bytes);
+    assert!(
+        stripped_res.is_ok(),
+        "strip_kite_annotations_from_pdf_bytes must succeed: {:?}",
+        stripped_res.as_ref().err()
+    );
+    let Ok(stripped_bytes) = stripped_res else {
+        return;
+    };
+
+    assert_eq!(
+        import_annotations_from_pdf_bytes(&stripped_bytes).ok(),
+        Some(SketchDocument::new()),
+        "stripped PDF must contain zero /KiteMeta annotations"
+    );
+    assert_third_party_annots_intact(&stripped_bytes);
+
+    // Verify PDFium renders the stripped PDF identically to the base PDF + third-party annots
+    // (zero ghost /AP pixels from stripped Kite annotations).
+    let engine_res = PdfEngine::new(PdfEngineConfig::default());
+    assert!(
+        engine_res.is_ok(),
+        "PdfEngine must initialize: {:?}",
+        engine_res.as_ref().err()
+    );
+    let Ok(engine) = engine_res else {
+        return;
+    };
+
+    let Ok((base_id, _, _)) = engine.open_bytes(base_with_third_party, None) else {
+        panic!("PdfEngine must open base PDF with third-party annotations");
+    };
+    let Ok((stripped_id, _, _)) = engine.open_bytes(stripped_bytes, None) else {
+        panic!("PdfEngine must open stripped PDF");
+    };
+
+    for page_index in 0_u32..3_u32 {
+        let base_tile = render_tile_zero(&engine, base_id, page_index);
+        let stripped_tile = render_tile_zero(&engine, stripped_id, page_index);
+        assert_eq!(
+            stripped_tile.rgba(),
+            base_tile.rgba(),
+            "PDFium render on page {page_index} after stripping must match base PDF pixel-for-pixel (zero ghost /AP)"
+        );
+    }
+
+    let _ = engine.close_document(base_id);
+    let _ = engine.close_document(stripped_id);
 }

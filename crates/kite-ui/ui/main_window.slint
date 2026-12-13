@@ -19,6 +19,8 @@ import { PasswordDialog } from "password_dialog.slint";
 import { ToolkitDialog } from "toolkit_dialog.slint";
 import { SetupPreviewDialog } from "setup_preview_dialog.slint";
 import { ShortcutsDialog } from "shortcuts_dialog.slint";
+import { ConfirmDialog } from "confirm_dialog.slint";
+import { PrintDialog } from "print_dialog.slint";
 
 export {
     KiteTheme,
@@ -97,6 +99,22 @@ export component MainWindow inherits Window {
     in property <string> setup-status-message: "";
     // Keyboard shortcuts & gestures modal state
     in-out property <bool> shortcuts-dialog-open: false;
+    // Dirty-tab / exit confirmation prompt state
+    in property <bool> confirm-dialog-open: false;
+    in property <string> confirm-title: "Unsaved Changes";
+    in property <string> confirm-body: "";
+    in property <string> confirm-save-label: "Save";
+    in property <string> confirm-discard-label: "Discard";
+    // Print options modal state
+    in-out property <bool> print-dialog-open: false;
+    in property <string> print-doc-title: "";
+    in property <int> print-page-count: 0;
+    in-out property <int> print-range-mode: 0;
+    in-out property <string> print-range-text: "";
+    in-out property <int> print-copies: 1;
+    in-out property <bool> print-scale-to-fit: true;
+    in-out property <bool> print-include-annotations: true;
+    in property <string> print-error: "";
     in property <[string]> recent-files;
     in-out property <int> toolkit-active-tab: 0;
     in property <[string]> toolkit-merge-files;
@@ -134,7 +152,9 @@ export component MainWindow inherits Window {
     in-out property <string> text-editor-value: "";
 
     in property <bool> primary-has-doc: false;
+    in property <length> primary-content-width: 0px;
     in property <length> primary-content-height: 0px;
+    in-out property <length> primary-scroll-x: 0px;
     in-out property <length> primary-scroll-y: 0px;
     in property <[UiPageCard]> primary-pages;
     in property <[UiTile]> primary-tiles;
@@ -144,7 +164,9 @@ export component MainWindow inherits Window {
     in property <bool> primary-page-dark: false;
 
     in property <bool> secondary-has-doc: false;
+    in property <length> secondary-content-width: 0px;
     in property <length> secondary-content-height: 0px;
+    in-out property <length> secondary-scroll-x: 0px;
     in-out property <length> secondary-scroll-y: 0px;
     in property <[UiPageCard]> secondary-pages;
     in property <[UiTile]> secondary-tiles;
@@ -221,7 +243,14 @@ export component MainWindow inherits Window {
 
     callback pane-focused(int);
     callback scroll-changed(int, length);
+    callback scroll-x-changed(int, length);
+    callback pinch-zoomed(int, float, length, length);
     callback viewport-resized(int, length, length);
+    callback confirm-save();
+    callback confirm-discard();
+    callback confirm-cancel();
+    callback submit-print-dialog();
+    callback dismiss-print-dialog();
     callback split-ratio-changed(float);
     callback lasso-completed(int, length, length, length, length);
     callback can-accept-drop(DropEvent) -> DragAction;
@@ -267,6 +296,22 @@ export component MainWindow inherits Window {
     changed password-dialog-open => {
         if (root.password-dialog-open) {
             password-dialog.focus-input();
+        } else {
+            key-handler.focus();
+        }
+    }
+
+    changed confirm-dialog-open => {
+        if (root.confirm-dialog-open) {
+            confirm-dialog.focus-dialog();
+        } else {
+            key-handler.focus();
+        }
+    }
+
+    changed print-dialog-open => {
+        if (root.print-dialog-open) {
+            print-dialog.focus-dialog();
         } else {
             key-handler.focus();
         }
@@ -357,6 +402,8 @@ export component MainWindow inherits Window {
                 && !root.text-editor-open
                 && !root.password-dialog-open
                 && !root.toolkit-dialog-open
+                && !root.confirm-dialog-open
+                && !root.print-dialog-open
                 && !(root.sidebar-open && root.sidebar-section == 1 && sidebar.search-has-focus))
             {
                 root.delete-selected-element();
@@ -367,6 +414,14 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.text == Key.Escape) {
+                if (root.confirm-dialog-open) {
+                    root.confirm-cancel();
+                    return accept;
+                }
+                if (root.print-dialog-open) {
+                    root.dismiss-print-dialog();
+                    return accept;
+                }
                 if (root.shortcuts-dialog-open) {
                     root.dismiss-shortcuts-dialog();
                     return accept;
@@ -382,15 +437,6 @@ export component MainWindow inherits Window {
             }
             if (event.text == Key.Tab && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
                 root.toggle-zen();
-                return accept;
-            }
-            if ((event.text == Key.Delete || event.text == Key.Backspace)
-                && !root.text-editor-open
-                && !root.password-dialog-open
-                && !root.toolkit-dialog-open
-                && !(root.sidebar-open && root.sidebar-section == 1 && sidebar.search-has-focus))
-            {
-                root.delete-selected-element();
                 return accept;
             }
             if (event.text == Key.Escape) {
@@ -479,7 +525,9 @@ export component MainWindow inherits Window {
                         text-editor-value <=> root.text-editor-value;
 
                         primary-has-doc: root.primary-has-doc;
+                        primary-content-width: root.primary-content-width;
                         primary-content-height: root.primary-content-height;
+                        primary-scroll-x <=> root.primary-scroll-x;
                         primary-scroll-y <=> root.primary-scroll-y;
                         primary-pages: root.primary-pages;
                         primary-tiles: root.primary-tiles;
@@ -490,7 +538,9 @@ export component MainWindow inherits Window {
                         recent-files: root.recent-files;
 
                         secondary-has-doc: root.secondary-has-doc;
+                        secondary-content-width: root.secondary-content-width;
                         secondary-content-height: root.secondary-content-height;
+                        secondary-scroll-x <=> root.secondary-scroll-x;
                         secondary-scroll-y <=> root.secondary-scroll-y;
                         secondary-pages: root.secondary-pages;
                         secondary-tiles: root.secondary-tiles;
@@ -501,6 +551,8 @@ export component MainWindow inherits Window {
 
                         pane-focused(id) => { root.pane-focused(id); }
                         scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
+                        scroll-x-changed(id, sx) => { root.scroll-x-changed(id, sx); }
+                        pinch-zoomed(id, s, cx, cy) => { root.pinch-zoomed(id, s, cx, cy); }
                         viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
                         split-ratio-changed(r) => { root.split-ratio-changed(r); }
                         lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
@@ -657,6 +709,7 @@ export component MainWindow inherits Window {
                     toolbar-float := FloatingToolbar {
                         x: (parent.width - self.width) / 2;
                         y: parent.height - self.height - 14px;
+                        max-bar-width: max(260px, parent.width - 24px);
                         visible-bar: !root.zen-mode && root.page-count > 0;
                         current-page: root.current-page;
                         page-count: root.page-count;
@@ -797,6 +850,33 @@ export component MainWindow inherits Window {
         ShortcutsDialog {
             open: root.shortcuts-dialog-open;
             dismiss => { root.dismiss-shortcuts-dialog(); }
+        }
+
+        print-dialog := PrintDialog {
+            open: root.print-dialog-open;
+            document-title: root.print-doc-title;
+            page-count: root.print-page-count;
+            page-range-mode <=> root.print-range-mode;
+            page-range-text <=> root.print-range-text;
+            copies <=> root.print-copies;
+            scale-to-fit <=> root.print-scale-to-fit;
+            include-annotations <=> root.print-include-annotations;
+            error-message: root.print-error;
+
+            submit-print => { root.submit-print-dialog(); }
+            dismiss => { root.dismiss-print-dialog(); }
+        }
+
+        confirm-dialog := ConfirmDialog {
+            open: root.confirm-dialog-open;
+            title-text: root.confirm-title;
+            body-text: root.confirm-body;
+            save-label: root.confirm-save-label;
+            discard-label: root.confirm-discard-label;
+
+            save-clicked => { root.confirm-save(); }
+            discard-clicked => { root.confirm-discard(); }
+            cancel-clicked => { root.confirm-cancel(); }
         }
     }
 }

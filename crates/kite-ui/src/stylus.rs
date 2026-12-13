@@ -1695,4 +1695,138 @@ mod tests {
         );
         assert_eq!(router.selected_element_id, None);
     }
+
+    #[test]
+    fn hardware_touch_tracker_extracts_force_pressure_and_pinch() {
+        let mut tracker = HardwareTouchTracker::default();
+        assert!(!tracker.is_stylus_nib_active());
+
+        let pinch_none = tracker.on_touch_event(
+            1,
+            PointerPhase::Down,
+            Point2D { x: 100.0, y: 100.0 },
+            Some(0.45),
+        );
+        assert!(pinch_none.is_none());
+        assert!(tracker.is_stylus_nib_active());
+        assert!((tracker.effective_pressure(PointerKind::PenNib) - 0.45).abs() <= 1e-5);
+
+        let _ = tracker.on_touch_event(
+            1,
+            PointerPhase::Up,
+            Point2D { x: 100.0, y: 100.0 },
+            Some(0.45),
+        );
+        assert!(!tracker.is_stylus_nib_active());
+
+        // Two-finger capacitive touch pinch (no force) computes scale factor & center cleanly.
+        let _ = tracker.on_touch_event(10, PointerPhase::Down, Point2D { x: 0.0, y: 0.0 }, None);
+        let _ = tracker.on_touch_event(11, PointerPhase::Down, Point2D { x: 100.0, y: 0.0 }, None);
+        let zoom =
+            tracker.on_touch_event(11, PointerPhase::Move, Point2D { x: 150.0, y: 0.0 }, None);
+        let Some((scale, center)) = zoom else {
+            panic!("expected 2-finger pinch delta");
+        };
+        assert!((scale - 1.5).abs() <= 1e-4);
+        assert!((center.x - 75.0).abs() <= 1e-4);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveTouchPoint {
+    id: u64,
+    pos_px: Point2D,
+}
+
+/// Tracks OS touch/stylus events (`Force` pressure + two-finger pinch geometry)
+/// to feed real digitizer pressure and touch-pinch zoom into [`StylusRouter`].
+#[derive(Debug, Clone, Default)]
+pub struct HardwareTouchTracker {
+    active_contacts: Vec<ActiveTouchPoint>,
+    live_stylus_pressure: Option<f32>,
+    stylus_nib_active: bool,
+    last_pinch_distance_px: Option<f32>,
+}
+
+impl HardwareTouchTracker {
+    /// Updates touch/stylus tracking from an OS touch event and optionally returns
+    /// `(scale_factor, center_px)` for a multi-touch two-finger pinch gesture.
+    pub fn on_touch_event(
+        &mut self,
+        touch_id: u64,
+        phase: PointerPhase,
+        pos_px: Point2D,
+        normalized_force: Option<f32>,
+    ) -> Option<(f32, Point2D)> {
+        if let Some(force) = normalized_force {
+            match phase {
+                PointerPhase::Down | PointerPhase::Move | PointerPhase::Hover => {
+                    self.stylus_nib_active = true;
+                    if force.is_finite() {
+                        self.live_stylus_pressure = Some(force.clamp(0.15, 1.0));
+                    }
+                }
+                PointerPhase::Up | PointerPhase::Cancel => {
+                    self.stylus_nib_active = false;
+                    self.live_stylus_pressure = None;
+                }
+            }
+            self.last_pinch_distance_px = None;
+            return None;
+        }
+
+        match phase {
+            PointerPhase::Down | PointerPhase::Move => {
+                if let Some(existing) = self.active_contacts.iter_mut().find(|c| c.id == touch_id) {
+                    existing.pos_px = pos_px;
+                } else {
+                    self.active_contacts.push(ActiveTouchPoint {
+                        id: touch_id,
+                        pos_px,
+                    });
+                }
+            }
+            PointerPhase::Up | PointerPhase::Cancel => {
+                self.active_contacts.retain(|c| c.id != touch_id);
+                self.last_pinch_distance_px = None;
+                return None;
+            }
+            PointerPhase::Hover => return None,
+        }
+
+        if self.active_contacts.len() != 2 {
+            self.last_pinch_distance_px = None;
+            return None;
+        }
+
+        let a = self.active_contacts[0].pos_px;
+        let b = self.active_contacts[1].pos_px;
+        let dist = (a.x - b.x).hypot(a.y - b.y);
+        let center = Point2D {
+            x: f32::midpoint(a.x, b.x),
+            y: f32::midpoint(a.y, b.y),
+        };
+        if dist < 4.0 {
+            return None;
+        }
+        let scale = self
+            .last_pinch_distance_px
+            .filter(|&prev| prev >= 4.0)
+            .map(|prev| (dist / prev).clamp(0.5, 2.0));
+        self.last_pinch_distance_px = Some(dist);
+        scale.map(|s| (s, center))
+    }
+
+    /// Returns `true` while an active force-capable stylus contact is down.
+    pub fn is_stylus_nib_active(&self) -> bool {
+        self.stylus_nib_active
+    }
+
+    /// Returns live normalized stylus pressure when active, else sensible pointer defaults.
+    pub fn effective_pressure(&self, kind: PointerKind) -> f32 {
+        match kind {
+            PointerKind::PenNib => self.live_stylus_pressure.unwrap_or(0.72),
+            _ => 0.65,
+        }
+    }
 }

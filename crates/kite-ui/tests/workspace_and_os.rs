@@ -558,6 +558,7 @@ fn print_request_validation_and_linux_lp_args() {
             "1-4",
             "-o",
             "fit-to-page",
+            "--",
             "/tmp/lecture.pdf"
         ],
         "CUPS lp args match expected flags"

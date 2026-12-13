@@ -1,0 +1,542 @@
+import { KiteTheme } from "theme.slint";
+
+component PrintActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <length> min-w: 84px;
+    callback clicked();
+
+    height: 32px;
+    min-width: root.min-w;
+    border-radius: KiteTheme.radius-sm;
+    background: root.primary
+        ? (root.enabled ? (touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent) : KiteTheme.hover-bg)
+        : (touch.has-hover && root.enabled ? KiteTheme.hover-bg : KiteTheme.active-tab-bg);
+    border-width: root.primary ? 0px : 1px;
+    border-color: KiteTheme.hairline-strong;
+    opacity: root.enabled ? 1.0 : 0.48;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: (root.primary && root.enabled) ? KiteTheme.accent-fg : KiteTheme.text-primary;
+            font-family: KiteTheme.font-sans;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+component StepperPillButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    border-radius: KiteTheme.radius-sm;
+    background: touch.has-hover && root.enabled ? KiteTheme.hover-bg : KiteTheme.active-tab-bg;
+    border-width: 1px;
+    border-color: KiteTheme.hairline-strong;
+    opacity: root.enabled ? 1.0 : 0.42;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    Text {
+        text: root.label;
+        color: KiteTheme.text-primary;
+        font-family: KiteTheme.font-mono;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+component PrintCheckPill inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    height: 30px;
+    border-radius: KiteTheme.radius-sm;
+    background: root.checked ? KiteTheme.accent-soft : (touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg);
+    border-width: 1px;
+    border-color: root.checked ? KiteTheme.accent : KiteTheme.hairline-strong;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 4px;
+                background: root.checked ? KiteTheme.accent : transparent;
+                border-width: 1px;
+                border-color: root.checked ? KiteTheme.accent : KiteTheme.hairline-strong;
+
+                if (root.checked): Text {
+                    text: "✓";
+                    color: KiteTheme.accent-fg;
+                    font-family: KiteTheme.font-sans;
+                    font-size: 10px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.checked ? KiteTheme.text-primary : KiteTheme.text-secondary;
+            font-family: KiteTheme.font-sans;
+            font-size: 11px;
+            font-weight: root.checked ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+export component PrintDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> document-title: "";
+    in property <int> page-count: 0;
+    in-out property <int> page-range-mode: 0; // 0 = All pages, 1 = Custom range (e.g. 1-3)
+    in-out property <string> page-range-text: "";
+    in-out property <int> copies: 1;
+    in-out property <bool> scale-to-fit: true;
+    in-out property <bool> include-annotations: true;
+    in property <string> error-message: "";
+
+    callback submit-print();
+    callback dismiss();
+
+    public function focus-dialog() {
+        if (root.page-range-mode == 1) {
+            range-input.focus();
+        } else {
+            key-scope.focus();
+        }
+    }
+
+    changed open => {
+        if (root.open) {
+            root.focus-dialog();
+        }
+    }
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+    background: KiteTheme.scrim-bg;
+
+    // Backdrop click dismisses and swallows underlying canvas pointer events
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.dismiss(); }
+    }
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (ev.text == Key.Return) {
+                root.submit-print();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                modal-card := Rectangle {
+                    width: min(448px, root.width - 32px);
+                    border-radius: KiteTheme.radius-lg;
+                    background: KiteTheme.elevated-bg;
+                    border-width: 1px;
+                    border-color: KiteTheme.hairline-strong;
+                    clip: true;
+
+                    // Prevent card surface clicks from reaching scrim
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+
+                        // Header row
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+
+                                Text {
+                                    text: "Print Document";
+                                    color: KiteTheme.text-primary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                }
+
+                                if (root.document-title != "" || root.page-count > 0): Text {
+                                    text: root.document-title != ""
+                                        ? (root.page-count > 0 ? (root.document-title + " · " + root.page-count + " pages") : root.document-title)
+                                        : (root.page-count + " pages");
+                                    color: KiteTheme.text-secondary;
+                                    font-family: KiteTheme.font-mono;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: start;
+                                Rectangle {
+                                    width: 26px;
+                                    height: 26px;
+                                    border-radius: KiteTheme.radius-sm;
+                                    background: close-touch.has-hover ? KiteTheme.hover-bg : transparent;
+
+                                    Text {
+                                        text: "×";
+                                        color: close-touch.has-hover ? KiteTheme.danger : KiteTheme.text-secondary;
+                                        font-size: 15px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    close-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.dismiss(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 1px hairline separator
+                        Rectangle {
+                            height: 1px;
+                            background: KiteTheme.hairline;
+                        }
+
+                        // Page Range selector
+                        VerticalLayout {
+                            spacing: 8px;
+
+                            Text {
+                                text: "Page Range";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                font-weight: 600;
+                            }
+
+                            Rectangle {
+                                height: 34px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: KiteTheme.hover-bg;
+                                border-width: 1px;
+                                border-color: KiteTheme.hairline;
+
+                                HorizontalLayout {
+                                    padding: 3px;
+                                    spacing: 3px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 4px;
+                                        background: root.page-range-mode == 0 ? KiteTheme.active-tab-bg : transparent;
+                                        border-width: root.page-range-mode == 0 ? 1px : 0px;
+                                        border-color: root.page-range-mode == 0 ? KiteTheme.hairline-strong : transparent;
+
+                                        Text {
+                                            text: root.page-count > 0 ? ("All Pages (1–" + root.page-count + ")") : "All Pages";
+                                            color: root.page-range-mode == 0 ? KiteTheme.accent : KiteTheme.text-secondary;
+                                            font-family: KiteTheme.font-sans;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.page-range-mode = 0;
+                                                key-scope.focus();
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 4px;
+                                        background: root.page-range-mode == 1 ? KiteTheme.active-tab-bg : transparent;
+                                        border-width: root.page-range-mode == 1 ? 1px : 0px;
+                                        border-color: root.page-range-mode == 1 ? KiteTheme.hairline-strong : transparent;
+
+                                        Text {
+                                            text: "Custom Range";
+                                            color: root.page-range-mode == 1 ? KiteTheme.accent : KiteTheme.text-secondary;
+                                            font-family: KiteTheme.font-sans;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.page-range-mode = 1;
+                                                range-input.focus();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                visible: root.page-range-mode == 1;
+                                height: root.page-range-mode == 1 ? 54px : 0px;
+                                clip: true;
+
+                                VerticalLayout {
+                                    spacing: 4px;
+
+                                    Rectangle {
+                                        height: 36px;
+                                        border-radius: KiteTheme.radius-sm;
+                                        background: KiteTheme.active-tab-bg;
+                                        border-width: 1px;
+                                        border-color: range-input.has-focus ? KiteTheme.focus-ring : KiteTheme.hairline-strong;
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                clip: true;
+
+                                                range-input := TextInput {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    enabled: root.page-range-mode == 1;
+                                                    text <=> root.page-range-text;
+                                                    color: KiteTheme.text-primary;
+                                                    font-family: KiteTheme.font-mono;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    single-line: true;
+
+                                                    accepted => {
+                                                        root.submit-print();
+                                                    }
+
+                                                    key-pressed(ev) => {
+                                                        if (ev.text == Key.Escape) {
+                                                            root.dismiss();
+                                                            return accept;
+                                                        }
+                                                        reject
+                                                    }
+                                                }
+
+                                                if (root.page-range-text == "" && !range-input.has-focus): Text {
+                                                    x: 0px;
+                                                    y: 0px;
+                                                    height: 100%;
+                                                    text: "e.g. 1-3, 5, 8-10";
+                                                    color: KiteTheme.text-muted;
+                                                    font-family: KiteTheme.font-mono;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Specify pages or ranges separated by commas (1-based).";
+                                        color: KiteTheme.text-muted;
+                                        font-family: KiteTheme.font-sans;
+                                        font-size: 10px;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Copies stepper row
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Copies";
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 12px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+
+                                StepperPillButton {
+                                    label: "−";
+                                    enabled: root.copies > 1;
+                                    clicked => {
+                                        root.copies = max(1, root.copies - 1);
+                                    }
+                                }
+
+                                Rectangle {
+                                    width: 40px;
+                                    height: 28px;
+                                    border-radius: KiteTheme.radius-sm;
+                                    background: KiteTheme.sidebar-bg;
+                                    border-width: 1px;
+                                    border-color: KiteTheme.hairline;
+
+                                    Text {
+                                        text: root.copies;
+                                        color: KiteTheme.text-primary;
+                                        font-family: KiteTheme.font-mono;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                StepperPillButton {
+                                    label: "+";
+                                    enabled: root.copies < 99;
+                                    clicked => {
+                                        root.copies = min(99, root.copies + 1);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Print options toggles
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            PrintCheckPill {
+                                horizontal-stretch: 1;
+                                label: "Scale to Fit";
+                                checked <=> root.scale-to-fit;
+                            }
+
+                            PrintCheckPill {
+                                horizontal-stretch: 1;
+                                label: "Include Annotations";
+                                checked <=> root.include-annotations;
+                            }
+                        }
+
+                        // Inline error banner
+                        if (root.error-message != ""): Rectangle {
+                            border-radius: KiteTheme.radius-sm;
+                            background: #ff453a1c;
+                            border-width: 1px;
+                            border-color: KiteTheme.danger;
+
+                            HorizontalLayout {
+                                padding: 9px;
+                                Text {
+                                    text: root.error-message;
+                                    color: KiteTheme.danger;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Action footer
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            PrintActionButton {
+                                label: "Cancel";
+                                primary: false;
+                                clicked => { root.dismiss(); }
+                            }
+
+                            PrintActionButton {
+                                label: "Print";
+                                primary: true;
+                                min-w: 96px;
+                                clicked => { root.submit-print(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

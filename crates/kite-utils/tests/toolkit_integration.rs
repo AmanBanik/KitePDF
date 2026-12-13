@@ -21,7 +21,7 @@ use kite_core_types::{
 };
 use kite_pdf_engine::{PdfEngine, PdfEngineConfig};
 use kite_utils::{
-    export_pages_as_images, export_pdf_to_pptx, images_to_pdf, merge_pdfs,
+    export_pages_as_images, export_pdf_to_pptx, images_to_pdf, merge_pdfs, render_page_at_dpi_rgba,
     reorder_split_delete_pages, split_pdf_ranges, ExportImageFormat, ExportPagesOptions,
     ImageInput, ImagesToPdfOptions, MergeSource, PageEditOp, PageSizePreset, PptxExportMode,
     UtilsError,
@@ -848,4 +848,198 @@ fn pdf_to_pptx_both_modes_produce_valid_ooxml_archives() {
     let _ = fs::remove_file(&visual_path);
     let _ = fs::remove_file(&editable_path);
     engine.close_document(doc_id).expect("close PPTX test PDF");
+}
+
+fn build_oversized_page_pdf(width_pt: i64, height_pt: i64) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_root_id = doc.new_object_id();
+    let content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_root_id,
+        "MediaBox" => vec![0.into(), 0.into(), width_pt.into(), height_pt.into()],
+        "Contents" => content_id,
+    });
+    doc.set_object(
+        pages_root_id,
+        dictionary! {
+            "Type" => "Pages",
+            "Count" => 1,
+            "Kids" => vec![Object::Reference(page_id)],
+        },
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_root_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save oversized synthetic PDF");
+    out
+}
+
+fn build_oversized_embedded_image_pdf(img_width: i64, img_height: i64) -> Vec<u8> {
+    let mut doc = Document::with_version("1.5");
+    let pages_root_id = doc.new_object_id();
+    let img_stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => img_width,
+            "Height" => img_height,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        vec![0_u8; 16],
+    );
+    let img_id = doc.add_object(img_stream);
+    let resources_id = doc.add_object(dictionary! {
+        "XObject" => dictionary! { "Im0" => img_id },
+    });
+    let content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_root_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+        "Resources" => resources_id,
+    });
+    doc.set_object(
+        pages_root_id,
+        dictionary! {
+            "Type" => "Pages",
+            "Count" => 1,
+            "Kids" => vec![Object::Reference(page_id)],
+        },
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_root_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .expect("save synthetic PDF with oversized image XObject");
+    out
+}
+
+#[test]
+fn oversized_page_exports_fail_gracefully_with_image_encode_error() {
+    let engine = new_test_engine();
+
+    let huge_pdf = build_oversized_page_pdf(144_000, 144_000);
+    let (huge_doc_id, _meta, _pages) = engine
+        .open_bytes(huge_pdf.clone(), None)
+        .expect("PdfEngine must open 144_000 x 144_000 pt synthetic PDF");
+
+    assert!(
+        matches!(
+            render_page_at_dpi_rgba(&engine, huge_doc_id, 0, 72),
+            Err(UtilsError::ImageEncode(_))
+        ),
+        "144_000 x 144_000 pt page at 72 DPI must fail with UtilsError::ImageEncode"
+    );
+    assert!(
+        matches!(
+            render_page_at_dpi_rgba(&engine, huge_doc_id, 0, 600),
+            Err(UtilsError::ImageEncode(_))
+        ),
+        "144_000 x 144_000 pt page at 600 DPI must fail with UtilsError::ImageEncode"
+    );
+
+    let export_dir = unique_temp_path("oom_guard_imgs", "");
+    assert!(
+        matches!(
+            export_pages_as_images(
+                &engine,
+                huge_doc_id,
+                &ExportPagesOptions {
+                    pages: vec![0],
+                    dpi: 72,
+                    format: ExportImageFormat::Png,
+                    jpeg_quality: 90,
+                },
+                &export_dir,
+            ),
+            Err(UtilsError::ImageEncode(_))
+        ),
+        "export_pages_as_images on 144_000 x 144_000 pt page must fail with UtilsError::ImageEncode"
+    );
+    assert!(
+        !export_dir.join("page_1.png").exists(),
+        "failed oversized image export must not emit page_1.png"
+    );
+
+    let lossless_pptx = unique_temp_path("oom_guard_lossless", "pptx");
+    assert!(
+        matches!(
+            export_pdf_to_pptx(
+                &engine,
+                huge_doc_id,
+                &huge_pdf,
+                PptxExportMode::LosslessVisualSlides,
+                72,
+                &lossless_pptx,
+            ),
+            Err(UtilsError::ImageEncode(_))
+        ),
+        "LosslessVisualSlides PPTX export on 144_000 x 144_000 pt page must fail with UtilsError::ImageEncode"
+    );
+    assert!(
+        !lossless_pptx.exists(),
+        "failed LosslessVisualSlides PPTX export must not leave an output file"
+    );
+    let _ = fs::remove_dir_all(&export_dir);
+    let _ = fs::remove_file(&lossless_pptx);
+    engine
+        .close_document(huge_doc_id)
+        .expect("close oversized page PDF");
+}
+
+#[test]
+fn oversized_upscale_and_embedded_image_fail_gracefully_with_image_encode_error() {
+    let engine = new_test_engine();
+
+    // 1350 x 1350 pt at 432 DPI is 8100 x 8100 px (~250 MiB, under 256 MiB),
+    // but upscaling to 600 DPI would be 11250 x 11250 px (~483 MiB, over 256 MiB).
+    let upscale_pdf = build_oversized_page_pdf(1_350, 1_350);
+    let (upscale_doc_id, _meta, _pages) = engine
+        .open_bytes(upscale_pdf, None)
+        .expect("PdfEngine must open 1350 x 1350 pt synthetic PDF");
+    assert!(
+        matches!(
+            render_page_at_dpi_rgba(&engine, upscale_doc_id, 0, 600),
+            Err(UtilsError::ImageEncode(_))
+        ),
+        "600 DPI upscale exceeding 256 MiB must fail with UtilsError::ImageEncode before Lanczos3"
+    );
+    engine
+        .close_document(upscale_doc_id)
+        .expect("close upscale boundary PDF");
+
+    let huge_img_pdf = build_oversized_embedded_image_pdf(9_000, 9_000);
+    let (img_doc_id, _meta, _pages) = engine
+        .open_bytes(huge_img_pdf.clone(), None)
+        .expect("PdfEngine must open PDF with oversized embedded image XObject");
+    let editable_pptx = unique_temp_path("oom_guard_editable", "pptx");
+    assert!(
+        matches!(
+            export_pdf_to_pptx(
+                &engine,
+                img_doc_id,
+                &huge_img_pdf,
+                PptxExportMode::EditableLayoutBlocks,
+                150,
+                &editable_pptx,
+            ),
+            Err(UtilsError::ImageEncode(_))
+        ),
+        "EditableLayoutBlocks PPTX export with 9000 x 9000 embedded image must fail with UtilsError::ImageEncode"
+    );
+    let _ = fs::remove_file(&editable_pptx);
+    engine
+        .close_document(img_doc_id)
+        .expect("close oversized image XObject PDF");
 }

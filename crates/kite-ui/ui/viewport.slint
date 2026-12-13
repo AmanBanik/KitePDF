@@ -12,7 +12,9 @@ export component Viewport inherits Rectangle {
     in property <bool> is-active: true;
     in property <bool> split-active: false;
     in property <bool> has-doc: false;
+    in property <length> content-width: 0px;
     in property <length> content-height: 0px;
+    in-out property <length> scroll-x: 0px;
     in-out property <length> scroll-y: 0px;
     in property <[UiPageCard]> pages;
     in property <[UiTile]> tiles;
@@ -31,6 +33,8 @@ export component Viewport inherits Rectangle {
 
     callback pane-focused(int);
     callback scroll-changed(int, length);
+    callback scroll-x-changed(int, length);
+    callback pinch-zoomed(int, float, length, length);
     callback viewport-resized(int, length, length);
     callback lasso-completed(int, length, length, length, length);
     callback pointer-input(int, PointerEvent, length, length);
@@ -226,120 +230,172 @@ export component Viewport inherits Rectangle {
     }
 
     // Document canvas (page paper cards + 512x512 RGBA8 tiles + Sketch-Vector overlay)
-    if (root.has-doc): Rectangle {
+    if (root.has-doc): ScaleRotateGestureHandler {
         width: 100%;
         height: 100%;
+        enabled: root.has-doc;
 
-        // Paper cards
-        for page in root.pages: Rectangle {
-            x: page.x;
-            y: page.y - root.scroll-y;
-            width: page.width;
-            height: page.height;
-            background: root.page-dark-mode ? KiteTheme.paper-dark-bg : KiteTheme.paper-bg;
-            border-width: 1px;
-            border-color: KiteTheme.paper-shadow;
+        property <float> prev-pinch-scale: 1.0;
+
+        started => {
+            self.prev-pinch-scale = 1.0;
         }
 
-        // Rasterized 512x512 PDF tiles
-        for tile in root.tiles: Image {
-            source: tile.image;
-            x: tile.x;
-            y: tile.y - root.scroll-y;
-            width: tile.width;
-            height: tile.height;
-            image-fit: fill;
+        updated => {
+            if (self.prev-pinch-scale > 0.001 && self.scale > 0.001) {
+                let step = self.scale / self.prev-pinch-scale;
+                self.prev-pinch-scale = self.scale;
+                root.pinch-zoomed(root.pane-id, step, self.center.x, self.center.y);
+            }
         }
 
-        // Live Sketch-Vector overlay (committed strokes/fills/text + 1-frame live tip)
-        SketchOverlay {
+        ended => {
+            self.prev-pinch-scale = 1.0;
+        }
+
+        cancelled => {
+            self.prev-pinch-scale = 1.0;
+        }
+
+        Rectangle {
             width: 100%;
             height: 100%;
-            paths: root.sketch-paths;
-            texts: root.sketch-texts;
-            live-paths: root.live-sketch-paths;
-        }
 
-        // Interaction layer: wheel scroll, pane focus, Pin Lasso, and 2-in-1 stylus/pointer routing
-        canvas-touch := TouchArea {
-            width: 100%;
-            height: 100%;
-            mouse-cursor: root.effective-lasso
-                ? crosshair
-                : (root.active-tool == 6 ? text : (root.active-tool == 9 ? pointer : (root.active-tool != 0 ? crosshair : default)));
+            // Paper cards
+            for page in root.pages: Rectangle {
+                x: page.x - root.scroll-x;
+                y: page.y - root.scroll-y;
+                width: page.width;
+                height: page.height;
+                background: root.page-dark-mode ? KiteTheme.paper-dark-bg : KiteTheme.paper-bg;
+                border-width: 1px;
+                border-color: KiteTheme.paper-shadow;
+            }
 
-            pointer-event(event) => {
-                if (event.kind == PointerEventKind.down) {
-                    root.pane-focused(root.pane-id);
-                    if (root.effective-lasso && event.button == PointerEventButton.left) {
-                        root.lasso-start-x = self.mouse-x;
-                        root.lasso-start-y = self.mouse-y;
-                        root.lasso-curr-x = self.mouse-x;
-                        root.lasso-curr-y = self.mouse-y;
-                        root.lasso-dragging = true;
+            // Rasterized 512x512 PDF tiles
+            for tile in root.tiles: Image {
+                source: tile.image;
+                x: tile.x - root.scroll-x;
+                y: tile.y - root.scroll-y;
+                width: tile.width;
+                height: tile.height;
+                image-fit: fill;
+            }
+
+            // Live Sketch-Vector overlay (committed strokes/fills/text + 1-frame live tip)
+            SketchOverlay {
+                width: 100%;
+                height: 100%;
+                paths: root.sketch-paths;
+                texts: root.sketch-texts;
+                live-paths: root.live-sketch-paths;
+            }
+
+            // Interaction layer: 2D wheel/trackpad scroll, pane focus, Pin Lasso, and 2-in-1 stylus/pointer routing
+            canvas-touch := TouchArea {
+                width: 100%;
+                height: 100%;
+                mouse-cursor: root.effective-lasso
+                    ? crosshair
+                    : (root.active-tool == 6 ? text : (root.active-tool == 9 ? pointer : (root.active-tool != 0 ? crosshair : (self.pressed ? grabbing : grab))));
+
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        root.pane-focused(root.pane-id);
+                        if (root.effective-lasso && event.button == PointerEventButton.left) {
+                            root.lasso-start-x = self.mouse-x;
+                            root.lasso-start-y = self.mouse-y;
+                            root.lasso-curr-x = self.mouse-x;
+                            root.lasso-curr-y = self.mouse-y;
+                            root.lasso-dragging = true;
+                            return;
+                        }
+                    } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left && root.lasso-dragging) {
+                        root.lasso-dragging = false;
+                        let lx = min(root.lasso-start-x, root.lasso-curr-x);
+                        let ly = min(root.lasso-start-y, root.lasso-curr-y);
+                        let lw = abs(root.lasso-curr-x - root.lasso-start-x);
+                        let lh = abs(root.lasso-curr-y - root.lasso-start-y);
+                        if (lw > 12px && lh > 12px) {
+                            root.lasso-completed(root.pane-id, lx, ly, lw, lh);
+                        }
                         return;
                     }
-                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left && root.lasso-dragging) {
-                    root.lasso-dragging = false;
-                    let lx = min(root.lasso-start-x, root.lasso-curr-x);
-                    let ly = min(root.lasso-start-y, root.lasso-curr-y);
-                    let lw = abs(root.lasso-curr-x - root.lasso-start-x);
-                    let lh = abs(root.lasso-curr-y - root.lasso-start-y);
-                    if (lw > 12px && lh > 12px) {
-                        root.lasso-completed(root.pane-id, lx, ly, lw, lh);
+
+                    root.pointer-input(root.pane-id, event, self.mouse-x, self.mouse-y);
+                }
+
+                moved => {
+                    if (root.lasso-dragging && self.pressed) {
+                        root.lasso-curr-x = clamp(self.mouse-x, 0px, root.width);
+                        root.lasso-curr-y = clamp(self.mouse-y, 0px, root.height);
+                        return;
                     }
-                    return;
+                    root.pointer-moved(root.pane-id, self.mouse-x, self.mouse-y, self.pressed);
                 }
 
-                root.pointer-input(root.pane-id, event, self.mouse-x, self.mouse-y);
-            }
-
-            moved => {
-                if (root.lasso-dragging && self.pressed) {
-                    root.lasso-curr-x = clamp(self.mouse-x, 0px, root.width);
-                    root.lasso-curr-y = clamp(self.mouse-y, 0px, root.height);
-                    return;
+                scroll-event(event) => {
+                    if (event.delta-x != 0px || event.delta-y != 0px) {
+                        if (event.delta-x != 0px || event.modifiers.shift) {
+                            let dx = event.delta-x != 0px ? event.delta-x : event.delta-y;
+                            let max-sx = max(0px, root.content-width - root.width);
+                            let next-sx = clamp(root.scroll-x - dx, 0px, max-sx);
+                            root.scroll-x = next-sx;
+                            root.scroll-x-changed(root.pane-id, next-sx);
+                        }
+                        if (!event.modifiers.shift && event.delta-y != 0px) {
+                            let max-sy = max(0px, root.content-height - root.height);
+                            let next-sy = clamp(root.scroll-y - event.delta-y, 0px, max-sy);
+                            root.scroll-y = next-sy;
+                            root.scroll-changed(root.pane-id, next-sy);
+                        }
+                        return accept;
+                    }
+                    reject
                 }
-                root.pointer-moved(root.pane-id, self.mouse-x, self.mouse-y, self.pressed);
             }
 
-            scroll-event(event) => {
-                if (event.delta-y != 0px) {
-                    let max-scroll = max(0px, root.content-height - root.height);
-                    let next-scroll = clamp(root.scroll-y - event.delta-y, 0px, max-scroll);
-                    root.scroll-y = next-scroll;
-                    root.scroll-changed(root.pane-id, next-scroll);
-                    return accept;
-                }
-                reject
+            // Exam-Mode Pin Lasso selection rectangle
+            if (root.lasso-dragging): Rectangle {
+                x: min(root.lasso-start-x, root.lasso-curr-x);
+                y: min(root.lasso-start-y, root.lasso-curr-y);
+                width: abs(root.lasso-curr-x - root.lasso-start-x);
+                height: abs(root.lasso-curr-y - root.lasso-start-y);
+                background: KiteTheme.accent-soft;
+                border-width: 1.5px;
+                border-color: KiteTheme.accent;
+                border-radius: 3px;
             }
-        }
 
-        // Exam-Mode Pin Lasso selection rectangle
-        if (root.lasso-dragging): Rectangle {
-            x: min(root.lasso-start-x, root.lasso-curr-x);
-            y: min(root.lasso-start-y, root.lasso-curr-y);
-            width: abs(root.lasso-curr-x - root.lasso-start-x);
-            height: abs(root.lasso-curr-y - root.lasso-start-y);
-            background: KiteTheme.accent-soft;
-            border-width: 1.5px;
-            border-color: KiteTheme.accent;
-            border-radius: 3px;
-        }
+            // Minimalist macOS-style vertical scrollbar indicator
+            if (root.content-height > root.height && root.height > 20px): Rectangle {
+                property <length> thumb-h: max(28px, (root.height / root.content-height) * (root.height - 16px));
+                property <length> max-scroll: max(1px, root.content-height - root.height);
+                property <length> track-travel: max(1px, root.height - 16px - thumb-h);
 
-        // Minimalist macOS-style vertical scrollbar indicator
-        if (root.content-height > root.height && root.height > 20px): Rectangle {
-            property <length> thumb-h: max(28px, (root.height / root.content-height) * (root.height - 16px));
-            property <length> max-scroll: max(1px, root.content-height - root.height);
-            property <length> track-travel: max(1px, root.height - 16px - thumb-h);
+                x: parent.width - 8px;
+                y: 8px + (root.scroll-y / max-scroll) * track-travel;
+                width: 4px;
+                height: thumb-h;
+                border-radius: 2px;
+                background: KiteTheme.text-muted;
+                opacity: 0.55;
+            }
 
-            x: parent.width - 8px;
-            y: 8px + (root.scroll-y / max-scroll) * track-travel;
-            width: 4px;
-            height: thumb-h;
-            border-radius: 2px;
-            background: KiteTheme.text-muted;
-            opacity: 0.55;
+            // Minimalist macOS-style horizontal scrollbar indicator
+            if (root.content-width > root.width && root.width > 20px): Rectangle {
+                property <length> thumb-w: max(28px, (root.width / root.content-width) * (root.width - 16px));
+                property <length> max-scroll-x: max(1px, root.content-width - root.width);
+                property <length> track-travel-x: max(1px, root.width - 16px - thumb-w);
+
+                x: 8px + (root.scroll-x / max-scroll-x) * track-travel-x;
+                y: parent.height - 8px;
+                width: thumb-w;
+                height: 4px;
+                border-radius: 2px;
+                background: KiteTheme.text-muted;
+                opacity: 0.55;
+            }
         }
     }
 

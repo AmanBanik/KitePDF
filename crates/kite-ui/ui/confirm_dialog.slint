@@ -1,0 +1,233 @@
+import { KiteTheme } from "theme.slint";
+
+component ConfirmActionButton inherits Rectangle {
+    in property <string> label;
+    in property <int> tone: 0; // 0 = subtle secondary, 1 = primary accent, 2 = destructive danger
+    in property <length> min-w: 84px;
+    callback clicked();
+
+    height: 32px;
+    min-width: root.min-w;
+    border-radius: KiteTheme.radius-sm;
+    background: root.tone == 1
+        ? (touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent)
+        : (root.tone == 2
+            ? (touch.has-hover ? #ff453a30 : #ff453a1c)
+            : (touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg));
+    border-width: root.tone == 1 ? 0px : 1px;
+    border-color: root.tone == 2 ? KiteTheme.danger : KiteTheme.hairline-strong;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.tone == 1
+                ? KiteTheme.accent-fg
+                : (root.tone == 2 ? KiteTheme.danger : KiteTheme.text-primary);
+            font-family: KiteTheme.font-sans;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component ConfirmDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <string> title-text: "Unsaved Changes";
+    in property <string> body-text: "Save changes before closing?";
+    in property <string> save-label: "Save";
+    in property <string> discard-label: "Discard";
+    in property <string> cancel-label: "Cancel";
+
+    callback save-clicked();
+    callback discard-clicked();
+    callback cancel-clicked();
+
+    public function focus-dialog() {
+        key-scope.focus();
+    }
+
+    changed open => {
+        if (root.open) {
+            key-scope.focus();
+        }
+    }
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+    background: KiteTheme.scrim-bg;
+
+    // Backdrop click cancels and swallows underlying canvas pointer events
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.cancel-clicked(); }
+    }
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.cancel-clicked();
+                return accept;
+            }
+            if (ev.text == Key.Return) {
+                root.save-clicked();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                modal-card := Rectangle {
+                    width: min(420px, root.width - 32px);
+                    border-radius: KiteTheme.radius-lg;
+                    background: KiteTheme.elevated-bg;
+                    border-width: 1px;
+                    border-color: KiteTheme.hairline-strong;
+                    clip: true;
+
+                    // Prevent card surface clicks from reaching backdrop scrim
+                    TouchArea {}
+
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+
+                        // Header row
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 28px;
+                                    height: 28px;
+                                    border-radius: KiteTheme.radius-sm;
+                                    background: #ff9f0a22;
+                                    border-width: 1px;
+                                    border-color: KiteTheme.warning;
+
+                                    Text {
+                                        text: "!";
+                                        color: KiteTheme.warning;
+                                        font-family: KiteTheme.font-mono;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+
+                                Text {
+                                    text: root.title-text;
+                                    color: KiteTheme.text-primary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: start;
+                                Rectangle {
+                                    width: 26px;
+                                    height: 26px;
+                                    border-radius: KiteTheme.radius-sm;
+                                    background: close-touch.has-hover ? KiteTheme.hover-bg : transparent;
+
+                                    Text {
+                                        text: "×";
+                                        color: close-touch.has-hover ? KiteTheme.danger : KiteTheme.text-secondary;
+                                        font-size: 15px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+
+                                    close-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.cancel-clicked(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 1px hairline separator
+                        Rectangle {
+                            height: 1px;
+                            background: KiteTheme.hairline;
+                        }
+
+                        Text {
+                            text: root.body-text;
+                            color: KiteTheme.text-secondary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        // Action footer: destructive Discard separated left, Cancel + primary Save grouped right
+                        HorizontalLayout {
+                            spacing: 8px;
+                            padding-top: 2px;
+
+                            ConfirmActionButton {
+                                label: root.discard-label;
+                                tone: 2;
+                                min-w: 84px;
+                                clicked => { root.discard-clicked(); }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
+                            ConfirmActionButton {
+                                label: root.cancel-label;
+                                tone: 0;
+                                min-w: 78px;
+                                clicked => { root.cancel-clicked(); }
+                            }
+
+                            ConfirmActionButton {
+                                label: root.save-label;
+                                tone: 1;
+                                min-w: 88px;
+                                clicked => { root.save-clicked(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

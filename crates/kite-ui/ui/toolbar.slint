@@ -92,8 +92,44 @@ component HairlineDivider inherits VerticalLayout {
     }
 }
 
+component ScrollNudgeButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 20px;
+    height: 26px;
+    border-radius: KiteTheme.radius-sm;
+    background: touch.has-hover && root.enabled ? KiteTheme.hover-bg : KiteTheme.sidebar-bg;
+    border-width: 1px;
+    border-color: KiteTheme.hairline-strong;
+    opacity: root.enabled ? 1.0 : 0.36;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    Text {
+        text: root.label;
+        color: KiteTheme.text-secondary;
+        font-family: KiteTheme.font-sans;
+        font-size: 12px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
 export component FloatingToolbar inherits Rectangle {
     in property <bool> visible-bar: true;
+    in property <length> max-bar-width: 1256px;
     in property <int> current-page: 1;
     in property <int> page-count: 0;
     in property <string> zoom-label: "100%";
@@ -158,7 +194,7 @@ export component FloatingToolbar inherits Rectangle {
     callback save-pdf();
 
     height: root.visible-bar ? 74px : 0px;
-    width: max(sketch-row.preferred-width, reader-row.preferred-width) + 20px;
+    width: min(max(260px, root.max-bar-width), max(sketch-row.preferred-width, reader-row.preferred-width) + 20px);
     border-radius: KiteTheme.radius-lg;
     background: KiteTheme.elevated-bg;
     border-width: root.visible-bar ? 1px : 0px;
@@ -170,17 +206,60 @@ export component FloatingToolbar inherits Rectangle {
     animate opacity { duration: KiteTheme.anim-fast; easing: ease-out; }
 
     VerticalLayout {
-        padding-top: 5px;
-        padding-bottom: 5px;
+        padding-top: 4px;
+        padding-bottom: 4px;
         padding-left: 10px;
         padding-right: 10px;
         spacing: 4px;
         alignment: center;
 
         // Top row: Sketch-Vector studio tools, style pills, undo/redo, and portable PDF save
-        sketch-row := HorizontalLayout {
+        sketch-row-wrap := HorizontalLayout {
+            height: 28px;
             spacing: 4px;
-            alignment: center;
+
+            if (sketch-row.preferred-width > sketch-row-wrap.width): VerticalLayout {
+                alignment: center;
+                ScrollNudgeButton {
+                    label: "‹";
+                    enabled: sketch-scroll.content-x < 0px;
+                    clicked => {
+                        sketch-scroll.content-x = clamp(
+                            sketch-scroll.content-x + 120px,
+                            min(0px, sketch-scroll-clip.width - sketch-row.preferred-width),
+                            0px
+                        );
+                    }
+                }
+            }
+
+            sketch-scroll-clip := Rectangle {
+                horizontal-stretch: 1;
+                height: 28px;
+                clip: true;
+
+                changed width => {
+                    sketch-scroll.content-x = clamp(
+                        sketch-scroll.content-x,
+                        min(0px, self.width - sketch-row.preferred-width),
+                        0px
+                    );
+                }
+
+                sketch-scroll := Flickable {
+                    width: 100%;
+                    height: 28px;
+                    interactive: true;
+                    content-width: sketch-row.preferred-width;
+                    content-height: 28px;
+
+                    sketch-row := HorizontalLayout {
+                        x: self.preferred-width < sketch-scroll-clip.width
+                            ? (sketch-scroll-clip.width - self.preferred-width) / 2
+                            : 0px;
+                        height: 28px;
+                        spacing: 4px;
+                        alignment: center;
 
             VerticalLayout {
                 alignment: center;
@@ -385,6 +464,24 @@ export component FloatingToolbar inherits Rectangle {
                     clicked => { root.save-pdf(); }
                 }
             }
+                    }
+                }
+            }
+
+            if (sketch-row.preferred-width > sketch-row-wrap.width): VerticalLayout {
+                alignment: center;
+                ScrollNudgeButton {
+                    label: "›";
+                    enabled: sketch-scroll.content-x > min(0px, sketch-scroll-clip.width - sketch-row.preferred-width);
+                    clicked => {
+                        sketch-scroll.content-x = clamp(
+                            sketch-scroll.content-x - 120px,
+                            min(0px, sketch-scroll-clip.width - sketch-row.preferred-width),
+                            0px
+                        );
+                    }
+                }
+            }
         }
 
         // Subtle 1px horizontal divider separating Sketch-Vector controls from Reader controls
@@ -394,9 +491,52 @@ export component FloatingToolbar inherits Rectangle {
         }
 
         // Bottom row: Page navigation, Zoom, Reading mode, Render preset, Pin Lasso, Print, Zen
-        reader-row := HorizontalLayout {
+        reader-row-wrap := HorizontalLayout {
+            height: 28px;
             spacing: 4px;
-            alignment: center;
+
+            if (reader-row.preferred-width > reader-row-wrap.width): VerticalLayout {
+                alignment: center;
+                ScrollNudgeButton {
+                    label: "‹";
+                    enabled: reader-scroll.content-x < 0px;
+                    clicked => {
+                        reader-scroll.content-x = clamp(
+                            reader-scroll.content-x + 120px,
+                            min(0px, reader-scroll-clip.width - reader-row.preferred-width),
+                            0px
+                        );
+                    }
+                }
+            }
+
+            reader-scroll-clip := Rectangle {
+                horizontal-stretch: 1;
+                height: 28px;
+                clip: true;
+
+                changed width => {
+                    reader-scroll.content-x = clamp(
+                        reader-scroll.content-x,
+                        min(0px, self.width - reader-row.preferred-width),
+                        0px
+                    );
+                }
+
+                reader-scroll := Flickable {
+                    width: 100%;
+                    height: 28px;
+                    interactive: true;
+                    content-width: reader-row.preferred-width;
+                    content-height: 28px;
+
+                    reader-row := HorizontalLayout {
+                        x: self.preferred-width < reader-scroll-clip.width
+                            ? (reader-scroll-clip.width - self.preferred-width) / 2
+                            : 0px;
+                        height: 28px;
+                        spacing: 4px;
+                        alignment: center;
 
             VerticalLayout {
                 alignment: center;
@@ -615,6 +755,24 @@ export component FloatingToolbar inherits Rectangle {
                     label: "Zen";
                     active: root.zen-mode;
                     clicked => { root.toggle-zen(); }
+                }
+            }
+                    }
+                }
+            }
+
+            if (reader-row.preferred-width > reader-row-wrap.width): VerticalLayout {
+                alignment: center;
+                ScrollNudgeButton {
+                    label: "›";
+                    enabled: reader-scroll.content-x > min(0px, reader-scroll-clip.width - reader-row.preferred-width);
+                    clicked => {
+                        reader-scroll.content-x = clamp(
+                            reader-scroll.content-x - 120px,
+                            min(0px, reader-scroll-clip.width - reader-row.preferred-width),
+                            0px
+                        );
+                    }
                 }
             }
         }

@@ -2,18 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
 
-use image::{DynamicImage, GrayImage, RgbImage};
-use kite_core_types::{DocId, PageIndex, PageRectPt, TextCharBox};
+use image::{DynamicImage, GrayImage, ImageReader, RgbImage};
+use kite_core_types::{DocId, PageIndex, PageRectPt, TextCharBox, MAX_ZOOM_PCT, MIN_ZOOM_PCT};
 use kite_pdf_engine::PdfEngine;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::page_export::{encode_png_rgba, render_page_at_dpi_rgba};
+use crate::page_export::{encode_png_rgba, render_page_at_dpi_rgba, validate_export_rgba_bytes};
 use crate::UtilsError;
 
 const EMU_PER_PT: f64 = 12_700.0;
@@ -101,6 +101,11 @@ pub fn export_pdf_to_pptx(
         .iter()
         .map(|&page_id| resolve_page_dimensions_pt(&doc, page_id))
         .collect();
+    if mode == PptxExportMode::LosslessVisualSlides {
+        for &(w_pt, h_pt) in &page_sizes {
+            validate_lossless_slide_budget(w_pt, h_pt, dpi)?;
+        }
+    }
     let (first_width_pt, first_height_pt) = page_sizes[0];
     let slide_width_emu = pt_to_emu_i64(first_width_pt).max(12_700);
     let slide_height_emu = pt_to_emu_i64(first_height_pt).max(12_700);
@@ -233,6 +238,7 @@ fn build_lossless_slide<W: Write + std::io::Seek>(
     options: SimpleFileOptions,
     mut slide_rels: Vec<RelEntry>,
 ) -> Result<(String, Vec<RelEntry>), UtilsError> {
+    validate_lossless_slide_budget(page_width_pt, page_height_pt, dpi)?;
     let (w_px, h_px, rgba) = render_page_at_dpi_rgba(engine, doc_id, page_index, dpi)?;
     let png_bytes = encode_png_rgba(&rgba, w_px, h_px)?;
     drop(rgba);
@@ -289,7 +295,7 @@ fn build_editable_slide<W: Write + std::io::Seek>(
 ) -> Result<(String, Vec<RelEntry>), UtilsError> {
     let chars = engine.extract_page_text(doc_id, page_index)?;
     let blocks = group_chars_into_blocks(&chars);
-    let images = extract_page_images_for_slide(doc, page_id, page_width_pt, page_height_pt);
+    let images = extract_page_images_for_slide(doc, page_id, page_width_pt, page_height_pt)?;
 
     let mut shape_xml = String::new();
     let mut next_shape_id: u32 = 2;
@@ -780,23 +786,62 @@ fn build_span(chars: &[TextCharBox]) -> Option<TextSpan> {
     })
 }
 
+fn validate_lossless_slide_budget(
+    width_pt: f64,
+    height_pt: f64,
+    dpi: u16,
+) -> Result<(), UtilsError> {
+    if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
+        return Err(UtilsError::ImageEncode(format!(
+            "invalid page dimensions ({width_pt} x {height_pt} pt) for raster slide export"
+        )));
+    }
+    let raw_zoom = (u32::from(dpi) * 100 + 36) / 72;
+    let clamped_zoom = raw_zoom.clamp(u32::from(MIN_ZOOM_PCT), u32::from(MAX_ZOOM_PCT));
+    let base_scale = f64::from(clamped_zoom) / 100.0;
+    let upscale = if u32::from(dpi) > 432 {
+        f64::from(dpi) / 432.0
+    } else {
+        1.0
+    };
+    let est_w = conservative_scaled_px(width_pt * base_scale * upscale)?;
+    let est_h = conservative_scaled_px(height_pt * base_scale * upscale)?;
+    let _ = validate_export_rgba_bytes(est_w, est_h)?;
+    Ok(())
+}
+
+fn conservative_scaled_px(raw: f64) -> Result<u32, UtilsError> {
+    if !raw.is_finite() || raw <= 0.0 || raw > f64::from(u32::MAX) {
+        return Err(UtilsError::ImageEncode(String::from(
+            "estimated slide pixel dimensions exceed supported RGBA bounds",
+        )));
+    }
+    let floored = raw.floor().max(1.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "floored is verified finite and strictly within 1.0..=u32::MAX"
+    )]
+    Ok(floored as u32)
+}
+
 fn extract_page_images_for_slide(
     doc: &Document,
     page_id: ObjectId,
     page_width_pt: f64,
     page_height_pt: f64,
-) -> Vec<ExtractedImageAsset> {
+) -> Result<Vec<ExtractedImageAsset>, UtilsError> {
     let Ok(page_dict) = doc.get_dictionary(page_id) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(res_obj) = find_inherited_attr(doc, page_dict, b"Resources") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok((_, Object::Dictionary(resources))) = doc.dereference(&res_obj) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(xobject_dict) = doc.get_dict_in_dict(resources, b"XObject") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     let placements = extract_image_placements(doc, page_id, page_height_pt);
@@ -809,7 +854,7 @@ fn extract_page_images_for_slide(
         if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image") {
             continue;
         }
-        let Some((img_w, img_h, png_bytes)) = decode_pdf_image_stream_to_png(stream) else {
+        let Some((img_w, img_h, png_bytes)) = decode_pdf_image_stream_to_png(stream)? else {
             continue;
         };
 
@@ -839,7 +884,7 @@ fn extract_page_images_for_slide(
         assets.push(ExtractedImageAsset { png_bytes, rect_pt });
     }
 
-    assets
+    Ok(assets)
 }
 
 #[expect(
@@ -927,19 +972,52 @@ fn mul_matrix(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-fn decode_pdf_image_stream_to_png(stream: &Stream) -> Option<(u32, u32, Vec<u8>)> {
-    let width = u32::try_from(stream.dict.get(b"Width").and_then(Object::as_i64).ok()?).ok()?;
-    let height = u32::try_from(stream.dict.get(b"Height").and_then(Object::as_i64).ok()?).ok()?;
+fn decode_pdf_image_stream_to_png(
+    stream: &Stream,
+) -> Result<Option<(u32, u32, Vec<u8>)>, UtilsError> {
+    let Some(width) = stream
+        .dict
+        .get(b"Width")
+        .and_then(Object::as_i64)
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(height) = stream
+        .dict
+        .get(b"Height")
+        .and_then(Object::as_i64)
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
     if width == 0 || height == 0 {
-        return None;
+        return Ok(None);
     }
+
+    let _ = validate_export_rgba_bytes(width, height)?;
 
     let filters = stream.filters().unwrap_or_default();
     if filters == [b"DCTDecode".as_slice()] {
-        let img = image::load_from_memory(&stream.content).ok()?;
+        let Ok(reader) = ImageReader::new(Cursor::new(&stream.content)).with_guessed_format()
+        else {
+            return Ok(None);
+        };
+        let Ok((actual_w, actual_h)) = reader.into_dimensions() else {
+            return Ok(None);
+        };
+        let _ = validate_export_rgba_bytes(actual_w, actual_h)?;
+
+        let Ok(img) = image::load_from_memory(&stream.content) else {
+            return Ok(None);
+        };
+        let (decoded_w, decoded_h) = (img.width(), img.height());
+        let _ = validate_export_rgba_bytes(decoded_w, decoded_h)?;
         let rgba = img.to_rgba8();
-        let png = encode_png_rgba(rgba.as_raw(), width, height).ok()?;
-        return Some((width, height, png));
+        let png = encode_png_rgba(rgba.as_raw(), decoded_w, decoded_h)?;
+        return Ok(Some((decoded_w, decoded_h, png)));
     }
 
     let bpc = stream
@@ -948,34 +1026,43 @@ fn decode_pdf_image_stream_to_png(stream: &Stream) -> Option<(u32, u32, Vec<u8>)
         .and_then(Object::as_i64)
         .unwrap_or(8);
     if bpc != 8 {
-        return None;
+        return Ok(None);
     }
 
-    let raw = stream
-        .decompressed_content_with_limit(MAX_IMAGE_STREAM_BYTES)
-        .ok()?;
-    let cs = stream
-        .dict
-        .get(b"ColorSpace")
-        .and_then(Object::as_name)
-        .ok()?;
+    let Ok(raw) = stream.decompressed_content_with_limit(MAX_IMAGE_STREAM_BYTES) else {
+        return Ok(None);
+    };
+    let Ok(cs) = stream.dict.get(b"ColorSpace").and_then(Object::as_name) else {
+        return Ok(None);
+    };
 
-    let px_count = usize::try_from(width)
-        .ok()?
-        .checked_mul(usize::try_from(height).ok()?)?;
+    let (Some(w_usize), Some(h_usize)) =
+        (usize::try_from(width).ok(), usize::try_from(height).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(px_count) = w_usize.checked_mul(h_usize) else {
+        return Ok(None);
+    };
     let dyn_img = match cs {
-        b"DeviceRGB" if raw.len() == px_count.checked_mul(3)? => {
-            DynamicImage::ImageRgb8(RgbImage::from_raw(width, height, raw)?)
+        b"DeviceRGB" if px_count.checked_mul(3) == Some(raw.len()) => {
+            let Some(rgb) = RgbImage::from_raw(width, height, raw) else {
+                return Ok(None);
+            };
+            DynamicImage::ImageRgb8(rgb)
         }
         b"DeviceGray" if raw.len() == px_count => {
-            DynamicImage::ImageLuma8(GrayImage::from_raw(width, height, raw)?)
+            let Some(gray) = GrayImage::from_raw(width, height, raw) else {
+                return Ok(None);
+            };
+            DynamicImage::ImageLuma8(gray)
         }
-        _ => return None,
+        _ => return Ok(None),
     };
 
     let rgba = dyn_img.to_rgba8();
-    let png = encode_png_rgba(rgba.as_raw(), width, height).ok()?;
-    Some((width, height, png))
+    let png = encode_png_rgba(rgba.as_raw(), width, height)?;
+    Ok(Some((width, height, png)))
 }
 
 #[expect(

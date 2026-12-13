@@ -17,6 +17,10 @@ use kite_sketch::{ElementId, InkSample, SketchElement, SketchFontFamily, SketchK
 
 use crate::workspace::TabDocument;
 
+const EMBEDDED_MATH_SNAP_ONNX: &[u8] =
+    include_bytes!("../../../assets/models/stroke_math_snap.onnx");
+const EMBEDDED_MATH_SNAP_VOCAB: &str = include_str!("../../../assets/models/stroke_vocab.json");
+
 /// Whether on-demand OCR crops should run classical deskewing before recognition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -456,6 +460,7 @@ pub fn beautify_writing_in_tab(
 #[derive(Debug)]
 pub struct MlBridge {
     models_dir: Option<PathBuf>,
+    explicit_models_dir: bool,
     math_snap: Option<MathSnapEngine>,
     ocr_engine: Option<SelectionOcrEngine>,
     idle_timeout: Duration,
@@ -472,6 +477,7 @@ impl MlBridge {
     pub fn new() -> Self {
         Self {
             models_dir: discover_models_dir(),
+            explicit_models_dir: false,
             math_snap: None,
             ocr_engine: None,
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_UNLOAD_SECS),
@@ -482,6 +488,7 @@ impl MlBridge {
     pub fn with_models_dir(models_dir: PathBuf, idle_timeout: Duration) -> Self {
         Self {
             models_dir: Some(models_dir),
+            explicit_models_dir: true,
             math_snap: None,
             ocr_engine: None,
             idle_timeout,
@@ -509,13 +516,18 @@ impl MlBridge {
 
     fn ensure_math_snap(&mut self) -> Result<&MathSnapEngine, MlError> {
         if self.math_snap.is_none() {
-            let dir = self.models_dir.as_ref().ok_or_else(|| {
-                MlError::ModelNotFound("assets/models directory not found".to_owned())
-            })?;
-            let engine = MathSnapEngine::load(
-                &dir.join("stroke_math_snap.onnx"),
-                &dir.join("stroke_vocab.json"),
-            )?;
+            let engine = if let Some(ref dir) = self.models_dir {
+                if has_stroke_model(dir) || self.explicit_models_dir {
+                    MathSnapEngine::load(
+                        &dir.join("stroke_math_snap.onnx"),
+                        &dir.join("stroke_vocab.json"),
+                    )?
+                } else {
+                    MathSnapEngine::from_bytes(EMBEDDED_MATH_SNAP_ONNX, EMBEDDED_MATH_SNAP_VOCAB)?
+                }
+            } else {
+                MathSnapEngine::from_bytes(EMBEDDED_MATH_SNAP_ONNX, EMBEDDED_MATH_SNAP_VOCAB)?
+            };
             self.math_snap = Some(engine);
         }
         self.math_snap
@@ -709,6 +721,7 @@ mod tests {
             }],
             outline: Vec::new(),
             current_page: 0,
+            scroll_x_px: 0.0,
             scroll_y_px: 0.0,
             zoom: ZoomMode::default(),
             effective_zoom_pct: 100,
@@ -720,6 +733,10 @@ mod tests {
             annotations,
             undo_redo: UndoRedoStack::new(),
             source_bytes: None,
+            was_encrypted: false,
+            unlocked_passcode: None,
+            unlocked_encrypt_mode: None,
+            unlocked_permissions: None,
             dirty: false,
         }
     }
@@ -885,5 +902,76 @@ mod tests {
             .maybe_auto_beautify_stroke(&mut tab, 43, 200, 0.9999)
             .expect("auto check");
         assert!(auto_res.is_none());
+    }
+
+    #[test]
+    fn default_bridge_snaps_and_beautifies_via_embedded_weights_without_disk_dir() {
+        let pts = [
+            (82.0_f32, 14.0_f32),
+            (20.0, 14.0),
+            (56.0, 50.0),
+            (20.0, 86.0),
+            (82.0, 86.0),
+        ];
+        let samples: Vec<InkSample> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| InkSample {
+                point: Point2D { x, y },
+                pressure: 0.8,
+                timestamp_ms: u64::try_from(i).unwrap_or(0) * 10,
+            })
+            .collect();
+
+        // Simulate standalone binary with zero `assets/models/` directory on disk.
+        let mut embedded_bridge = MlBridge::new();
+        embedded_bridge.models_dir = None;
+        embedded_bridge.explicit_models_dir = false;
+
+        let mut tab = sample_tab_with_ink(samples.clone());
+        let outcome = embedded_bridge
+            .snap_tab_ink(&mut tab, Some(42), 99)
+            .expect("embedded math snap should succeed without disk models_dir");
+        assert_eq!(outcome.symbol, "∑");
+        assert!(matches!(
+            tab.annotations.elements[0].kind,
+            SketchKind::FreeText { ref text, .. } if text == "∑"
+        ));
+
+        // Also confirm beautify_tab_writing succeeds using embedded weights on fresh MlBridge::new().
+        let mut default_bridge = MlBridge::new();
+        default_bridge.models_dir = None;
+        let mut beautify_tab = sample_tab_with_ink(samples);
+        let mut next_id = 100;
+        let summary = default_bridge
+            .beautify_tab_writing(
+                &mut beautify_tab,
+                None,
+                Some(42),
+                &mut next_id,
+                BeautifyConfig {
+                    min_confidence: 0.72,
+                },
+            )
+            .expect("embedded beautify should succeed without disk models_dir");
+        assert!(
+            summary.recognized_count >= 1,
+            "expected at least one decoded symbol via embedded weights"
+        );
+
+        // Explicit missing `with_models_dir` still fails with ModelNotFound rather than falling back.
+        let mut explicit_missing = MlBridge::with_models_dir(
+            PathBuf::from("/nonexistent/kite_models"),
+            Duration::from_secs(300),
+        );
+        let mut missing_tab = sample_tab_with_ink(vec![InkSample {
+            point: Point2D { x: 10.0, y: 10.0 },
+            pressure: 0.8,
+            timestamp_ms: 0,
+        }]);
+        assert!(matches!(
+            explicit_missing.snap_tab_ink(&mut missing_tab, Some(42), 101),
+            Err(MlError::ModelNotFound(_))
+        ));
     }
 }

@@ -12,7 +12,7 @@ use kite_sketch::{
     StrokePattern, VectorOp,
 };
 
-use crate::compositor::PageLayoutRect;
+use crate::compositor::{PageLayoutRect, ViewportWindow};
 use crate::stylus::SketchTool;
 use crate::UiError;
 
@@ -91,6 +91,31 @@ pub fn page_pt_to_viewport_px(
     rotation_steps_cw: u8,
     pt: Point2D,
 ) -> Point2D {
+    page_pt_to_viewport_px_2d(layout, 0.0, scroll_y_px, rotation_steps_cw, pt)
+}
+
+/// Converts a top-down PDF page coordinate (`pt`) on `layout` into 2D-scrolled viewport-local pixels.
+#[expect(
+    clippy::similar_names,
+    reason = "explicit horizontal and vertical scroll offsets"
+)]
+pub fn page_pt_to_viewport_px_2d(
+    layout: &PageLayoutRect,
+    scroll_x_px: f32,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+    pt: Point2D,
+) -> Point2D {
+    let safe_scroll_x = if scroll_x_px.is_finite() {
+        scroll_x_px.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_scroll_y = if scroll_y_px.is_finite() {
+        scroll_y_px.max(0.0)
+    } else {
+        0.0
+    };
     let scale = layout.scale_px_per_pt.max(0.01);
     let sx = pt.x * scale;
     let sy = pt.y * scale;
@@ -101,12 +126,12 @@ pub fn page_pt_to_viewport_px(
         _ => (sx, sy),
     };
     Point2D {
-        x: layout.x_px + dx,
-        y: layout.y_px - scroll_y_px + dy,
+        x: layout.x_px - safe_scroll_x + dx,
+        y: layout.y_px - safe_scroll_y + dy,
     }
 }
 
-/// Maps a viewport-local pixel coordinate `(vp_x_px, vp_y_px)` to `(page_index, page_pt)`.
+/// Maps a viewport-local pixel coordinate `(horiz_px, vert_px)` to `(page_index, page_pt)`.
 ///
 /// Returns `None` if the point lies outside every laid-out page card.
 pub fn viewport_px_to_page_pt(
@@ -116,16 +141,46 @@ pub fn viewport_px_to_page_pt(
     horiz_px: f32,
     vert_px: f32,
 ) -> Option<(PageIndex, Point2D)> {
+    viewport_px_to_page_pt_2d(
+        layouts,
+        0.0,
+        scroll_y_px,
+        rotation_steps_cw,
+        horiz_px,
+        vert_px,
+    )
+}
+
+/// Maps a 2D-scrolled viewport-local pixel coordinate `(horiz_px, vert_px)` to `(page_index, page_pt)`.
+///
+/// Returns `None` if the point lies outside every laid-out page card.
+#[expect(
+    clippy::similar_names,
+    reason = "explicit horizontal and vertical scroll offsets"
+)]
+pub fn viewport_px_to_page_pt_2d(
+    layouts: &[PageLayoutRect],
+    scroll_x_px: f32,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+    horiz_px: f32,
+    vert_px: f32,
+) -> Option<(PageIndex, Point2D)> {
     if !horiz_px.is_finite() || !vert_px.is_finite() {
         return None;
     }
-    let safe_scroll = if scroll_y_px.is_finite() {
+    let safe_scroll_x = if scroll_x_px.is_finite() {
+        scroll_x_px.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_scroll_y = if scroll_y_px.is_finite() {
         scroll_y_px.max(0.0)
     } else {
         0.0
     };
-    let canvas_x = horiz_px;
-    let canvas_y = vert_px + safe_scroll;
+    let canvas_x = horiz_px + safe_scroll_x;
+    let canvas_y = vert_px + safe_scroll_y;
 
     let layout = layouts.iter().find(|r| {
         canvas_x >= r.x_px
@@ -165,23 +220,70 @@ pub fn build_pane_sketch_overlays(
     rotation_steps_cw: u8,
     live_preview: Option<LiveSketchPreview<'_>>,
 ) -> (PaneSketchOverlay, Vec<UiSketchPath>) {
-    if layouts.is_empty() || !viewport_h_px.is_finite() || viewport_h_px <= 0.0 {
+    build_pane_sketch_overlays_2d(
+        doc,
+        layouts,
+        ViewportWindow {
+            scroll_x_px: 0.0,
+            scroll_y_px,
+            width_px: f32::MAX,
+            height_px: viewport_h_px,
+        },
+        rotation_steps_cw,
+        live_preview,
+    )
+}
+
+/// Builds 2D-scrolled viewport-positioned [`UiSketchPath`] and [`UiSketchText`] overlays,
+/// culling pages outside `viewport` horizontally and vertically.
+pub fn build_pane_sketch_overlays_2d(
+    doc: &SketchDocument,
+    layouts: &[PageLayoutRect],
+    viewport: ViewportWindow,
+    rotation_steps_cw: u8,
+    live_preview: Option<LiveSketchPreview<'_>>,
+) -> (PaneSketchOverlay, Vec<UiSketchPath>) {
+    if layouts.is_empty()
+        || !viewport.width_px.is_finite()
+        || viewport.width_px <= 0.0
+        || !viewport.height_px.is_finite()
+        || viewport.height_px <= 0.0
+    {
         return (PaneSketchOverlay::default(), Vec::new());
     }
 
-    let safe_scroll = if scroll_y_px.is_finite() {
-        scroll_y_px.max(0.0)
+    let safe_scroll_x = if viewport.scroll_x_px.is_finite() {
+        viewport.scroll_x_px.max(0.0)
     } else {
         0.0
     };
-    let vis_top = (safe_scroll - 200.0).max(0.0);
-    let vis_bottom = safe_scroll + viewport_h_px + 200.0;
+    let safe_scroll_y = if viewport.scroll_y_px.is_finite() {
+        viewport.scroll_y_px.max(0.0)
+    } else {
+        0.0
+    };
+    let vis_left = (safe_scroll_x - 200.0).max(0.0);
+    let vis_right = if viewport.width_px >= f32::MAX - safe_scroll_x - 200.0 {
+        f32::MAX
+    } else {
+        safe_scroll_x + viewport.width_px + 200.0
+    };
+    let vis_top = (safe_scroll_y - 200.0).max(0.0);
+    let vis_bottom = if viewport.height_px >= f32::MAX - safe_scroll_y - 200.0 {
+        f32::MAX
+    } else {
+        safe_scroll_y + viewport.height_px + 200.0
+    };
 
     let mut overlay = PaneSketchOverlay::default();
     let mut live_paths = Vec::new();
 
     for layout in layouts {
-        if layout.y_px + layout.height_px <= vis_top || layout.y_px >= vis_bottom {
+        if layout.y_px + layout.height_px <= vis_top
+            || layout.y_px >= vis_bottom
+            || layout.x_px + layout.width_px <= vis_left
+            || layout.x_px >= vis_right
+        {
             continue;
         }
 
@@ -189,7 +291,8 @@ pub fn build_pane_sketch_overlays(
             append_element_to_overlay(
                 element,
                 layout,
-                safe_scroll,
+                safe_scroll_x,
+                safe_scroll_y,
                 rotation_steps_cw,
                 &mut overlay,
             );
@@ -200,7 +303,8 @@ pub fn build_pane_sketch_overlays(
                 doc,
                 preview,
                 layout,
-                safe_scroll,
+                safe_scroll_x,
+                safe_scroll_y,
                 rotation_steps_cw,
                 &mut live_paths,
             );
@@ -215,6 +319,22 @@ pub fn build_pane_sketch_overlays(
 pub fn build_selection_box_overlay(
     element: &SketchElement,
     layout: &PageLayoutRect,
+    scroll_y_px: f32,
+    rotation_steps_cw: u8,
+) -> Option<UiSketchPath> {
+    build_selection_box_overlay_2d(element, layout, 0.0, scroll_y_px, rotation_steps_cw)
+}
+
+/// Builds a dashed cobalt (`#0a84ff`, alpha `220`) selection rectangle overlay path
+/// around `element`'s rendered bounding box in 2D-scrolled viewport coordinates.
+#[expect(
+    clippy::similar_names,
+    reason = "explicit horizontal and vertical scroll offsets"
+)]
+pub fn build_selection_box_overlay_2d(
+    element: &SketchElement,
+    layout: &PageLayoutRect,
+    scroll_x_px: f32,
     scroll_y_px: f32,
     rotation_steps_cw: u8,
 ) -> Option<UiSketchPath> {
@@ -250,7 +370,13 @@ pub fn build_selection_box_overlay(
     if dashed_ops.is_empty() {
         return None;
     }
-    let path_data = vector_ops_to_svg_path(&dashed_ops, layout, scroll_y_px, rotation_steps_cw);
+    let path_data = vector_ops_to_svg_path(
+        &dashed_ops,
+        layout,
+        scroll_x_px,
+        scroll_y_px,
+        rotation_steps_cw,
+    );
     if path_data.is_empty() {
         return None;
     }
@@ -268,7 +394,8 @@ fn append_live_preview_for_page(
     doc: &SketchDocument,
     preview: LiveSketchPreview<'_>,
     layout: &PageLayoutRect,
-    scroll_y_px: f32,
+    scroll_x: f32,
+    scroll_y: f32,
     rotation_steps_cw: u8,
     out_paths: &mut Vec<UiSketchPath>,
 ) {
@@ -278,7 +405,7 @@ fn append_live_preview_for_page(
             .find(|e| e.id == selected_id)
         {
             if let Some(selection_path) =
-                build_selection_box_overlay(elem, layout, scroll_y_px, rotation_steps_cw)
+                build_selection_box_overlay_2d(elem, layout, scroll_x, scroll_y, rotation_steps_cw)
             {
                 out_paths.push(selection_path);
             }
@@ -299,7 +426,8 @@ fn append_live_preview_for_page(
             append_element_to_overlay(
                 &temp_element,
                 layout,
-                scroll_y_px,
+                scroll_x,
+                scroll_y,
                 rotation_steps_cw,
                 &mut temp_overlay,
             );
@@ -310,9 +438,20 @@ fn append_live_preview_for_page(
                 let dx = tip.x - last.point.x;
                 let dy = tip.y - last.point.y;
                 if (dx * dx + dy * dy) > 0.01 {
-                    let p0 =
-                        page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, last.point);
-                    let p1 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, tip);
+                    let p0 = page_pt_to_viewport_px_2d(
+                        layout,
+                        scroll_x,
+                        scroll_y,
+                        rotation_steps_cw,
+                        last.point,
+                    );
+                    let p1 = page_pt_to_viewport_px_2d(
+                        layout,
+                        scroll_x,
+                        scroll_y,
+                        rotation_steps_cw,
+                        tip,
+                    );
                     let opacity = style.opacity.clamp(0.0, 1.0);
                     let mut path_data = String::with_capacity(40);
                     let _ = write!(
@@ -341,7 +480,8 @@ fn append_live_preview_for_page(
                 append_element_to_overlay(
                     &temp_element,
                     layout,
-                    scroll_y_px,
+                    scroll_x,
+                    scroll_y,
                     rotation_steps_cw,
                     &mut temp_overlay,
                 );
@@ -394,7 +534,8 @@ pub fn build_shape_element(
 fn vector_ops_to_svg_path(
     ops: &[VectorOp],
     layout: &PageLayoutRect,
-    scroll_y_px: f32,
+    scroll_x: f32,
+    scroll_y: f32,
     rotation_steps_cw: u8,
 ) -> String {
     let mut svg = String::with_capacity(ops.len() * 24);
@@ -404,17 +545,22 @@ fn vector_ops_to_svg_path(
         }
         match *op {
             VectorOp::MoveTo(pt) => {
-                let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
+                let p =
+                    page_pt_to_viewport_px_2d(layout, scroll_x, scroll_y, rotation_steps_cw, pt);
                 let _ = write!(svg, "M {:.2} {:.2}", p.x, p.y);
             }
             VectorOp::LineTo(pt) => {
-                let p = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, pt);
+                let p =
+                    page_pt_to_viewport_px_2d(layout, scroll_x, scroll_y, rotation_steps_cw, pt);
                 let _ = write!(svg, "L {:.2} {:.2}", p.x, p.y);
             }
             VectorOp::CubicTo { c1, c2, to } => {
-                let p1 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c1);
-                let p2 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, c2);
-                let p3 = page_pt_to_viewport_px(layout, scroll_y_px, rotation_steps_cw, to);
+                let p1 =
+                    page_pt_to_viewport_px_2d(layout, scroll_x, scroll_y, rotation_steps_cw, c1);
+                let p2 =
+                    page_pt_to_viewport_px_2d(layout, scroll_x, scroll_y, rotation_steps_cw, c2);
+                let p3 =
+                    page_pt_to_viewport_px_2d(layout, scroll_x, scroll_y, rotation_steps_cw, to);
                 let _ = write!(
                     svg,
                     "C {:.2} {:.2} {:.2} {:.2} {:.2} {:.2}",
@@ -433,7 +579,8 @@ fn vector_ops_to_svg_path(
 fn append_element_to_overlay(
     element: &SketchElement,
     layout: &PageLayoutRect,
-    scroll_y_px: f32,
+    scroll_x: f32,
+    scroll_y: f32,
     rotation_steps_cw: u8,
     overlay: &mut PaneSketchOverlay,
 ) {
@@ -445,7 +592,7 @@ fn append_element_to_overlay(
         if vpath.ops.is_empty() {
             continue;
         }
-        let svg = vector_ops_to_svg_path(&vpath.ops, layout, scroll_y_px, rotation_steps_cw);
+        let svg = vector_ops_to_svg_path(&vpath.ops, layout, scroll_x, scroll_y, rotation_steps_cw);
 
         let (stroke_color, stroke_width_px) = match vpath.stroke {
             Some((c, w_pt)) => (c, (w_pt * scale).max(0.5)),
@@ -462,18 +609,20 @@ fn append_element_to_overlay(
     }
 
     if let Some(text_plan) = &plan.text {
-        let top_left = page_pt_to_viewport_px(
+        let top_left = page_pt_to_viewport_px_2d(
             layout,
-            scroll_y_px,
+            scroll_x,
+            scroll_y,
             rotation_steps_cw,
             Point2D {
                 x: text_plan.bounds_pt.left,
                 y: text_plan.bounds_pt.top,
             },
         );
-        let bottom_right = page_pt_to_viewport_px(
+        let bottom_right = page_pt_to_viewport_px_2d(
             layout,
-            scroll_y_px,
+            scroll_x,
+            scroll_y,
             rotation_steps_cw,
             Point2D {
                 x: text_plan.bounds_pt.right,
@@ -993,5 +1142,90 @@ mod tests {
             assert!(stack.redo(&mut doc));
             assert_eq!(doc.elements.len(), expected);
         }
+    }
+
+    #[test]
+    fn coordinate_roundtrip_and_overlays_handle_2d_horizontal_scroll() {
+        let layouts = vec![PageLayoutRect {
+            page_index: 0,
+            x_px: 16.0,
+            y_px: 16.0,
+            width_px: 1190.0,
+            height_px: 1684.0,
+            scale_px_per_pt: 2.0,
+        }];
+        let orig = Point2D { x: 240.0, y: 150.0 };
+        let scroll_x = 320.0;
+        let scroll_y = 140.0;
+        let vp = page_pt_to_viewport_px_2d(&layouts[0], scroll_x, scroll_y, 0, orig);
+        assert!(
+            (vp.x - (16.0 - scroll_x + 480.0)).abs() < 0.01,
+            "horizontal scroll subtracted from viewport x"
+        );
+        assert!(
+            (vp.y - (16.0 - scroll_y + 300.0)).abs() < 0.01,
+            "vertical scroll subtracted from viewport y"
+        );
+
+        let mapped = viewport_px_to_page_pt_2d(&layouts, scroll_x, scroll_y, 0, vp.x, vp.y);
+        assert!(mapped.is_some(), "2D scrolled point maps back to page");
+        let (pg, pt) = mapped.unwrap_or((99, Point2D { x: 0.0, y: 0.0 }));
+        assert_eq!(pg, 0);
+        assert!((pt.x - orig.x).abs() < 0.05, "x roundtrips with scroll_x");
+        assert!((pt.y - orig.y).abs() < 0.05, "y roundtrips with scroll_y");
+
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 5,
+            page_index: 0,
+            seed: 3,
+            kind: SketchKind::FreeText {
+                bounds: PageRectPt {
+                    left: 200.0,
+                    top: 100.0,
+                    right: 350.0,
+                    bottom: 140.0,
+                },
+                text: String::from("2D Pan"),
+                font: SketchFontFamily::Roboto,
+                font_size_pt: 12.0,
+            },
+            style: SketchStyle::default(),
+        });
+
+        let (visible_overlay, _) = build_pane_sketch_overlays_2d(
+            &doc,
+            &layouts,
+            ViewportWindow {
+                scroll_x_px: scroll_x,
+                scroll_y_px: scroll_y,
+                width_px: 600.0,
+                height_px: 500.0,
+            },
+            0,
+            None,
+        );
+        assert_eq!(visible_overlay.texts.len(), 1, "visible 2D page emits text");
+        assert!(
+            (visible_overlay.texts[0].x_px - (16.0 - scroll_x + 400.0)).abs() < 0.1,
+            "text x offset reflects scroll_x"
+        );
+
+        let (culled_overlay, _) = build_pane_sketch_overlays_2d(
+            &doc,
+            &layouts,
+            ViewportWindow {
+                scroll_x_px: 2000.0,
+                scroll_y_px: scroll_y,
+                width_px: 600.0,
+                height_px: 500.0,
+            },
+            0,
+            None,
+        );
+        assert!(
+            culled_overlay.texts.is_empty(),
+            "horizontally off-screen page is culled from overlay"
+        );
     }
 }

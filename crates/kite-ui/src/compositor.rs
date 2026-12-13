@@ -15,6 +15,52 @@ use crate::UiError;
 /// Spacing between adjacent pages and canvas edges in logical pixels.
 pub const PAGE_GAP_PX: f32 = 16.0;
 
+/// Visible viewport rectangle in document-canvas pixel coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportWindow {
+    /// Horizontal scroll offset in device-independent pixels.
+    pub scroll_x_px: f32,
+    /// Vertical scroll offset in device-independent pixels.
+    pub scroll_y_px: f32,
+    /// Visible viewport width in device-independent pixels.
+    pub width_px: f32,
+    /// Visible viewport height in device-independent pixels.
+    pub height_px: f32,
+}
+
+/// Per-pass rendering configuration for [`compose_visible_tiles_in_viewport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileComposeConfig {
+    /// Effective zoom percentage clamped to `MIN_ZOOM_PCT..=MAX_ZOOM_PCT`.
+    pub zoom_pct: u16,
+    /// Document rendering optimization preset.
+    pub preset: RenderPreset,
+    /// Clockwise page rotation in 90-degree increments (`0..4`).
+    pub rotation_steps_cw: u8,
+    /// Optional pure-Rust classical CV filters applied per visible tile.
+    pub filters: TileFilterOptions,
+}
+
+impl Default for TileComposeConfig {
+    fn default() -> Self {
+        Self {
+            zoom_pct: 100,
+            preset: RenderPreset::default(),
+            rotation_steps_cw: 0,
+            filters: TileFilterOptions::default(),
+        }
+    }
+}
+
+/// Returns the maximum horizontal canvas extent in logical pixels across `layouts`,
+/// including the trailing [`PAGE_GAP_PX`] margin.
+pub fn max_content_width_px(layouts: &[PageLayoutRect]) -> f32 {
+    layouts
+        .iter()
+        .map(|r| r.x_px + r.width_px + PAGE_GAP_PX)
+        .fold(0.0_f32, f32::max)
+}
+
 /// Target zoom percentage (`250%`) used to capture crisp Exam-Mode Pin Snippet crops.
 const PIN_CAPTURE_ZOOM_PCT: u16 = 250;
 
@@ -283,94 +329,178 @@ pub fn compose_visible_tiles_with_filters(
     rotation_steps_cw: u8,
     filters: TileFilterOptions,
 ) -> Result<Vec<ComposedTile>, UiError> {
-    if layouts.is_empty() || !viewport_h_px.is_finite() || viewport_h_px <= 0.0 {
+    compose_visible_tiles_in_viewport(
+        engine,
+        doc_id,
+        layouts,
+        ViewportWindow {
+            scroll_x_px: 0.0,
+            scroll_y_px,
+            width_px: f32::MAX,
+            height_px: viewport_h_px,
+        },
+        TileComposeConfig {
+            zoom_pct,
+            preset,
+            rotation_steps_cw,
+            filters,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct TileCullRect {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+fn compose_layout_tiles(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    layout: &PageLayoutRect,
+    cull: TileCullRect,
+    config: TileComposeConfig,
+    tiles: &mut Vec<ComposedTile>,
+) -> Result<(), UiError> {
+    let rot = config.rotation_steps_cw % 4;
+    let disp_px_w = positive_rounded_u32(layout.width_px);
+    let disp_px_h = positive_rounded_u32(layout.height_px);
+    let (raw_px_w, raw_px_h) = if rot % 2 == 1 {
+        (disp_px_h, disp_px_w)
+    } else {
+        (disp_px_w, disp_px_h)
+    };
+
+    let cols = raw_px_w.div_ceil(TILE_SIZE_PX);
+    let rows = raw_px_h.div_ceil(TILE_SIZE_PX);
+
+    for row in 0..rows {
+        let Ok(row_u16) = u16::try_from(row) else {
+            break;
+        };
+        for col in 0..cols {
+            let Ok(col_u16) = u16::try_from(col) else {
+                break;
+            };
+
+            let raw_x = col * TILE_SIZE_PX;
+            let raw_y = row * TILE_SIZE_PX;
+            let raw_w = (raw_px_w - raw_x).min(TILE_SIZE_PX);
+            let raw_h = (raw_px_h - raw_y).min(TILE_SIZE_PX);
+            let (disp_x, disp_y, disp_w, disp_h) =
+                rotated_subrect(raw_x, raw_y, raw_w, raw_h, raw_px_w, raw_px_h, rot);
+
+            let tile_screen_left = layout.x_px + u32_to_f32_px(disp_x);
+            let tile_screen_right = tile_screen_left + u32_to_f32_px(disp_w);
+            let tile_screen_top = layout.y_px + u32_to_f32_px(disp_y);
+            let tile_screen_bottom = tile_screen_top + u32_to_f32_px(disp_h);
+            if tile_screen_bottom <= cull.top
+                || tile_screen_top >= cull.bottom
+                || tile_screen_right <= cull.left
+                || tile_screen_left >= cull.right
+            {
+                continue;
+            }
+
+            let key = TileKey {
+                doc_id,
+                page_index: layout.page_index,
+                tile_x: col_u16,
+                tile_y: row_u16,
+                zoom_pct: config.zoom_pct,
+            };
+            let bitmap = engine.get_or_render_tile(RenderRequest {
+                key,
+                priority: TilePriority::Visible,
+                preset: config.preset,
+            })?;
+
+            let image = bitmap_to_filtered_rotated_slint_image(&bitmap, rot, config.filters);
+            tiles.push(ComposedTile {
+                key,
+                x_px: tile_screen_left,
+                y_px: tile_screen_top,
+                width_px: u32_to_f32_px(disp_w),
+                height_px: u32_to_f32_px(disp_h),
+                image,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Composes visible `512x512` PDF tiles intersecting the 2D `viewport` window,
+/// culling off-screen pages and off-screen tile columns/rows before rasterization.
+///
+/// Emits [`ComposedTile::x_px`] and [`ComposedTile::y_px`] in document-canvas coordinates
+/// (subtracting `scroll_x_px` / `scroll_y_px` is handled by the Slint viewport surface).
+///
+/// # Errors
+/// Returns [`UiError::Engine`] if `PDFium` fails to rasterize a visible tile or `doc_id` is invalid.
+pub fn compose_visible_tiles_in_viewport(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    layouts: &[PageLayoutRect],
+    viewport: ViewportWindow,
+    config: TileComposeConfig,
+) -> Result<Vec<ComposedTile>, UiError> {
+    if layouts.is_empty()
+        || !viewport.width_px.is_finite()
+        || viewport.width_px <= 0.0
+        || !viewport.height_px.is_finite()
+        || viewport.height_px <= 0.0
+    {
         return Ok(Vec::new());
     }
 
-    let safe_scroll_y = if scroll_y_px.is_finite() {
-        scroll_y_px.max(0.0)
+    let safe_scroll_x = if viewport.scroll_x_px.is_finite() {
+        viewport.scroll_x_px.max(0.0)
     } else {
         0.0
     };
-    let vis_top = safe_scroll_y;
-    let vis_bottom = safe_scroll_y + viewport_h_px;
-    let rot = rotation_steps_cw % 4;
+    let safe_scroll_y = if viewport.scroll_y_px.is_finite() {
+        viewport.scroll_y_px.max(0.0)
+    } else {
+        0.0
+    };
+    let cull = TileCullRect {
+        left: safe_scroll_x,
+        right: if viewport.width_px >= f32::MAX - safe_scroll_x {
+            f32::MAX
+        } else {
+            safe_scroll_x + viewport.width_px
+        },
+        top: safe_scroll_y,
+        bottom: if viewport.height_px >= f32::MAX - safe_scroll_y {
+            f32::MAX
+        } else {
+            safe_scroll_y + viewport.height_px
+        },
+    };
 
     let mut tiles = Vec::new();
     let mut min_vis: Option<PageIndex> = None;
     let mut max_vis: Option<PageIndex> = None;
 
     for layout in layouts {
-        if layout.y_px + layout.height_px <= vis_top || layout.y_px >= vis_bottom {
+        if layout.y_px + layout.height_px <= cull.top
+            || layout.y_px >= cull.bottom
+            || layout.x_px + layout.width_px <= cull.left
+            || layout.x_px >= cull.right
+        {
             continue;
         }
 
         min_vis = Some(min_vis.map_or(layout.page_index, |m| m.min(layout.page_index)));
         max_vis = Some(max_vis.map_or(layout.page_index, |m| m.max(layout.page_index)));
-
-        let disp_px_w = positive_rounded_u32(layout.width_px);
-        let disp_px_h = positive_rounded_u32(layout.height_px);
-        let (raw_px_w, raw_px_h) = if rot % 2 == 1 {
-            (disp_px_h, disp_px_w)
-        } else {
-            (disp_px_w, disp_px_h)
-        };
-
-        let cols = raw_px_w.div_ceil(TILE_SIZE_PX);
-        let rows = raw_px_h.div_ceil(TILE_SIZE_PX);
-
-        for row in 0..rows {
-            let Ok(row_u16) = u16::try_from(row) else {
-                break;
-            };
-            for col in 0..cols {
-                let Ok(col_u16) = u16::try_from(col) else {
-                    break;
-                };
-
-                let raw_x = col * TILE_SIZE_PX;
-                let raw_y = row * TILE_SIZE_PX;
-                let raw_w = (raw_px_w - raw_x).min(TILE_SIZE_PX);
-                let raw_h = (raw_px_h - raw_y).min(TILE_SIZE_PX);
-
-                let (disp_x, disp_y, disp_w, disp_h) =
-                    rotated_subrect(raw_x, raw_y, raw_w, raw_h, raw_px_w, raw_px_h, rot);
-
-                let tile_screen_top = layout.y_px + u32_to_f32_px(disp_y);
-                let tile_screen_bottom = tile_screen_top + u32_to_f32_px(disp_h);
-                if tile_screen_bottom <= vis_top || tile_screen_top >= vis_bottom {
-                    continue;
-                }
-
-                let key = TileKey {
-                    doc_id,
-                    page_index: layout.page_index,
-                    tile_x: col_u16,
-                    tile_y: row_u16,
-                    zoom_pct,
-                };
-                let bitmap = engine.get_or_render_tile(RenderRequest {
-                    key,
-                    priority: TilePriority::Visible,
-                    preset,
-                })?;
-
-                let image = bitmap_to_filtered_rotated_slint_image(&bitmap, rot, filters);
-                tiles.push(ComposedTile {
-                    key,
-                    x_px: layout.x_px + u32_to_f32_px(disp_x),
-                    y_px: tile_screen_top,
-                    width_px: u32_to_f32_px(disp_w),
-                    height_px: u32_to_f32_px(disp_h),
-                    image,
-                });
-            }
-        }
+        compose_layout_tiles(engine, doc_id, layout, cull, config, &mut tiles)?;
     }
 
     if let (Some(min_p), Some(max_p)) = (min_vis, max_vis) {
         let _ = engine.evict_outside_window(doc_id, min_p, max_p);
-        let _ = engine.prefetch_window(doc_id, min_p, max_p, zoom_pct, preset);
+        let _ = engine.prefetch_window(doc_id, min_p, max_p, config.zoom_pct, config.preset);
     }
 
     Ok(tiles)
@@ -814,5 +944,125 @@ mod tests {
         assert_eq!(rects[0].page_index, 2);
         assert!((rects[0].y_px - (1100.0 - 842.0) * 0.5).abs() < 0.01);
         assert!(total_h >= 1100.0 - 0.01);
+    }
+
+    #[test]
+    fn max_content_width_tracks_zoomed_canvas_extent() {
+        let pages = sample_pages(2);
+        let (rects, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 200, 0, 800.0);
+        // At 200% zoom, 595pt = 1190px; x_px clamps to PAGE_GAP_PX (16px).
+        let expected_w = PAGE_GAP_PX + 1190.0 + PAGE_GAP_PX;
+        assert!(
+            (max_content_width_px(&rects) - expected_w).abs() < 0.01,
+            "content width equals left margin + page width + right margin"
+        );
+        assert!(
+            max_content_width_px(&[]).abs() < f32::EPSILON,
+            "empty layout yields 0 width"
+        );
+    }
+
+    fn build_single_page_pdf(width_pt: i64, height_pt: i64) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object};
+
+        let mut doc = Document::with_version("1.7");
+        let root_pages_id = doc.new_object_id();
+        let content_id = doc.add_object(lopdf::Stream::new(dictionary! {}, Vec::new()));
+        let single_page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => root_pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), width_pt.into(), height_pt.into()],
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            root_pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![single_page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => root_pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut out = Vec::new();
+        let _ = doc.save_to(&mut out);
+        out
+    }
+
+    #[test]
+    fn viewport_culls_offscreen_horizontal_tile_columns() {
+        use kite_pdf_engine::PdfEngineConfig;
+
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let (doc_id, _meta, pages) = engine
+            .open_bytes(build_single_page_pdf(600, 800), None)
+            .expect("open synthetic pdf");
+        // At 200% zoom: 1200x1600 px -> 3 columns (0: [16..528), 1: [528..1040), 2: [1040..1216)).
+        let (layouts, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 200, 0, 500.0);
+        let cfg = TileComposeConfig {
+            zoom_pct: 200,
+            preset: RenderPreset::TypedAcademic,
+            rotation_steps_cw: 0,
+            filters: TileFilterOptions::default(),
+        };
+
+        let left_tiles = compose_visible_tiles_in_viewport(
+            &engine,
+            doc_id,
+            &layouts,
+            ViewportWindow {
+                scroll_x_px: 0.0,
+                scroll_y_px: 0.0,
+                width_px: 500.0,
+                height_px: 500.0,
+            },
+            cfg,
+        )
+        .expect("compose left viewport");
+        assert!(!left_tiles.is_empty(), "left column should be rendered");
+        assert!(
+            left_tiles.iter().all(|t| t.key.tile_x == 0),
+            "only tile column 0 intersects [0..500)"
+        );
+
+        let mid_tiles = compose_visible_tiles_in_viewport(
+            &engine,
+            doc_id,
+            &layouts,
+            ViewportWindow {
+                scroll_x_px: 600.0,
+                scroll_y_px: 0.0,
+                width_px: 400.0,
+                height_px: 500.0,
+            },
+            cfg,
+        )
+        .expect("compose middle viewport");
+        assert!(!mid_tiles.is_empty(), "middle column should be rendered");
+        assert!(
+            mid_tiles.iter().all(|t| t.key.tile_x == 1),
+            "only tile column 1 intersects [600..1000)"
+        );
+
+        let offscreen_tiles = compose_visible_tiles_in_viewport(
+            &engine,
+            doc_id,
+            &layouts,
+            ViewportWindow {
+                scroll_x_px: 2000.0,
+                scroll_y_px: 0.0,
+                width_px: 400.0,
+                height_px: 500.0,
+            },
+            cfg,
+        )
+        .expect("compose offscreen viewport");
+        assert!(
+            offscreen_tiles.is_empty(),
+            "offscreen horizontal scroll culls entire page"
+        );
     }
 }

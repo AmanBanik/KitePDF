@@ -375,6 +375,8 @@ pub enum OpenPdfOutcome {
         annotations: SketchDocument,
         /// Plaintext decrypted bytes when opened via `kite_crypto::decrypt_pdf_bytes`.
         source_bytes: Option<Vec<u8>>,
+        /// Whether the document was unlocked via cryptographic decryption or a PDF password.
+        was_encrypted: bool,
     },
     /// Document is encrypted and needs a user/owner password prompt.
     PasswordRequired {
@@ -385,12 +387,36 @@ pub enum OpenPdfOutcome {
     },
 }
 
+/// Opens `raw_or_decrypted_bytes` in `engine` for display, stripping `/KiteMeta`-owned
+/// annotations when `annotations` is non-empty so `PDFium` does not render duplicate
+/// `/AP` pixels beneath `SketchOverlay`.
+///
+/// # Errors
+/// Returns [`UiError::Sketch`] if stripping `/KiteMeta` annotations fails,
+/// or [`UiError::Engine`] if `engine.open_bytes` fails.
+pub fn open_pdf_display_in_engine(
+    engine: &PdfEngine,
+    raw_or_decrypted_bytes: &[u8],
+    annotations: &SketchDocument,
+) -> Result<(DocId, DocumentMetadata, Vec<PageMetrics>, Vec<OutlineNode>), UiError> {
+    let display_bytes = if annotations.elements.is_empty() {
+        raw_or_decrypted_bytes.to_vec()
+    } else {
+        pdf_export::strip_kite_annotations_from_pdf_bytes(raw_or_decrypted_bytes)?
+    };
+    let (doc_id, metadata, pages) = engine.open_bytes(display_bytes, None)?;
+    let outline = engine.outline_tree(doc_id).unwrap_or_default();
+    Ok((doc_id, metadata, pages, outline))
+}
+
 /// Opens a PDF file at `path`, inspecting encryption or handling [`EngineError::EncryptedDocument`]
 /// so the UI can cleanly prompt for a password without leaking secrets.
 ///
 /// # Errors
 /// Returns [`UiError::Crypto`] when `password` is rejected (`CryptoError::WrongPassword`)
-/// or decryption fails, [`UiError::Engine`] on `PDFium` load errors, or [`UiError::Io`] on disk errors.
+/// or decryption fails, [`UiError::Sketch`] if embedded `/KiteMeta` annotations are malformed
+/// or stripping them for display fails, [`UiError::Engine`] on `PDFium` load errors, or
+/// [`UiError::Io`] on disk errors.
 pub fn open_possibly_encrypted_pdf(
     engine: &PdfEngine,
     path: &Path,
@@ -400,10 +426,9 @@ pub fn open_possibly_encrypted_pdf(
         let raw_bytes = std::fs::read(path)?;
         match decrypt_pdf_bytes(&raw_bytes, secret) {
             Ok(decrypted) => {
-                let annotations =
-                    pdf_export::import_annotations_from_pdf_bytes(&decrypted).unwrap_or_default();
-                let (doc_id, metadata, pages) = engine.open_bytes(decrypted.clone(), None)?;
-                let outline = engine.outline_tree(doc_id).unwrap_or_default();
+                let annotations = pdf_export::import_annotations_from_pdf_bytes(&decrypted)?;
+                let (doc_id, metadata, pages, outline) =
+                    open_pdf_display_in_engine(engine, &decrypted, &annotations)?;
                 return Ok(OpenPdfOutcome::Opened {
                     doc_id,
                     metadata,
@@ -411,6 +436,7 @@ pub fn open_possibly_encrypted_pdf(
                     outline,
                     annotations,
                     source_bytes: Some(decrypted),
+                    was_encrypted: true,
                 });
             }
             Err(CryptoError::WrongPassword) => {
@@ -427,6 +453,7 @@ pub fn open_possibly_encrypted_pdf(
                             outline,
                             annotations: SketchDocument::new(),
                             source_bytes: None,
+                            was_encrypted: true,
                         });
                     }
                     Err(EngineError::EncryptedDocument) => {
@@ -441,21 +468,45 @@ pub fn open_possibly_encrypted_pdf(
 
     match engine.open_file(path, None) {
         Ok((doc_id, metadata, pages)) => {
-            let annotations = match std::fs::read(path) {
-                Ok(bytes) => {
-                    pdf_export::import_annotations_from_pdf_bytes(&bytes).unwrap_or_default()
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = engine.close_document(doc_id);
+                    return Err(UiError::Io(err));
                 }
-                Err(_) => SketchDocument::new(),
             };
-            let outline = engine.outline_tree(doc_id).unwrap_or_default();
-            Ok(OpenPdfOutcome::Opened {
-                doc_id,
-                metadata,
-                pages,
-                outline,
-                annotations,
-                source_bytes: None,
-            })
+            let annotations = match pdf_export::import_annotations_from_pdf_bytes(&bytes) {
+                Ok(annotations) => annotations,
+                Err(err) => {
+                    let _ = engine.close_document(doc_id);
+                    return Err(UiError::Sketch(err));
+                }
+            };
+            if annotations.elements.is_empty() {
+                let outline = engine.outline_tree(doc_id).unwrap_or_default();
+                Ok(OpenPdfOutcome::Opened {
+                    doc_id,
+                    metadata,
+                    pages,
+                    outline,
+                    annotations,
+                    source_bytes: None,
+                    was_encrypted: false,
+                })
+            } else {
+                let _ = engine.close_document(doc_id);
+                let (stripped_doc_id, stripped_metadata, stripped_pages, outline) =
+                    open_pdf_display_in_engine(engine, &bytes, &annotations)?;
+                Ok(OpenPdfOutcome::Opened {
+                    doc_id: stripped_doc_id,
+                    metadata: stripped_metadata,
+                    pages: stripped_pages,
+                    outline,
+                    annotations,
+                    source_bytes: None,
+                    was_encrypted: false,
+                })
+            }
         }
         Err(EngineError::EncryptedDocument) => {
             let info = std::fs::read(path)
@@ -906,20 +957,118 @@ mod tests {
             .expect("unlock with valid passcode");
         match unlocked {
             OpenPdfOutcome::Opened {
+                doc_id,
                 metadata,
                 annotations,
                 source_bytes,
+                was_encrypted,
                 ..
             } => {
                 assert_eq!(metadata.page_count, 2);
                 assert_eq!(annotations.elements.len(), 1);
                 assert!(source_bytes.is_some());
+                assert!(was_encrypted);
+                let _ = engine.close_document(doc_id);
                 let _ = Point2D { x: 0.0, y: 0.0 };
             }
             OpenPdfOutcome::PasswordRequired { .. } => {
                 panic!("expected unlocked document, got password prompt");
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn annotated_plaintext_pdf_strips_kite_meta_on_display_open() {
+        let dir = temp_test_dir("annotated_plain");
+        let plain_bytes = build_sample_pdf_bytes(2);
+        let mut sketch = SketchDocument::new();
+        sketch.add_element(SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 7,
+            kind: SketchKind::Rectangle {
+                bounds: PageRectPt {
+                    left: 40.0,
+                    top: 40.0,
+                    right: 140.0,
+                    bottom: 90.0,
+                },
+                corner_radius_pt: 2.0,
+            },
+            style: SketchStyle {
+                stroke: Rgba8::new(10, 132, 255, 255),
+                ..SketchStyle::default()
+            },
+        });
+
+        let annotated_plain_path = dir.join("annotated_plain.pdf");
+        let annotated_plain_bytes =
+            pdf_export::save_annotations_to_pdf_bytes(&plain_bytes, &sketch)
+                .expect("embed sketch into plain pdf");
+        std::fs::write(&annotated_plain_path, &annotated_plain_bytes)
+            .expect("write annotated plain pdf");
+
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let opened_plain = open_possibly_encrypted_pdf(&engine, &annotated_plain_path, None)
+            .expect("open annotated plain pdf");
+        let OpenPdfOutcome::Opened {
+            doc_id,
+            metadata,
+            annotations,
+            source_bytes,
+            was_encrypted,
+            ..
+        } = opened_plain
+        else {
+            panic!("expected opened unencrypted document, got password prompt");
+        };
+        assert_eq!(metadata.page_count, 2);
+        assert_eq!(annotations.elements.len(), 1);
+        assert!(source_bytes.is_none());
+        assert!(!was_encrypted);
+        let _ = engine.close_document(doc_id);
+
+        let (display_id, display_meta, display_pages, _outline) =
+            open_pdf_display_in_engine(&engine, &annotated_plain_bytes, &sketch)
+                .expect("open display pdf with stripped annotations");
+        assert_eq!(display_meta.page_count, 2);
+        assert_eq!(display_pages.len(), 2);
+        let _ = engine.close_document(display_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_possibly_encrypted_pdf_surfaces_malformed_kite_meta_errors() {
+        let dir = temp_test_dir("malformed_meta");
+        let malformed_path = dir.join("malformed_kitemeta.pdf");
+
+        let plain_bytes = build_sample_pdf_bytes(1);
+        let mut doc = Document::load_mem(&plain_bytes).expect("load sample pdf");
+        let first_page_id = *doc.get_pages().values().next().expect("at least one page");
+        let bad_annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Ink",
+            "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+            "KiteMeta" => Object::string_literal("{not valid json"),
+        });
+        {
+            let page_dict = doc
+                .get_object_mut(first_page_id)
+                .and_then(Object::as_dict_mut)
+                .expect("page dictionary");
+            page_dict.set("Annots", vec![Object::from(bad_annot_id)]);
+        }
+        let mut malformed_bytes = Vec::new();
+        doc.save_to(&mut malformed_bytes)
+            .expect("save malformed pdf");
+        std::fs::write(&malformed_path, &malformed_bytes).expect("write malformed pdf");
+
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let res = open_possibly_encrypted_pdf(&engine, &malformed_path, None);
+        assert!(matches!(res, Err(UiError::Sketch(_))));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
