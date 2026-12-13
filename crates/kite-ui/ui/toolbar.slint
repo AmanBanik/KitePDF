@@ -115,6 +115,7 @@ export component FloatingToolbar inherits Rectangle {
     in property <int> fill-style: 0;
     in property <int> stroke-pattern-idx: 0;
     in property <int> stroke-width-idx: 1;
+    in property <int> stroke-opacity-idx: 0;
     in property <int> sketch-seed: 1;
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
@@ -150,6 +151,7 @@ export component FloatingToolbar inherits Rectangle {
     callback cycle-fill-style();
     callback cycle-stroke-pattern();
     callback cycle-stroke-width();
+    callback cycle-stroke-opacity();
     callback reroll-seed();
     callback undo();
     callback redo();
@@ -309,6 +311,15 @@ export component FloatingToolbar inherits Rectangle {
                     mono: true;
                     min-w: 44px;
                     clicked => { root.cycle-stroke-width(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: root.stroke-opacity-idx == 1 ? "HiLite" : "100%";
+                    active: root.stroke-opacity-idx == 1;
+                    min-w: 44px;
+                    clicked => { root.cycle-stroke-opacity(); }
                 }
             }
             VerticalLayout {

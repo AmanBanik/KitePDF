@@ -18,6 +18,7 @@ import { RadialPieMenu } from "radial_menu.slint";
 import { PasswordDialog } from "password_dialog.slint";
 import { ToolkitDialog } from "toolkit_dialog.slint";
 import { SetupPreviewDialog } from "setup_preview_dialog.slint";
+import { ShortcutsDialog } from "shortcuts_dialog.slint";
 
 export {
     KiteTheme,
@@ -94,6 +95,9 @@ export component MainWindow inherits Window {
     // Setup & Appearance customizer preview modal state
     in-out property <bool> setup-dialog-open: false;
     in property <string> setup-status-message: "";
+    // Keyboard shortcuts & gestures modal state
+    in-out property <bool> shortcuts-dialog-open: false;
+    in property <[string]> recent-files;
     in-out property <int> toolkit-active-tab: 0;
     in property <[string]> toolkit-merge-files;
     in-out property <string> toolkit-surgery-spec: "";
@@ -114,6 +118,7 @@ export component MainWindow inherits Window {
     in property <int> fill-style: 0;
     in property <int> stroke-pattern-idx: 0;
     in property <int> stroke-width-idx: 1;
+    in property <int> stroke-opacity-idx: 0;
     in property <int> sketch-seed: 1;
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
@@ -136,6 +141,7 @@ export component MainWindow inherits Window {
     in property <[UiSketchPath]> primary-sketch-paths;
     in property <[UiSketchText]> primary-sketch-texts;
     in property <[UiSketchPath]> primary-live-paths;
+    in property <bool> primary-page-dark: false;
 
     in property <bool> secondary-has-doc: false;
     in property <length> secondary-content-height: 0px;
@@ -145,6 +151,7 @@ export component MainWindow inherits Window {
     in property <[UiSketchPath]> secondary-sketch-paths;
     in property <[UiSketchText]> secondary-sketch-texts;
     in property <[UiSketchPath]> secondary-live-paths;
+    in property <bool> secondary-page-dark: false;
 
     in property <[UiPinSnippet]> pins;
 
@@ -153,6 +160,7 @@ export component MainWindow inherits Window {
     callback close-tab(int);
     callback reorder-tab(int, int);
     callback open-pdf();
+    callback open-recent-file(int);
     callback save-pdf();
     callback toggle-split();
     callback toggle-sidebar();
@@ -160,6 +168,8 @@ export component MainWindow inherits Window {
     callback cycle-accent();
     callback open-setup-dialog();
     callback dismiss-setup-dialog();
+    callback open-shortcuts-dialog();
+    callback dismiss-shortcuts-dialog();
     callback select-accent(int);
     callback set-theme-mode(int);
     callback register-default-viewer();
@@ -197,6 +207,7 @@ export component MainWindow inherits Window {
     callback cycle-fill-style();
     callback cycle-stroke-pattern();
     callback cycle-stroke-width();
+    callback cycle-stroke-opacity();
     callback reroll-seed();
     callback undo();
     callback redo();
@@ -351,7 +362,15 @@ export component MainWindow inherits Window {
                 root.delete-selected-element();
                 return accept;
             }
+            if (event.text == Key.F1) {
+                root.shortcuts-dialog-open = !root.shortcuts-dialog-open;
+                return accept;
+            }
             if (event.text == Key.Escape) {
+                if (root.shortcuts-dialog-open) {
+                    root.dismiss-shortcuts-dialog();
+                    return accept;
+                }
                 if (root.password-dialog-open) {
                     root.dismiss-password-dialog();
                     return accept;
@@ -417,6 +436,7 @@ export component MainWindow inherits Window {
                 toggle-theme => { root.toggle-theme(); }
                 cycle-accent => { root.cycle-accent(); }
                 open-setup-dialog => { root.open-setup-dialog(); }
+                open-shortcuts-dialog => { root.open-shortcuts-dialog(); }
             }
 
             // Main workspace row: collapsible sidebar + reading canvas
@@ -466,6 +486,8 @@ export component MainWindow inherits Window {
                         primary-sketch-paths: root.primary-sketch-paths;
                         primary-sketch-texts: root.primary-sketch-texts;
                         primary-live-paths: root.primary-live-paths;
+                        primary-page-dark: root.primary-page-dark;
+                        recent-files: root.recent-files;
 
                         secondary-has-doc: root.secondary-has-doc;
                         secondary-content-height: root.secondary-content-height;
@@ -475,6 +497,7 @@ export component MainWindow inherits Window {
                         secondary-sketch-paths: root.secondary-sketch-paths;
                         secondary-sketch-texts: root.secondary-sketch-texts;
                         secondary-live-paths: root.secondary-live-paths;
+                        secondary-page-dark: root.secondary-page-dark;
 
                         pane-focused(id) => { root.pane-focused(id); }
                         scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
@@ -486,6 +509,7 @@ export component MainWindow inherits Window {
                         commit-text-annotation(id, txt) => { root.commit-text-annotation(id, txt); }
                         cancel-text-annotation => { root.cancel-text-annotation(); }
                         open-pdf-requested => { root.open-pdf(); }
+                        open-recent-file(idx) => { root.open-recent-file(idx); }
                         can-accept-drop(ev) => { root.can-accept-drop(ev) }
                         drop-received(ev) => { root.drop-received(ev) }
                     }
@@ -654,6 +678,7 @@ export component MainWindow inherits Window {
                         fill-style: root.fill-style;
                         stroke-pattern-idx: root.stroke-pattern-idx;
                         stroke-width-idx: root.stroke-width-idx;
+                        stroke-opacity-idx: root.stroke-opacity-idx;
                         sketch-seed: root.sketch-seed;
                         can-undo: root.can-undo;
                         can-redo: root.can-redo;
@@ -686,6 +711,7 @@ export component MainWindow inherits Window {
                         cycle-fill-style => { root.cycle-fill-style(); }
                         cycle-stroke-pattern => { root.cycle-stroke-pattern(); }
                         cycle-stroke-width => { root.cycle-stroke-width(); }
+                        cycle-stroke-opacity => { root.cycle-stroke-opacity(); }
                         reroll-seed => { root.reroll-seed(); }
                         undo => { root.undo(); }
                         redo => { root.redo(); }
@@ -766,6 +792,11 @@ export component MainWindow inherits Window {
             select-accent(idx) => { root.select-accent(idx); }
             register-default-viewer => { root.register-default-viewer(); }
             dismiss => { root.dismiss-setup-dialog(); }
+        }
+
+        ShortcutsDialog {
+            open: root.shortcuts-dialog-open;
+            dismiss => { root.dismiss-shortcuts-dialog(); }
         }
     }
 }

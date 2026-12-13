@@ -14,6 +14,9 @@ export component SplitPane inherits Rectangle {
     in property <int> active-pane-id: 0;
     in property <bool> lasso-active: false;
     in property <int> active-tool: 0;
+    in property <bool> primary-page-dark: false;
+    in property <bool> secondary-page-dark: false;
+    in property <[string]> recent-files;
 
     in property <bool> text-editor-open: false;
     in property <length> text-editor-x: 0px;
@@ -48,6 +51,7 @@ export component SplitPane inherits Rectangle {
     callback commit-text-annotation(int, string);
     callback cancel-text-annotation();
     callback open-pdf-requested();
+    callback open-recent-file(int);
     callback can-accept-drop(DropEvent) -> DragAction;
     callback drop-received(DropEvent) -> DragAction;
 
@@ -71,6 +75,8 @@ export component SplitPane inherits Rectangle {
         live-sketch-paths: root.primary-live-paths;
         lasso-active: root.lasso-active;
         active-tool: root.active-tool;
+        page-dark-mode: root.primary-page-dark;
+        recent-files: root.recent-files;
         text-editor-open: root.text-editor-open;
         text-editor-x: root.text-editor-x;
         text-editor-y: root.text-editor-y;
@@ -94,6 +100,7 @@ export component SplitPane inherits Rectangle {
         commit-text-annotation(id, txt) => { root.commit-text-annotation(id, txt); }
         cancel-text-annotation => { root.cancel-text-annotation(); }
         open-pdf-requested => { root.open-pdf-requested(); }
+        open-recent-file(idx) => { root.open-recent-file(idx); }
         can-accept-drop(ev) => { root.can-accept-drop(ev) }
         drop-received(ev) => { root.drop-received(ev) }
     }
@@ -144,6 +151,8 @@ export component SplitPane inherits Rectangle {
         live-sketch-paths: root.secondary-live-paths;
         lasso-active: root.lasso-active;
         active-tool: root.active-tool;
+        page-dark-mode: root.secondary-page-dark;
+        recent-files: root.recent-files;
         text-editor-open: root.text-editor-open;
         text-editor-x: root.text-editor-x;
         text-editor-y: root.text-editor-y;
@@ -171,6 +180,7 @@ export component SplitPane inherits Rectangle {
         commit-text-annotation(id, txt) => { root.commit-text-annotation(id, txt); }
         cancel-text-annotation => { root.cancel-text-annotation(); }
         open-pdf-requested => { root.open-pdf-requested(); }
+        open-recent-file(idx) => { root.open-recent-file(idx); }
         can-accept-drop(ev) => { root.can-accept-drop(ev) }
         drop-received(ev) => { root.drop-received(ev) }
     }

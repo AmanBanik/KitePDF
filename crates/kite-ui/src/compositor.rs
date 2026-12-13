@@ -6,7 +6,7 @@ use kite_core_types::{
     DocId, EngineError, PageIndex, PageMetrics, PageRectPt, ReadingMode, RenderPreset,
     RenderRequest, TileBitmap, TileKey, TilePriority, MAX_ZOOM_PCT, MIN_ZOOM_PCT, TILE_SIZE_PX,
 };
-use kite_ml::{diagram_preserving_dark_mode, enhance_scanned_page};
+use kite_ml::{deskew_image, diagram_preserving_dark_mode, enhance_scanned_page};
 use kite_pdf_engine::PdfEngine;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
@@ -53,6 +53,57 @@ pub struct ComposedTile {
     pub height_px: f32,
     /// GPU/RGBA8 image handle passed directly to Slint `Image` quads.
     pub image: Image,
+}
+
+/// Computes canvas page rectangles for all pages, using `focused_page` and `canvas_height_px`
+/// when `mode` is [`ReadingMode::SinglePage`] to isolate a single centered page.
+pub fn compute_page_layouts_for_view(
+    pages: &[PageMetrics],
+    mode: ReadingMode,
+    zoom_pct: u16,
+    rotation_steps_cw: u8,
+    canvas_width_px: f32,
+    canvas_height_px: f32,
+    focused_page: PageIndex,
+) -> (Vec<PageLayoutRect>, f32) {
+    if mode != ReadingMode::SinglePage || pages.is_empty() {
+        return compute_page_layouts(pages, mode, zoom_pct, rotation_steps_cw, canvas_width_px);
+    }
+
+    let clamped_zoom = zoom_pct.clamp(MIN_ZOOM_PCT, MAX_ZOOM_PCT);
+    let scale = f32::from(clamped_zoom) / 100.0;
+    let safe_vp_w = if canvas_width_px.is_finite() {
+        canvas_width_px.max(1.0)
+    } else {
+        1.0
+    };
+    let safe_vp_h = if canvas_height_px.is_finite() {
+        canvas_height_px.max(1.0)
+    } else {
+        1.0
+    };
+
+    let page = pages
+        .iter()
+        .find(|p| p.page_index == focused_page)
+        .copied()
+        .unwrap_or(pages[0]);
+    let (w_px, h_px) = oriented_pixel_size(page, scale, rotation_steps_cw);
+    let x_px = ((safe_vp_w - w_px) * 0.5).max(PAGE_GAP_PX);
+    let y_px = ((safe_vp_h - h_px) * 0.5).max(PAGE_GAP_PX);
+    let total_h = (y_px + h_px + PAGE_GAP_PX).max(safe_vp_h);
+
+    (
+        vec![PageLayoutRect {
+            page_index: page.page_index,
+            x_px,
+            y_px,
+            width_px: w_px,
+            height_px: h_px,
+            scale_px_per_pt: scale,
+        }],
+        total_h,
+    )
 }
 
 /// Computes canvas positions for all `pages` according to `mode`, `zoom_pct`,
@@ -327,15 +378,20 @@ pub fn compose_visible_tiles_with_filters(
 
 /// Captures a high-DPI (`250%`) cropped raw RGBA8 buffer for pin snippets or on-demand OCR.
 ///
+/// Captures a high-DPI (`250%`) cropped RGBA region, optionally applying clockwise page
+/// rotation, scan deskew/cleanup, and diagram-preserving page dark mode.
+///
 /// # Errors
 /// Returns [`UiError::InvalidPinRegion`] if `region_pt` is empty or non-finite,
 /// or [`UiError::Engine`] if `PDFium` fails to rasterize an intersecting tile.
-pub fn capture_region_rgba(
+pub fn capture_region_rgba_with_options(
     engine: &PdfEngine,
     doc_id: DocId,
     page_index: PageIndex,
     region_pt: PageRectPt,
     preset: RenderPreset,
+    rotation_steps_cw: u8,
+    filters: TileFilterOptions,
 ) -> Result<(Vec<u8>, u32, u32), UiError> {
     if !region_pt.left.is_finite()
         || !region_pt.top.is_finite()
@@ -425,7 +481,78 @@ pub fn capture_region_rgba(
         }
     }
 
-    Ok((out, crop_w, crop_h))
+    let (mut oriented, out_w, out_h) = rotate_rgba_buffer(&out, crop_w, crop_h, rotation_steps_cw);
+    if filters.scan_clean || filters.page_dark_mode {
+        if let Some(mut img) = RgbaImage::from_raw(out_w, out_h, oriented.clone()) {
+            if filters.scan_clean {
+                if let Ok(deskewed) = deskew_image(&img, 10.0) {
+                    img = deskewed;
+                }
+                if let Ok(cleaned) = enhance_scanned_page(&img, 1.25, 228) {
+                    img = cleaned;
+                }
+            }
+            if filters.page_dark_mode {
+                if let Ok(dark) = diagram_preserving_dark_mode(&img) {
+                    img = dark;
+                }
+            }
+            oriented = img.into_raw();
+        }
+    }
+
+    Ok((oriented, out_w, out_h))
+}
+
+/// Captures a high-DPI (`250%`) cropped RGBA region from `engine`.
+///
+/// # Errors
+/// Returns [`UiError::InvalidPinRegion`] if `region_pt` is empty or non-finite,
+/// or [`UiError::Engine`] if `PDFium` fails to rasterize an intersecting tile.
+pub fn capture_region_rgba(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    page_index: PageIndex,
+    region_pt: PageRectPt,
+    preset: RenderPreset,
+) -> Result<(Vec<u8>, u32, u32), UiError> {
+    capture_region_rgba_with_options(
+        engine,
+        doc_id,
+        page_index,
+        region_pt,
+        preset,
+        0,
+        TileFilterOptions::default(),
+    )
+}
+
+/// Captures a high-DPI (`250%`) cropped image for an Exam-Mode Pin Snippet card, applying
+/// page rotation and active visual filters.
+///
+/// # Errors
+/// Returns [`UiError::InvalidPinRegion`] if `region_pt` is empty or non-finite,
+/// or [`UiError::Engine`] if `PDFium` fails to rasterize an intersecting tile.
+pub fn capture_pin_snippet_with_options(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    page_index: PageIndex,
+    region_pt: PageRectPt,
+    preset: RenderPreset,
+    rotation_steps_cw: u8,
+    filters: TileFilterOptions,
+) -> Result<Image, UiError> {
+    let (out, crop_w, crop_h) = capture_region_rgba_with_options(
+        engine,
+        doc_id,
+        page_index,
+        region_pt,
+        preset,
+        rotation_steps_cw,
+        filters,
+    )?;
+    let pixel_buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&out, crop_w, crop_h);
+    Ok(Image::from_rgba8(pixel_buf))
 }
 
 /// Captures a high-DPI (`250%`) cropped image for an Exam-Mode Pin Snippet card.
@@ -440,9 +567,15 @@ pub fn capture_pin_snippet(
     region_pt: PageRectPt,
     preset: RenderPreset,
 ) -> Result<Image, UiError> {
-    let (out, crop_w, crop_h) = capture_region_rgba(engine, doc_id, page_index, region_pt, preset)?;
-    let pixel_buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&out, crop_w, crop_h);
-    Ok(Image::from_rgba8(pixel_buf))
+    capture_pin_snippet_with_options(
+        engine,
+        doc_id,
+        page_index,
+        region_pt,
+        preset,
+        0,
+        TileFilterOptions::default(),
+    )
 }
 
 fn bitmap_to_filtered_rotated_slint_image(
@@ -478,26 +611,23 @@ fn bitmap_to_filtered_rotated_slint_image(
     }
 }
 
-/// Converts a [`TileBitmap`] into a Slint [`Image`], optionally rotating pixels clockwise
-/// by `90° * (rotation_steps_cw % 4)`.
-pub fn bitmap_to_rotated_slint_image(bitmap: &TileBitmap, rotation_steps_cw: u8) -> Image {
+fn rotate_rgba_buffer(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    rotation_steps_cw: u8,
+) -> (Vec<u8>, u32, u32) {
     let rot = rotation_steps_cw % 4;
     if rot == 0 {
-        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-            bitmap.rgba(),
-            bitmap.width(),
-            bitmap.height(),
-        );
-        return Image::from_rgba8(buf);
+        return (src.to_vec(), width, height);
     }
 
-    let w = bitmap.width() as usize;
-    let h = bitmap.height() as usize;
-    let src = bitmap.rgba();
+    let w = width as usize;
+    let h = height as usize;
     let (out_w, out_h) = if rot % 2 == 1 {
-        (bitmap.height(), bitmap.width())
+        (height, width)
     } else {
-        (bitmap.width(), bitmap.height())
+        (width, height)
     };
     let mut rotated = vec![0_u8; w * h * 4];
 
@@ -515,6 +645,28 @@ pub fn bitmap_to_rotated_slint_image(bitmap: &TileBitmap, rotation_steps_cw: u8)
         }
     }
 
+    (rotated, out_w, out_h)
+}
+
+/// Converts a [`TileBitmap`] into a Slint [`Image`], optionally rotating pixels clockwise
+/// by `90° * (rotation_steps_cw % 4)`.
+pub fn bitmap_to_rotated_slint_image(bitmap: &TileBitmap, rotation_steps_cw: u8) -> Image {
+    let rot = rotation_steps_cw % 4;
+    if rot == 0 {
+        let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+            bitmap.rgba(),
+            bitmap.width(),
+            bitmap.height(),
+        );
+        return Image::from_rgba8(buf);
+    }
+
+    let (rotated, out_w, out_h) = rotate_rgba_buffer(
+        bitmap.rgba(),
+        bitmap.width(),
+        bitmap.height(),
+        rotation_steps_cw,
+    );
     let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rotated, out_w, out_h);
     Image::from_rgba8(buf)
 }
@@ -644,5 +796,23 @@ mod tests {
         assert_eq!(rects.len(), 1);
         assert!((rects[0].width_px - 842.0).abs() < 0.01);
         assert!((rects[0].height_px - 595.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn single_page_view_isolates_and_centers_focused_page() {
+        let pages = sample_pages(4);
+        let (rects, total_h) = compute_page_layouts_for_view(
+            &pages,
+            ReadingMode::SinglePage,
+            100,
+            0,
+            1200.0,
+            1100.0,
+            2,
+        );
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].page_index, 2);
+        assert!((rects[0].y_px - (1100.0 - 842.0) * 0.5).abs() < 0.01);
+        assert!(total_h >= 1100.0 - 0.01);
     }
 }

@@ -1,0 +1,150 @@
+import { KiteTheme } from "theme.slint";
+
+component ShortcutRow inherits HorizontalLayout {
+    in property <string> keys;
+    in property <string> desc;
+
+    height: 24px;
+    spacing: 12px;
+
+    Rectangle {
+        width: 152px;
+        height: 22px;
+        border-radius: 5px;
+        background: KiteTheme.sidebar-bg;
+        border-width: 1px;
+        border-color: KiteTheme.hairline;
+
+        Text {
+            text: root.keys;
+            color: KiteTheme.accent;
+            font-family: KiteTheme.font-mono;
+            font-size: 11px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    Text {
+        horizontal-stretch: 1;
+        text: root.desc;
+        color: KiteTheme.text-primary;
+        font-family: KiteTheme.font-sans;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+}
+
+export component ShortcutsDialog inherits Rectangle {
+    in property <bool> open: false;
+    callback dismiss();
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+    background: KiteTheme.scrim-bg;
+
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 520px;
+                border-radius: KiteTheme.radius-lg;
+                background: KiteTheme.elevated-bg;
+                border-width: 1px;
+                border-color: KiteTheme.hairline-strong;
+
+                TouchArea { }
+
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 10px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+
+                        Text {
+                            text: "KitePDF Keyboard Shortcuts & Gestures";
+                            color: KiteTheme.text-primary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: close-touch.has-hover ? KiteTheme.hover-bg : transparent;
+                            Text {
+                                text: "×";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 16px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            close-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss(); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: KiteTheme.hairline;
+                    }
+
+                    ShortcutRow { keys: "Ctrl + O / S"; desc: "Open PDF / Save portable annotated PDF"; }
+                    ShortcutRow { keys: "Ctrl + P"; desc: "Print document"; }
+                    ShortcutRow { keys: "Ctrl + F / B"; desc: "Find in document / Toggle outline sidebar"; }
+                    ShortcutRow { keys: "Ctrl + \\"; desc: "Toggle split-pane comparison view"; }
+                    ShortcutRow { keys: "Ctrl + Z / Y"; desc: "Undo / Redo sketches & Beautify Writing"; }
+                    ShortcutRow { keys: "Ctrl + + / -"; desc: "Zoom in / Zoom out"; }
+                    ShortcutRow { keys: "Ctrl + M"; desc: "Beautify selected or current-page ink"; }
+                    ShortcutRow { keys: "Ctrl + Shift + O"; desc: "On-demand Selection OCR lasso"; }
+                    ShortcutRow { keys: "Ctrl + Shift + L"; desc: "AES-256 PDF Lock / Passcode dialog"; }
+                    ShortcutRow { keys: "Ctrl + Shift + T"; desc: "Offline Document Toolkit (Merge/Split/PPTX)"; }
+                    ShortcutRow { keys: "Right-Click / Pen"; desc: "Radial tool wheel + Beautify & Auto-Ink"; }
+                    ShortcutRow { keys: "F11 / F1 / Esc"; desc: "Zen mode / Shortcuts help / Dismiss overlay"; }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        padding-top: 6px;
+
+                        Rectangle {
+                            width: 84px;
+                            height: 30px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: ok-touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent;
+
+                            Text {
+                                text: "Close";
+                                color: KiteTheme.accent-fg;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            ok-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

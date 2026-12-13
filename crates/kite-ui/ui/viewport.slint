@@ -21,6 +21,8 @@ export component Viewport inherits Rectangle {
     in property <[UiSketchPath]> live-sketch-paths;
     in property <bool> lasso-active: false;
     in property <int> active-tool: 0;
+    in property <bool> page-dark-mode: false;
+    in property <[string]> recent-files;
 
     in property <bool> text-editor-open: false;
     in property <length> text-editor-x: 0px;
@@ -36,6 +38,7 @@ export component Viewport inherits Rectangle {
     callback commit-text-annotation(int, string);
     callback cancel-text-annotation();
     callback open-pdf-requested();
+    callback open-recent-file(int);
     callback can-accept-drop(DropEvent) -> DragAction;
     callback drop-received(DropEvent) -> DragAction;
 
@@ -171,11 +174,51 @@ export component Viewport inherits Rectangle {
                     }
 
                     Text {
-                        text: "Ctrl+O Open  ·  Ctrl+S Save  ·  Ctrl+\\ Split  ·  Right-Click Radial";
+                        text: "Ctrl+O Open  ·  Ctrl+S Save  ·  Ctrl+\\ Split  ·  F1 Shortcuts";
                         color: KiteTheme.text-muted;
                         font-family: KiteTheme.font-mono;
                         font-size: 10px;
                         horizontal-alignment: center;
+                    }
+
+                    if (root.recent-files.length > 0): VerticalLayout {
+                        spacing: 4px;
+                        padding-top: 4px;
+
+                        Text {
+                            text: "Recent Files";
+                            color: KiteTheme.text-secondary;
+                            font-family: KiteTheme.font-sans;
+                            font-size: 10px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+
+                        for recent-name[r-idx] in root.recent-files: Rectangle {
+                            height: 24px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: rec-touch.has-hover ? KiteTheme.accent-soft : KiteTheme.sidebar-bg;
+                            border-width: 1px;
+                            border-color: KiteTheme.hairline;
+
+                            Text {
+                                text: recent-name;
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                overflow: elide;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            rec-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.pane-focused(root.pane-id);
+                                    root.open-recent-file(r-idx);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -193,7 +236,7 @@ export component Viewport inherits Rectangle {
             y: page.y - root.scroll-y;
             width: page.width;
             height: page.height;
-            background: KiteTheme.paper-bg;
+            background: root.page-dark-mode ? KiteTheme.paper-dark-bg : KiteTheme.paper-bg;
             border-width: 1px;
             border-color: KiteTheme.paper-shadow;
         }

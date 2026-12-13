@@ -124,6 +124,7 @@ export global KiteTheme {
         (dark-mode ? #1b2c54 : #ffffff);
 
     out property <color> paper-bg: #ffffff;
+    out property <color> paper-dark-bg: #181b22;
     out property <color> paper-shadow: dark-mode ? #00000070 : #00000024;
     out property <color> scrim-bg: dark-mode ? #06091399 : #14192352;
 
@@ -140,28 +141,28 @@ export global KiteTheme {
 
     // Typography
     out property <color> text-primary: dark-mode ? #f2f4f8 : #182635;
-    out property <color> text-secondary: dark-mode ? #a4afc2 : #566170;
-    out property <color> text-muted: dark-mode ? #747e92 : #8690a0;
+    out property <color> text-secondary: dark-mode ? #b0bbd0 : #4f5968;
+    out property <color> text-muted: dark-mode ? #8f9bb3 : #5d687a;
     out property <string> font-sans: "Roboto";
     out property <string> font-sketch: "Patrick Hand";
-    out property <string> font-mono: "JetBrains Mono";
+    out property <string> font-mono: "monospace";
 
     // Adaptive 5-stop accent tokens
     out property <color> accent:
         accent-idx == 1 ? (dark-mode ? #4ff0b4 : #3b1e8a) :
-        accent-idx == 2 ? (dark-mode ? #a9c97a : #5e8f4a) :
-        accent-idx == 3 ? (dark-mode ? #ff6f61 : #e63e6d) :
-        accent-idx == 4 ? (dark-mode ? #c084fc : #9333ea) :
+        accent-idx == 2 ? (dark-mode ? #a9c97a : #4d783c) :
+        accent-idx == 3 ? (dark-mode ? #ff6f61 : #c92a58) :
+        accent-idx == 4 ? (dark-mode ? #c084fc : #7e22ce) :
         accent-idx == 5 ? (dark-mode ? #4fe08a : #0a5c7a) :
-        (dark-mode ? #2a8fd8 : #1446a0);
+        (dark-mode ? #4db5ff : #1446a0);
 
     out property <color> accent-hover:
-        accent-idx == 1 ? (dark-mode ? #38d89c : #2e8bc0) :
+        accent-idx == 1 ? (dark-mode ? #38d89c : #24719c) :
         accent-idx == 2 ? (dark-mode ? #bed993 : #24452c) :
         accent-idx == 3 ? (dark-mode ? #ff8e82 : #6b1e4f) :
-        accent-idx == 4 ? (dark-mode ? #d2a5ff : #6b21a8) :
-        accent-idx == 5 ? (dark-mode ? #b8f94a : #12b5a6) :
-        (dark-mode ? #1f79bd : #2a8fd8);
+        accent-idx == 4 ? (dark-mode ? #d2a5ff : #581c87) :
+        accent-idx == 5 ? (dark-mode ? #b8f94a : #0c7c73) :
+        (dark-mode ? #7fd4f5 : #1e6cb0);
 
     out property <color> accent-soft:
         accent-idx == 1 ? (dark-mode ? #4ff0b424 : #2e8bc022) :
@@ -178,7 +179,7 @@ export global KiteTheme {
         accent-idx == 3 ? (dark-mode ? #240915 : #ffffff) :
         accent-idx == 4 ? (dark-mode ? #1e0a3d : #ffffff) :
         accent-idx == 5 ? (dark-mode ? #07242e : #ffffff) :
-        #ffffff;
+        (dark-mode ? #071c36 : #ffffff);
     out property <color> success: #30d158;
     out property <color> warning: #ff9f0a;
     out property <color> danger: #ff453a;

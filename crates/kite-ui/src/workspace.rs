@@ -272,6 +272,8 @@ pub struct WorkspaceState {
     pub zen_mode: bool,
     /// Whether live pen-up strokes automatically beautify into crisp symbols/text.
     pub auto_beautify_writing: bool,
+    /// Up to 5 recently opened local PDF paths (most recent first).
+    pub recent_files: Vec<PathBuf>,
     next_tab_id: TabId,
 }
 
@@ -288,6 +290,7 @@ impl Default for WorkspaceState {
             sidebar_open: false,
             zen_mode: false,
             auto_beautify_writing: false,
+            recent_files: Vec::new(),
             next_tab_id: 1,
         }
     }
@@ -297,6 +300,15 @@ impl WorkspaceState {
     /// Creates a new default workspace state with dark mode enabled.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records a file path in [`Self::recent_files`] (most-recent first, capped at 5).
+    pub fn record_recent_file(&mut self, path: &Path) {
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        if self.recent_files.len() > 5 {
+            self.recent_files.truncate(5);
+        }
     }
 
     /// Opens a document in a new tab, activates it, and returns its assigned [`TabId`].
@@ -709,6 +721,7 @@ impl WorkspaceState {
             theme_mode: Some(self.theme_preference),
             accent: self.accent_preset,
             auto_beautify_writing: self.auto_beautify_writing,
+            recent_files: self.recent_files.clone(),
         }
     }
 }
@@ -731,6 +744,9 @@ pub struct SessionSnapshot {
     /// Whether live pen-up handwriting conversion is enabled.
     #[serde(default)]
     pub auto_beautify_writing: bool,
+    /// Most recently opened local PDF paths (capped at 5).
+    #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
 }
 
 /// Persists `snap` as pretty-printed JSON at `path`, creating parent directories if needed.

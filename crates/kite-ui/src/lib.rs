@@ -57,8 +57,9 @@ pub use slint_generated::{
 };
 
 use crate::compositor::{
-    capture_pin_snippet, capture_region_rgba, compose_visible_tiles_with_filters,
-    compute_page_layouts, PageLayoutRect, TileFilterOptions,
+    capture_pin_snippet_with_options, capture_region_rgba_with_options,
+    compose_visible_tiles_with_filters, compute_page_layouts, compute_page_layouts_for_view,
+    PageLayoutRect, TileFilterOptions,
 };
 use crate::dialogs::{pick_open_pdfs, pick_save_pdf};
 use crate::gpu::{
@@ -152,6 +153,26 @@ const SKETCH_FILL_COLORS: [Option<Rgba8>; 6] = [
 ];
 
 const SKETCH_STROKE_WIDTHS_PT: [f32; 3] = [1.5, 2.5, 4.5];
+const SKETCH_OPACITIES: [f32; 2] = [1.0, 0.42];
+
+fn compose_sketch_style_with_opacity(
+    stroke_color_idx: usize,
+    fill_color_idx: usize,
+    fill_style_idx: usize,
+    stroke_width_idx: usize,
+    stroke_pattern_idx: usize,
+    stroke_opacity_idx: usize,
+) -> SketchStyle {
+    let mut style = compose_sketch_style(
+        stroke_color_idx,
+        fill_color_idx,
+        fill_style_idx,
+        stroke_width_idx,
+        stroke_pattern_idx,
+    );
+    style.opacity = SKETCH_OPACITIES[stroke_opacity_idx % SKETCH_OPACITIES.len()];
+    style
+}
 
 fn compose_sketch_style(
     stroke_color_idx: usize,
@@ -233,6 +254,10 @@ impl ToolkitStatus {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent modal dialog visibility flags"
+)]
 struct AppController {
     engine: PdfEngine,
     workspace: WorkspaceState,
@@ -255,6 +280,7 @@ struct AppController {
     fill_style_idx: usize,
     stroke_pattern_idx: usize,
     stroke_width_idx: usize,
+    stroke_opacity_idx: usize,
     sketch_seed: u64,
     last_pointer_kind: PointerKind,
     active_pointer_pane: PaneId,
@@ -278,6 +304,7 @@ struct AppController {
     toolkit_status: ToolkitStatus,
     setup_dialog_open: bool,
     setup_status_message: String,
+    shortcuts_dialog_open: bool,
 }
 
 impl AppController {
@@ -304,6 +331,7 @@ impl AppController {
             fill_style_idx: 0,
             stroke_pattern_idx: 0,
             stroke_width_idx: 1,
+            stroke_opacity_idx: 0,
             sketch_seed: 1,
             last_pointer_kind: PointerKind::Mouse,
             active_pointer_pane: PaneId::Primary,
@@ -327,16 +355,18 @@ impl AppController {
             toolkit_status: ToolkitStatus::None,
             setup_dialog_open: false,
             setup_status_message: String::new(),
+            shortcuts_dialog_open: false,
         }
     }
 
     fn current_sketch_style(&self) -> SketchStyle {
-        compose_sketch_style(
+        compose_sketch_style_with_opacity(
             self.stroke_color_idx,
             self.fill_color_idx,
             self.fill_style_idx,
             self.stroke_width_idx,
             self.stroke_pattern_idx,
+            self.stroke_opacity_idx,
         )
     }
 
@@ -391,6 +421,9 @@ impl AppController {
             self.next_element_id = max_imported_id.saturating_add(1);
         }
 
+        if let Some(ref p) = path {
+            self.workspace.record_recent_file(p);
+        }
         let tab_id = self
             .workspace
             .open_tab(doc_id, path, metadata, pages, outline);
@@ -482,6 +515,9 @@ impl AppController {
         self.workspace.accent_preset = snapshot.accent;
         self.workspace.dark_mode = snapshot.dark_mode;
         self.workspace.auto_beautify_writing = snapshot.auto_beautify_writing;
+        self.workspace
+            .recent_files
+            .clone_from(&snapshot.recent_files);
         let mut restored_tabs = Vec::new();
         for path in &snapshot.open_paths {
             match self.open_pdf_path(path) {
@@ -519,6 +555,7 @@ struct ComposedPaneData {
     sketch_paths: Vec<UiSketchPath>,
     sketch_texts: Vec<UiSketchText>,
     live_paths: Vec<UiSketchPath>,
+    page_dark_mode: bool,
 }
 
 impl AppController {
@@ -586,19 +623,23 @@ impl AppController {
             return ComposedPaneData::default();
         };
 
-        let (layouts, total_h) = compute_page_layouts(
+        let (layouts, total_h) = compute_page_layouts_for_view(
             &tab.pages,
             tab.reading_mode,
             tab.effective_zoom_pct,
             tab.rotation_steps_cw,
             vp_w,
+            vp_h,
+            tab.current_page,
         );
         let max_scroll = (total_h - vp_h).max(0.0);
         let clamped_scroll = tab.scroll_y_px.clamp(0.0, max_scroll);
         if let Some(tab_mut) = self.workspace.tab_for_pane_mut(pane) {
             tab_mut.scroll_y_px = clamped_scroll;
-            if let Some(current) = page_at_scroll(&layouts, clamped_scroll, vp_h) {
-                tab_mut.current_page = current;
+            if tab.reading_mode != ReadingMode::SinglePage {
+                if let Some(current) = page_at_scroll(&layouts, clamped_scroll, vp_h) {
+                    tab_mut.current_page = current;
+                }
             }
         }
 
@@ -660,6 +701,7 @@ impl AppController {
             sketch_paths,
             sketch_texts,
             live_paths,
+            page_dark_mode: tab.page_dark_mode,
         }
     }
 
@@ -706,6 +748,7 @@ impl AppController {
         window.set_fill_style(usize_to_i32_saturating(self.fill_style_idx));
         window.set_stroke_pattern_idx(usize_to_i32_saturating(self.stroke_pattern_idx));
         window.set_stroke_width_idx(usize_to_i32_saturating(self.stroke_width_idx));
+        window.set_stroke_opacity_idx(usize_to_i32_saturating(self.stroke_opacity_idx));
         window.set_sketch_seed(u64_to_i32_saturating(self.sketch_seed));
         window.set_radial_open(self.stylus.radial_menu.open);
         let (rx, ry) = self.radial_menu_canvas_coords();
@@ -731,7 +774,19 @@ impl AppController {
         window
             .set_primary_sketch_texts(ModelRc::from(Rc::new(VecModel::from(primary.sketch_texts))));
         window.set_primary_live_paths(ModelRc::from(Rc::new(VecModel::from(primary.live_paths))));
+        window.set_primary_page_dark(primary.page_dark_mode);
+        self.sync_secondary_pane_ui(window);
+        self.sync_active_tab_panel(window);
+        self.sync_modal_dialogs(window);
+        let weak = window.as_weak();
+        self.damage.mark_damaged(move || {
+            if let Some(win) = weak.upgrade() {
+                win.window().request_redraw();
+            }
+        });
+    }
 
+    fn sync_secondary_pane_ui(&mut self, window: &MainWindow) {
         if self.workspace.split.enabled {
             let secondary = self.sync_pane_and_compose(PaneId::Secondary);
             window.set_secondary_has_doc(secondary.has_doc);
@@ -748,6 +803,7 @@ impl AppController {
             window.set_secondary_live_paths(ModelRc::from(Rc::new(VecModel::from(
                 secondary.live_paths,
             ))));
+            window.set_secondary_page_dark(secondary.page_dark_mode);
         } else {
             window.set_secondary_has_doc(false);
             window.set_secondary_content_height(0.0);
@@ -757,16 +813,8 @@ impl AppController {
             window.set_secondary_sketch_paths(ModelRc::from(Rc::new(VecModel::default())));
             window.set_secondary_sketch_texts(ModelRc::from(Rc::new(VecModel::default())));
             window.set_secondary_live_paths(ModelRc::from(Rc::new(VecModel::default())));
+            window.set_secondary_page_dark(false);
         }
-
-        self.sync_active_tab_panel(window);
-        self.sync_modal_dialogs(window);
-        let weak = window.as_weak();
-        self.damage.mark_damaged(move || {
-            if let Some(win) = weak.upgrade() {
-                win.window().request_redraw();
-            }
-        });
     }
 
     fn radial_menu_canvas_coords(&self) -> (f32, f32) {
@@ -893,6 +941,15 @@ impl AppController {
 
         window.set_setup_dialog_open(self.setup_dialog_open);
         window.set_setup_status_message(SharedString::from(self.setup_status_message.as_str()));
+        window.set_shortcuts_dialog_open(self.shortcuts_dialog_open);
+
+        let recent_labels: Vec<SharedString> = self
+            .workspace
+            .recent_files
+            .iter()
+            .map(|p| path_display_label(p))
+            .collect();
+        window.set_recent_files(ModelRc::from(Rc::new(VecModel::from(recent_labels))));
     }
 }
 
@@ -1121,11 +1178,70 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
     {
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
+        window.on_open_recent_file(move |idx| {
+            let path_opt = usize::try_from(idx)
+                .ok()
+                .and_then(|i| ctrl_rc.borrow().workspace.recent_files.get(i).cloned());
+            if let Some(path) = path_opt {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if let Err(err) = ctrl.open_pdf_path(&path) {
+                    ctrl.status_banner = format!("Open recent failed: {err}");
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_open_shortcuts_dialog(move || {
+            ctrl_rc.borrow_mut().shortcuts_dialog_open = true;
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_dismiss_shortcuts_dialog(move || {
+            ctrl_rc.borrow_mut().shortcuts_dialog_open = false;
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
         window.on_select_tab(move |tab_id| {
             if let Ok(id) = u64::try_from(tab_id) {
                 let mut ctrl = ctrl_rc.borrow_mut();
+                let prev_doc = ctrl
+                    .workspace
+                    .tab_for_pane(ctrl.workspace.split.active_pane)
+                    .map(|t| (t.doc_id, t.current_page));
                 ctrl.workspace.select_tab(id);
                 ctrl.stylus.clear_selection();
+                if let Some((old_doc_id, keep_pg)) = prev_doc {
+                    let still_shown = ctrl
+                        .workspace
+                        .tab_for_pane(PaneId::Primary)
+                        .is_some_and(|t| t.doc_id == old_doc_id)
+                        || (ctrl.workspace.split.enabled
+                            && ctrl
+                                .workspace
+                                .tab_for_pane(PaneId::Secondary)
+                                .is_some_and(|t| t.doc_id == old_doc_id));
+                    if !still_shown {
+                        let _ = ctrl.engine.shed_inactive_doc(old_doc_id, Some(keep_pg));
+                    }
+                }
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1844,6 +1960,26 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
     {
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
+        window.on_cycle_stroke_opacity(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.stroke_opacity_idx = (ctrl.stroke_opacity_idx + 1) % SKETCH_OPACITIES.len();
+                let is_hilite = ctrl.stroke_opacity_idx == 1;
+                ctrl.status_banner = if is_hilite {
+                    String::from("Highlighter mode ON (42% translucent ink/shapes)")
+                } else {
+                    String::from("Opaque ink mode (100% opacity)")
+                };
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
         window.on_reroll_seed(move || {
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
@@ -2344,7 +2480,18 @@ fn run_ocr_from_lasso(
         } else {
             crate::ml_bridge::OcrDeskewMode::None
         };
-        match capture_region_rgba(&ctrl.engine, tab.doc_id, page_index, region_pt, tab.preset) {
+        match capture_region_rgba_with_options(
+            &ctrl.engine,
+            tab.doc_id,
+            page_index,
+            region_pt,
+            tab.preset,
+            tab.rotation_steps_cw,
+            TileFilterOptions {
+                scan_clean: tab.scan_clean,
+                page_dark_mode: false,
+            },
+        ) {
             Ok((rgba, w, h)) => match ctrl.ml.recognize_ocr_crop(&rgba, w, h, deskew_mode) {
                 Ok(res) => {
                     cold_loaded = res.model_was_cold_loaded;
@@ -2391,7 +2538,18 @@ fn create_pin_from_lasso(
         return;
     };
 
-    match capture_pin_snippet(&ctrl.engine, tab.doc_id, page_index, region_pt, tab.preset) {
+    match capture_pin_snippet_with_options(
+        &ctrl.engine,
+        tab.doc_id,
+        page_index,
+        region_pt,
+        tab.preset,
+        tab.rotation_steps_cw,
+        TileFilterOptions {
+            scan_clean: tab.scan_clean,
+            page_dark_mode: tab.page_dark_mode,
+        },
+    ) {
         Ok(image) => {
             let id = ctrl.next_pin_id;
             ctrl.next_pin_id = ctrl.next_pin_id.saturating_add(1);

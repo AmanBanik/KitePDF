@@ -448,14 +448,18 @@ pub fn beautify_ink_sequence(
     let mut recognized_count = 0_usize;
     let mut preserved_count = 0_usize;
     let mut total_latency_ms = 0.0_f32;
-    let mut latex_parts: Vec<String> = Vec::new();
+    let mut row_latex_lines: Vec<String> = Vec::new();
 
     for row in rows {
+        let mut row_parts: Vec<String> = Vec::new();
         let (rec, pres, ms) =
-            pack_row_clusters(engine, row, config, &mut packed_items, &mut latex_parts)?;
+            pack_row_clusters(engine, row, config, &mut packed_items, &mut row_parts)?;
         recognized_count += rec;
         preserved_count += pres;
         total_latency_ms += ms;
+        if !row_parts.is_empty() {
+            row_latex_lines.push(row_parts.join(" "));
+        }
     }
 
     Ok(BeautifyOutcome {
@@ -463,7 +467,7 @@ pub fn beautify_ink_sequence(
         recognized_count,
         preserved_count,
         total_latency_ms,
-        combined_latex: latex_parts.join(" "),
+        combined_latex: row_latex_lines.join("\n"),
     })
 }
 
@@ -650,5 +654,41 @@ mod tests {
 
     fn model_dir_file(dir: &std::path::Path, name: &str) -> PathBuf {
         dir.join(name)
+    }
+
+    #[test]
+    fn multiline_beautify_joins_separate_rows_with_newlines() {
+        let models_dir = workspace_models_dir();
+        let model_path = model_dir_file(&models_dir, "stroke_math_snap.onnx");
+        let vocab_path = model_dir_file(&models_dir, "stroke_vocab.json");
+        if !model_path.is_file() || !vocab_path.is_file() {
+            return;
+        }
+        let engine = MathSnapEngine::load(&model_path, &vocab_path).expect("load model");
+        let row1 = stroke_line(20.0, 60.0, 64.0, 60.0, 10);
+        let row2 = stroke_line(20.0, 180.0, 64.0, 180.0, 10);
+        let outcome = beautify_ink_sequence(
+            &engine,
+            &[
+                RawInkItem {
+                    id: 1,
+                    points: row1,
+                },
+                RawInkItem {
+                    id: 2,
+                    points: row2,
+                },
+            ],
+            BeautifyConfig {
+                min_confidence: 0.40,
+            },
+        )
+        .expect("multiline beautify");
+        assert_eq!(outcome.items.len(), 2);
+        assert!(
+            outcome.combined_latex.contains('\n'),
+            "expected newline separating distinct rows, got {:?}",
+            outcome.combined_latex
+        );
     }
 }
