@@ -1,0 +1,540 @@
+import { KiteTheme } from "theme.slint";
+
+component ModeChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 30px;
+    min-width: 88px;
+    border-radius: KiteTheme.radius-sm;
+    background: root.active
+        ? KiteTheme.accent
+        : (touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg);
+    border-width: 1px;
+    border-color: root.active ? KiteTheme.accent : KiteTheme.hairline-strong;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: root.active ? KiteTheme.accent-fg : KiteTheme.text-primary;
+            font-family: KiteTheme.font-sans;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PaletteCard inherits Rectangle {
+    in property <string> title;
+    in property <string> badge-text: "";
+    in property <bool> selected: false;
+    in property <color> s0;
+    in property <color> s1;
+    in property <color> s2;
+    in property <color> s3;
+    in property <color> s4;
+    callback clicked();
+
+    height: 76px;
+    border-radius: KiteTheme.radius-md;
+    background: root.selected
+        ? KiteTheme.accent-soft
+        : (touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg);
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? KiteTheme.accent : KiteTheme.hairline-strong;
+
+    animate background { duration: KiteTheme.anim-fast; easing: ease-out; }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 6px;
+
+            Text {
+                text: root.title;
+                color: KiteTheme.text-primary;
+                font-family: KiteTheme.font-sans;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            if (root.selected || root.badge-text != ""): Rectangle {
+                height: 18px;
+                border-radius: 9px;
+                background: root.selected ? KiteTheme.accent : KiteTheme.hover-bg;
+
+                HorizontalLayout {
+                    padding-left: 7px;
+                    padding-right: 7px;
+                    alignment: center;
+                    Text {
+                        text: root.selected ? "Active" : root.badge-text;
+                        color: root.selected ? KiteTheme.accent-fg : KiteTheme.text-secondary;
+                        font-family: KiteTheme.font-sans;
+                        font-size: 9px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Authentic 5-stop swatch strip
+        HorizontalLayout {
+            spacing: 5px;
+            alignment: start;
+
+            for stop-color in [root.s0, root.s1, root.s2, root.s3, root.s4]: Rectangle {
+                width: 24px;
+                height: 18px;
+                border-radius: 5px;
+                background: stop-color;
+                border-width: 1px;
+                border-color: KiteTheme.hairline-strong;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SetupPreviewDialog inherits Rectangle {
+    in property <bool> open: false;
+    in property <int> theme-mode: 0;
+    in property <int> accent-idx: 0;
+    in property <string> status-message: "";
+
+    callback set-theme-mode(int);
+    callback select-accent(int);
+    callback register-default-viewer();
+    callback dismiss();
+
+    visible: root.open;
+    width: 100%;
+    height: 100%;
+    background: KiteTheme.scrim-bg;
+
+    // v1.00 Identity halftone artwork behind the frosted setup studio card
+    Image {
+        width: 100%;
+        height: 100%;
+        source: @image-url("../../../assets/branding/v1_00_identity_bg.jpg");
+        image-fit: cover;
+        opacity: KiteTheme.dark-mode ? 0.42 : 0.34;
+    }
+
+    // Subtle atmospheric veil matching active theme
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: KiteTheme.dark-mode ? #070b1794 : #f4f7fb8c;
+    }
+
+    // Backdrop click absorber
+    TouchArea {
+        clicked => { root.dismiss(); }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+
+            card := Rectangle {
+                width: 660px;
+                border-radius: KiteTheme.radius-lg;
+                background: KiteTheme.elevated-bg;
+                border-width: 1px;
+                border-color: KiteTheme.hairline-strong;
+
+                TouchArea { }
+
+                VerticalLayout {
+                    padding: 22px;
+                    spacing: 14px;
+
+                    // Header row: emblem + v1.00 tag + close
+                    HorizontalLayout {
+                        spacing: 12px;
+                        alignment: space-between;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+
+                            Image {
+                                source: @image-url("../../../assets/icons/kitepdf-icon-64.png");
+                                width: 40px;
+                                height: 40px;
+                                image-fit: contain;
+                            }
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: "KitePDF Appearance & Setup";
+                                        color: KiteTheme.text-primary;
+                                        font-family: KiteTheme.font-sans;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        height: 20px;
+                                        border-radius: 10px;
+                                        background: KiteTheme.accent-soft;
+                                        border-width: 1px;
+                                        border-color: KiteTheme.hairline;
+
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            alignment: center;
+                                            Text {
+                                                text: "v1.00 Edition";
+                                                color: KiteTheme.accent;
+                                                font-family: KiteTheme.font-mono;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: "Live-preview all 6 adaptive 5-stop palettes across Light & Dark modes.";
+                                    color: KiteTheme.text-secondary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 11px;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 28px;
+                            height: 28px;
+                            border-radius: KiteTheme.radius-sm;
+                            background: close-touch.has-hover ? KiteTheme.hover-bg : transparent;
+                            Text {
+                                text: "×";
+                                color: KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 16px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            close-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss(); }
+                            }
+                        }
+                    }
+
+                    // Mode selector + live mini preview bar
+                    Rectangle {
+                        height: 46px;
+                        border-radius: KiteTheme.radius-md;
+                        background: KiteTheme.sidebar-bg;
+                        border-width: 1px;
+                        border-color: KiteTheme.hairline;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            alignment: space-between;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "Mode";
+                                        color: KiteTheme.text-secondary;
+                                        font-family: KiteTheme.font-sans;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    ModeChip {
+                                        label: "System (Auto)";
+                                        active: root.theme-mode == 0;
+                                        clicked => { root.set-theme-mode(0); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    ModeChip {
+                                        label: "Light";
+                                        active: root.theme-mode == 1;
+                                        clicked => { root.set-theme-mode(1); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    ModeChip {
+                                        label: "Dark";
+                                        active: root.theme-mode == 2;
+                                        clicked => { root.set-theme-mode(2); }
+                                    }
+                                }
+                            }
+
+                            // Contrast & pill live sample
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: end;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        background: KiteTheme.accent-soft;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            alignment: center;
+                                            Text {
+                                                text: "Soft Pill";
+                                                color: KiteTheme.accent;
+                                                font-family: KiteTheme.font-sans;
+                                                font-size: 10px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        background: KiteTheme.accent;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            alignment: center;
+                                            Text {
+                                                text: "Primary CTA";
+                                                color: KiteTheme.accent-fg;
+                                                font-family: KiteTheme.font-sans;
+                                                font-size: 10px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2x3 Curated 5-Stop Palette Grid
+                    VerticalLayout {
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            PaletteCard {
+                                horizontal-stretch: 1;
+                                title: "Deep Ocean";
+                                badge-text: "Default";
+                                selected: root.accent-idx == 0;
+                                s0: #E0F7FF;
+                                s1: #7FD4F5;
+                                s2: #2A8FD8;
+                                s3: #1446A0;
+                                s4: #0A1A4A;
+                                clicked => { root.select-accent(0); }
+                            }
+
+                            PaletteCard {
+                                horizontal-stretch: 1;
+                                title: "Aurora Night";
+                                selected: root.accent-idx == 1;
+                                s0: #0B1033;
+                                s1: #3B1E8A;
+                                s2: #2E8BC0;
+                                s3: #4FF0B4;
+                                s4: #D6FFE9;
+                                clicked => { root.select-accent(1); }
+                            }
+
+                            PaletteCard {
+                                horizontal-stretch: 1;
+                                title: "Matcha Latte";
+                                selected: root.accent-idx == 2;
+                                s0: #F7F3E3;
+                                s1: #DCE6B8;
+                                s2: #A9C97A;
+                                s3: #5E8F4A;
+                                s4: #24452C;
+                                clicked => { root.select-accent(2); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            PaletteCard {
+                                horizontal-stretch: 1;
+                                title: "Coral Reef";
+                                selected: root.accent-idx == 3;
+                                s0: #FFE5D9;
+                                s1: #FFB4A2;
+                                s2: #FF6F61;
+                                s3: #E63E6D;
+                                s4: #6B1E4F;
+                                clicked => { root.select-accent(3); }
+                            }
+
+                            PaletteCard {
+                                horizontal-stretch: 1;
+                                title: "Grape Soda";
+                                selected: root.accent-idx == 4;
+                                s0: #F3E8FF;
+                                s1: #C084FC;
+                                s2: #9333EA;
+                                s3: #6B21A8;
+                                s4: #2E1065;
+                                clicked => { root.select-accent(4); }
+                            }
+
+                            PaletteCard {
+                                horizontal-stretch: 1;
+                                title: "Neon Citrus";
+                                selected: root.accent-idx == 5;
+                                s0: #F4FF61;
+                                s1: #B8F94A;
+                                s2: #4FE08A;
+                                s3: #12B5A6;
+                                s4: #0A5C7A;
+                                clicked => { root.select-accent(5); }
+                            }
+                        }
+                    }
+
+                    // OS default viewer registration + attribution footer
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            spacing: 2px;
+                            alignment: center;
+
+                            Text {
+                                text: root.status-message != ""
+                                    ? root.status-message
+                                    : "Tip: launch with `--setup` anytime or click the accent dot / Themes pill.";
+                                color: root.status-message != "" ? KiteTheme.accent : KiteTheme.text-secondary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                            }
+
+                            Text {
+                                text: "Credits · Palettes: @yahyavision (X)  ·  v1.00 Halftone Art: @imsethidev (X)";
+                                color: KiteTheme.text-muted;
+                                font-family: KiteTheme.font-mono;
+                                font-size: 9px;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            Rectangle {
+                                height: 32px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: reg-touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg;
+                                border-width: 1px;
+                                border-color: KiteTheme.hairline-strong;
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    alignment: center;
+                                    Text {
+                                        text: "Set Default Viewer";
+                                        color: KiteTheme.text-primary;
+                                        font-family: KiteTheme.font-sans;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                reg-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.register-default-viewer(); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: 32px;
+                                min-width: 96px;
+                                border-radius: KiteTheme.radius-sm;
+                                background: done-touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent;
+
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    alignment: center;
+                                    Text {
+                                        text: "Done";
+                                        color: KiteTheme.accent-fg;
+                                        font-family: KiteTheme.font-sans;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                done-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.dismiss(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

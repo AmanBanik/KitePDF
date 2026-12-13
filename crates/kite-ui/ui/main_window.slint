@@ -17,6 +17,7 @@ import { PinSnippetOverlay } from "pin_snippet.slint";
 import { RadialPieMenu } from "radial_menu.slint";
 import { PasswordDialog } from "password_dialog.slint";
 import { ToolkitDialog } from "toolkit_dialog.slint";
+import { SetupPreviewDialog } from "setup_preview_dialog.slint";
 
 export {
     KiteTheme,
@@ -88,6 +89,9 @@ export component MainWindow inherits Window {
 
     // Offline Document Toolkit modal state
     in-out property <bool> toolkit-dialog-open: false;
+    // Setup & Appearance customizer preview modal state
+    in-out property <bool> setup-dialog-open: false;
+    in property <string> setup-status-message: "";
     in-out property <int> toolkit-active-tab: 0;
     in property <[string]> toolkit-merge-files;
     in-out property <string> toolkit-surgery-spec: "";
@@ -152,6 +156,11 @@ export component MainWindow inherits Window {
     callback toggle-sidebar();
     callback toggle-theme();
     callback cycle-accent();
+    callback open-setup-dialog();
+    callback dismiss-setup-dialog();
+    callback select-accent(int);
+    callback set-theme-mode(int);
+    callback register-default-viewer();
     callback toggle-zen();
 
     callback select-sidebar-section(int);
@@ -403,6 +412,7 @@ export component MainWindow inherits Window {
                 toggle-sidebar => { root.toggle-sidebar(); }
                 toggle-theme => { root.toggle-theme(); }
                 cycle-accent => { root.cycle-accent(); }
+                open-setup-dialog => { root.open-setup-dialog(); }
             }
 
             // Main workspace row: collapsible sidebar + reading canvas
@@ -573,7 +583,7 @@ export component MainWindow inherits Window {
                                 background: ocr-copy-touch.has-hover ? KiteTheme.accent-hover : KiteTheme.accent;
                                 Text {
                                     text: "Copy";
-                                    color: #ffffff;
+                                    color: KiteTheme.accent-fg;
                                     font-family: KiteTheme.font-sans;
                                     font-size: 11px;
                                     font-weight: 600;
@@ -732,6 +742,18 @@ export component MainWindow inherits Window {
                 root.toolkit-export-pptx-execute(mode-idx, dpi-idx);
             }
             dismiss => { root.dismiss-toolkit-dialog(); }
+        }
+
+        SetupPreviewDialog {
+            open: root.setup-dialog-open;
+            theme-mode: root.theme-mode;
+            accent-idx: root.accent-idx;
+            status-message: root.setup-status-message;
+
+            set-theme-mode(m) => { root.set-theme-mode(m); }
+            select-accent(idx) => { root.select-accent(idx); }
+            register-default-viewer => { root.register-default-viewer(); }
+            dismiss => { root.dismiss-setup-dialog(); }
         }
     }
 }

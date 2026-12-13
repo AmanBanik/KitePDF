@@ -43,6 +43,10 @@ pub struct CliArgs {
     /// Perform headless startup validation and exit.
     #[arg(long)]
     pub headless_check: bool,
+
+    /// Launch the v1.00 Setup & Appearance preview dialog on startup.
+    #[arg(long)]
+    pub setup: bool,
 }
 
 /// CLI-facing rendering preset selector mapped to [`RenderPreset`].
@@ -370,6 +374,11 @@ mod tests {
         assert!(!args.register_default_viewer, "default false");
         assert!(!args.unregister_default_viewer, "default false");
         assert!(!args.print_adapter_info, "default false");
+        assert!(!args.setup, "setup flag default false");
+
+        let setup_args =
+            CliArgs::try_parse_from(["kitepdf", "--setup"]).expect("valid --setup args");
+        assert!(setup_args.setup, "setup flag parsed");
     }
 
     #[test]

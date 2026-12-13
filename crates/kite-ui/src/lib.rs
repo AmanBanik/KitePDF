@@ -275,6 +275,8 @@ struct AppController {
     toolkit_merge_paths: Vec<PathBuf>,
     toolkit_image_paths: Vec<PathBuf>,
     toolkit_status: ToolkitStatus,
+    setup_dialog_open: bool,
+    setup_status_message: String,
 }
 
 impl AppController {
@@ -322,6 +324,8 @@ impl AppController {
             toolkit_merge_paths: Vec::new(),
             toolkit_image_paths: Vec::new(),
             toolkit_status: ToolkitStatus::None,
+            setup_dialog_open: false,
+            setup_status_message: String::new(),
         }
     }
 
@@ -882,6 +886,9 @@ impl AppController {
         let (tk_msg, tk_err) = self.toolkit_status.as_ui();
         window.set_toolkit_status_message(SharedString::from(tk_msg));
         window.set_toolkit_status_is_error(tk_err);
+
+        window.set_setup_dialog_open(self.setup_dialog_open);
+        window.set_setup_status_message(SharedString::from(self.setup_status_message.as_str()));
     }
 }
 
@@ -921,6 +928,7 @@ pub fn run_app(cli: CliArgs) -> Result<(), UiError> {
 
     {
         let mut ctrl = controller.borrow_mut();
+        ctrl.setup_dialog_open = cli.setup;
         if cli.files.is_empty() {
             ctrl.restore_session_if_present();
         } else {
@@ -1199,6 +1207,92 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
                 ctrl.workspace.accent_preset = ctrl.workspace.accent_preset.cycle();
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_open_setup_dialog(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.setup_dialog_open = true;
+                ctrl.setup_status_message.clear();
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_dismiss_setup_dialog(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.setup_dialog_open = false;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_select_accent(move |idx| {
+            if let Some(preset) = crate::workspace::AccentPreset::from_index(idx) {
+                {
+                    let mut ctrl = ctrl_rc.borrow_mut();
+                    ctrl.workspace.accent_preset = preset;
+                    ctrl.setup_status_message = format!("Selected {} palette", preset.label());
+                }
+                if let Some(win) = weak.upgrade() {
+                    ctrl_rc.borrow_mut().sync_ui(&win);
+                }
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_set_theme_mode(move |mode| {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.workspace.theme_preference = match mode {
+                    1 => ThemePreference::Light,
+                    2 => ThemePreference::Dark,
+                    _ => ThemePreference::System,
+                };
+                ctrl.workspace.dark_mode = match ctrl.workspace.theme_preference {
+                    ThemePreference::Light => false,
+                    ThemePreference::Dark | ThemePreference::System => true,
+                };
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_register_default_viewer(move || {
+            let msg = match handle_register_default_viewer() {
+                Ok(()) => String::from("Registered KitePDF as system PDF viewer."),
+                Err(err) => format!("Registration note: {err}"),
+            };
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.setup_status_message = msg;
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);

@@ -53,6 +53,7 @@ export component TabBar inherits Rectangle {
     callback toggle-sidebar();
     callback toggle-theme();
     callback cycle-accent();
+    callback open-setup-dialog();
 
     height: 42px;
     background: KiteTheme.chrome-bg;
@@ -291,6 +292,16 @@ export component TabBar inherits Rectangle {
                     mouse-cursor: pointer;
                     clicked => { root.cycle-accent(); }
                 }
+            }
+        }
+
+        // Appearance & Setup Preview dialog trigger
+        VerticalLayout {
+            alignment: center;
+            ChromeIconButton {
+                label: "Themes";
+                min-w: 54px;
+                clicked => { root.open-setup-dialog(); }
             }
         }
 

@@ -166,44 +166,81 @@ impl ThemePreference {
     }
 }
 
-/// User-selectable macOS-inspired vivid accent tint.
+/// User-selectable adaptive 5-stop color theme presets for `KitePDF`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum AccentPreset {
-    /// Signature `KitePDF` electric blue (`#0A84FF` / `#007AFF`).
+    /// Deep Ocean (`#E0F7FF` -> `#0A1A4A`) — default signature `KitePDF` palette.
     #[default]
-    KiteBlue,
-    /// Deep royal indigo (`#5E5CE6` / `#5856D6`).
-    Indigo,
-    /// Vivid cyan-teal (`#32ADE6` / `#0099CC`).
-    Teal,
-    /// Emerald mint (`#30D158` / `#248A3D`).
-    Mint,
-    /// Warm coral rose (`#FF6482` / `#E03E62`).
-    Coral,
+    #[serde(alias = "KiteBlue")]
+    DeepOcean,
+    /// Aurora Night (`#0B1033` -> `#D6FFE9`) — cosmic twilight with mint glow.
+    #[serde(alias = "Indigo")]
+    AuroraNight,
+    /// Matcha Latte (`#F7F3E3` -> `#24452C`) — warm paper cream and forest sage.
+    #[serde(alias = "Mint")]
+    MatchaLatte,
+    /// Coral Reef (`#FFE5D9` -> `#6B1E4F`) — warm peach sunset and deep plum.
+    #[serde(alias = "Coral")]
+    CoralReef,
+    /// Grape Soda (`#F3E8FF` -> `#2E1065`) — electric lavender and royal amethyst.
+    GrapeSoda,
+    /// Neon Citrus (`#F4FF61` -> `#0A5C7A`) — high-voltage lime and deep teal.
+    #[serde(alias = "Teal")]
+    NeonCitrus,
 }
 
 impl AccentPreset {
-    /// Converts this accent preset to its Slint UI index (`0..=4`).
+    /// Converts this accent preset to its Slint UI index (`0..=5`).
+    #[must_use]
     pub fn to_index(self) -> i32 {
         match self {
-            Self::KiteBlue => 0,
-            Self::Indigo => 1,
-            Self::Teal => 2,
-            Self::Mint => 3,
-            Self::Coral => 4,
+            Self::DeepOcean => 0,
+            Self::AuroraNight => 1,
+            Self::MatchaLatte => 2,
+            Self::CoralReef => 3,
+            Self::GrapeSoda => 4,
+            Self::NeonCitrus => 5,
         }
     }
 
-    /// Cycles through the curated macOS accent swatches.
+    /// Resolves a Slint UI index (`0..=5`) into an [`AccentPreset`].
+    #[must_use]
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::DeepOcean),
+            1 => Some(Self::AuroraNight),
+            2 => Some(Self::MatchaLatte),
+            3 => Some(Self::CoralReef),
+            4 => Some(Self::GrapeSoda),
+            5 => Some(Self::NeonCitrus),
+            _ => None,
+        }
+    }
+
+    /// Returns the human-readable palette name shown in setup and theme selectors.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DeepOcean => "Deep Ocean",
+            Self::AuroraNight => "Aurora Night",
+            Self::MatchaLatte => "Matcha Latte",
+            Self::CoralReef => "Coral Reef",
+            Self::GrapeSoda => "Grape Soda",
+            Self::NeonCitrus => "Neon Citrus",
+        }
+    }
+
+    /// Cycles through all six curated 5-stop accent palettes.
     #[must_use]
     pub fn cycle(self) -> Self {
         match self {
-            Self::KiteBlue => Self::Indigo,
-            Self::Indigo => Self::Teal,
-            Self::Teal => Self::Mint,
-            Self::Mint => Self::Coral,
-            Self::Coral => Self::KiteBlue,
+            Self::DeepOcean => Self::AuroraNight,
+            Self::AuroraNight => Self::MatchaLatte,
+            Self::MatchaLatte => Self::CoralReef,
+            Self::CoralReef => Self::GrapeSoda,
+            Self::GrapeSoda => Self::NeonCitrus,
+            Self::NeonCitrus => Self::DeepOcean,
         }
     }
 }
@@ -916,7 +953,7 @@ mod tests {
         let mut ws = WorkspaceState::new();
         ws.dark_mode = false;
         ws.theme_preference = ThemePreference::Light;
-        ws.accent_preset = AccentPreset::Indigo;
+        ws.accent_preset = AccentPreset::AuroraNight;
         let _t1 = ws.open_tab(
             1,
             Some(PathBuf::from("/tmp/one.pdf")),
@@ -941,7 +978,7 @@ mod tests {
         assert_eq!(snap.active_index, 1);
         assert!(!snap.dark_mode, "dark_mode false preserved");
         assert_eq!(snap.theme_mode, Some(ThemePreference::Light));
-        assert_eq!(snap.accent, AccentPreset::Indigo);
+        assert_eq!(snap.accent, AccentPreset::AuroraNight);
 
         let temp_file =
             std::env::temp_dir().join(format!("kitepdf_session_test_{}.json", std::process::id()));
@@ -963,16 +1000,32 @@ mod tests {
         assert_eq!(t, ThemePreference::System);
 
         let mut a = AccentPreset::default();
-        assert_eq!(a, AccentPreset::KiteBlue);
-        for expected in [
-            AccentPreset::Indigo,
-            AccentPreset::Teal,
-            AccentPreset::Mint,
-            AccentPreset::Coral,
-            AccentPreset::KiteBlue,
-        ] {
+        assert_eq!(a, AccentPreset::DeepOcean);
+        for (idx, expected) in [
+            AccentPreset::AuroraNight,
+            AccentPreset::MatchaLatte,
+            AccentPreset::CoralReef,
+            AccentPreset::GrapeSoda,
+            AccentPreset::NeonCitrus,
+            AccentPreset::DeepOcean,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             a = a.cycle();
             assert_eq!(a, expected);
+            assert_eq!(
+                AccentPreset::from_index(a.to_index()),
+                Some(a),
+                "index roundtrip for {idx}"
+            );
+            assert_ne!(a.label(), "");
         }
+        assert!(AccentPreset::from_index(99).is_none());
+
+        let legacy: AccentPreset = serde_json::from_str("\"KiteBlue\"").expect("legacy alias");
+        assert_eq!(legacy, AccentPreset::DeepOcean);
+        let legacy_teal: AccentPreset = serde_json::from_str("\"Teal\"").expect("legacy alias");
+        assert_eq!(legacy_teal, AccentPreset::NeonCitrus);
     }
 }
