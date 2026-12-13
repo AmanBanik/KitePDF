@@ -63,10 +63,12 @@ pub enum SketchTool {
     Eraser,
     /// Element selection, drag-move, and deletion tool.
     Select,
+    /// Sketchy callout bubble with pointer tail and embedded text.
+    Callout,
 }
 
 impl SketchTool {
-    /// Maps a UI integer tool index (`0..=9`) to a [`SketchTool`].
+    /// Maps a UI integer tool index (`0..=10`) to a [`SketchTool`].
     pub fn from_index(idx: i32) -> Option<Self> {
         match idx {
             0 => Some(Self::Browse),
@@ -79,11 +81,12 @@ impl SketchTool {
             7 => Some(Self::Lasso),
             8 => Some(Self::Eraser),
             9 => Some(Self::Select),
+            10 => Some(Self::Callout),
             _ => None,
         }
     }
 
-    /// Returns the UI integer index (`0..=9`) corresponding to this [`SketchTool`].
+    /// Returns the UI integer index (`0..=10`) corresponding to this [`SketchTool`].
     pub fn to_index(self) -> i32 {
         match self {
             Self::Browse => 0,
@@ -96,6 +99,7 @@ impl SketchTool {
             Self::Lasso => 7,
             Self::Eraser => 8,
             Self::Select => 9,
+            Self::Callout => 10,
         }
     }
 
@@ -112,14 +116,15 @@ impl SketchTool {
             Self::Lasso => "Lasso",
             Self::Eraser => "Eraser",
             Self::Select => "Select",
+            Self::Callout => "Callout",
         }
     }
 }
 
-/// Definition of a single sector in the 8-slice contextual radial pie menu.
+/// Definition of a single sector in the 10-slice contextual radial pie menu.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RadialSlice {
-    /// Zero-based sector index (`0..8`) clockwise starting at top (`-90°`).
+    /// Zero-based sector index (`0..10`) clockwise starting at top (`-90°`).
     pub index: usize,
     /// Sketch tool activated by this slice.
     pub tool: SketchTool,
@@ -131,9 +136,9 @@ pub struct RadialSlice {
     pub center_angle_deg: f32,
 }
 
-/// Ordered 8-slice radial pie menu definition (`Ink`, `Arrow`, `Box`, `Diamond`,
-/// `Ellipse`, `Text`, `Lasso`, `Eraser`) arranged clockwise from 12 o'clock.
-pub const RADIAL_SLICES: [RadialSlice; 8] = [
+/// Ordered 10-slice radial pie menu definition (`Ink`, `Arrow`, `Box`, `Diamond`,
+/// `Ellipse`, `Callout`, `Text`, `Lasso`, `Select`, `Eraser`) arranged clockwise from 12 o'clock.
+pub const RADIAL_SLICES: [RadialSlice; 10] = [
     RadialSlice {
         index: 0,
         tool: SketchTool::Ink,
@@ -146,49 +151,63 @@ pub const RADIAL_SLICES: [RadialSlice; 8] = [
         tool: SketchTool::Arrow,
         label: "Arrow",
         short_code: "->",
-        center_angle_deg: -45.0,
+        center_angle_deg: -54.0,
     },
     RadialSlice {
         index: 2,
         tool: SketchTool::Box,
         label: "Box",
         short_code: "[]",
-        center_angle_deg: 0.0,
+        center_angle_deg: -18.0,
     },
     RadialSlice {
         index: 3,
         tool: SketchTool::Diamond,
         label: "Diamond",
         short_code: "<>",
-        center_angle_deg: 45.0,
+        center_angle_deg: 18.0,
     },
     RadialSlice {
         index: 4,
         tool: SketchTool::Ellipse,
         label: "Ellipse",
         short_code: "()",
-        center_angle_deg: 90.0,
+        center_angle_deg: 54.0,
     },
     RadialSlice {
         index: 5,
-        tool: SketchTool::Text,
-        label: "Text",
-        short_code: "Aa",
-        center_angle_deg: 135.0,
+        tool: SketchTool::Callout,
+        label: "Callout",
+        short_code: "[]>",
+        center_angle_deg: 90.0,
     },
     RadialSlice {
         index: 6,
-        tool: SketchTool::Lasso,
-        label: "Lasso",
-        short_code: "[]+",
-        center_angle_deg: 180.0,
+        tool: SketchTool::Text,
+        label: "Text",
+        short_code: "Aa",
+        center_angle_deg: 126.0,
     },
     RadialSlice {
         index: 7,
+        tool: SketchTool::Lasso,
+        label: "Lasso",
+        short_code: "[]+",
+        center_angle_deg: 162.0,
+    },
+    RadialSlice {
+        index: 8,
+        tool: SketchTool::Select,
+        label: "Select",
+        short_code: "Sel",
+        center_angle_deg: 198.0,
+    },
+    RadialSlice {
+        index: 9,
         tool: SketchTool::Eraser,
         label: "Eraser",
         short_code: "Del",
-        center_angle_deg: 225.0,
+        center_angle_deg: 234.0,
     },
 ];
 
@@ -206,12 +225,12 @@ pub fn select_radial_slice(dx: f32, dy: f32) -> Option<SketchTool> {
     // `atan2(dy, dx)` returns 0 rad at +X (right) and -PI/2 at -Y (top).
     // Shift by +90° so 0° sits at 12 o'clock (slice 0: Ink) and increases clockwise.
     let deg_from_top = (dy.atan2(dx).to_degrees() + 90.0).rem_euclid(360.0);
-    let shifted = (deg_from_top + 22.5).rem_euclid(360.0);
-    let slice_f = (shifted / 45.0).floor().clamp(0.0, 7.0);
+    let shifted = (deg_from_top + 18.0).rem_euclid(360.0);
+    let slice_f = (shifted / 36.0).floor().clamp(0.0, 9.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "slice_f is clamped to 0.0..=7.0 and floored"
+        reason = "slice_f is clamped to 0.0..=9.0 and floored"
     )]
     let idx = (slice_f as usize) % RADIAL_SLICES.len();
     Some(RADIAL_SLICES[idx].tool)
@@ -318,7 +337,7 @@ pub enum StylusAction {
     },
     /// Geometric primitive drag updated for live preview.
     ShapePreviewUpdated {
-        /// Active geometric tool (`Arrow`, `Box`, `Diamond`, `Ellipse`).
+        /// Active geometric tool (`Arrow`, `Box`, `Diamond`, `Ellipse`, `Callout`).
         tool: SketchTool,
         /// Target PDF page index.
         page_index: PageIndex,
@@ -329,7 +348,7 @@ pub enum StylusAction {
     },
     /// Geometric primitive drag finished and ready to commit.
     ShapeCommitted {
-        /// Active geometric tool (`Arrow`, `Box`, `Diamond`, `Ellipse`).
+        /// Active geometric tool (`Arrow`, `Box`, `Diamond`, `Ellipse`, `Callout`).
         tool: SketchTool,
         /// Target PDF page index.
         page_index: PageIndex,
@@ -520,7 +539,7 @@ impl StylusRouter {
         }
     }
 
-    /// Selects a radial slice tool by index (`0..8`) and closes the radial pie menu.
+    /// Selects a radial slice tool by index (`0..10`) and closes the radial pie menu.
     pub fn select_radial_tool_by_index(&mut self, slice_index: usize) -> Option<SketchTool> {
         let slice = RADIAL_SLICES.get(slice_index)?;
         self.set_active_tool(slice.tool);
@@ -1247,17 +1266,39 @@ mod tests {
     }
 
     #[test]
-    fn radial_slice_selection_maps_all_eight_sectors() {
+    fn radial_slice_selection_maps_all_ten_sectors() {
         assert_eq!(select_radial_slice(0.0, 0.0), None, "center deadzone");
         assert_eq!(select_radial_slice(5.0, -5.0), None, "inside 18px radius");
-        assert_eq!(select_radial_slice(0.0, -48.0), Some(SketchTool::Ink));
-        assert_eq!(select_radial_slice(48.0, -48.0), Some(SketchTool::Arrow));
-        assert_eq!(select_radial_slice(48.0, 0.0), Some(SketchTool::Box));
-        assert_eq!(select_radial_slice(48.0, 48.0), Some(SketchTool::Diamond));
-        assert_eq!(select_radial_slice(0.0, 48.0), Some(SketchTool::Ellipse));
-        assert_eq!(select_radial_slice(-48.0, 48.0), Some(SketchTool::Text));
-        assert_eq!(select_radial_slice(-48.0, 0.0), Some(SketchTool::Lasso));
-        assert_eq!(select_radial_slice(-48.0, -48.0), Some(SketchTool::Eraser));
+        assert_eq!(select_radial_slice(0.0, -40.0), Some(SketchTool::Ink));
+        assert_eq!(select_radial_slice(-40.0, -40.0), Some(SketchTool::Eraser));
+
+        let expected = [
+            SketchTool::Ink,
+            SketchTool::Arrow,
+            SketchTool::Box,
+            SketchTool::Diamond,
+            SketchTool::Ellipse,
+            SketchTool::Callout,
+            SketchTool::Text,
+            SketchTool::Lasso,
+            SketchTool::Select,
+            SketchTool::Eraser,
+        ];
+        for (idx, tool) in expected.into_iter().enumerate() {
+            let slice = RADIAL_SLICES[idx];
+            assert_eq!(slice.index, idx);
+            assert_eq!(slice.tool, tool);
+            let rad = slice.center_angle_deg.to_radians();
+            let dx = 48.0 * rad.cos();
+            let dy = 48.0 * rad.sin();
+            assert_eq!(
+                select_radial_slice(dx, dy),
+                Some(tool),
+                "sector {idx} ({:?} at {} deg) maps cleanly",
+                tool,
+                slice.center_angle_deg
+            );
+        }
     }
 
     #[test]
@@ -1431,13 +1472,13 @@ mod tests {
             "barrel press opens radial menu"
         );
 
-        // Hold-drag right into Box slice and release
+        // Hold-drag right-upper into Box slice (-18°) and release
         let _ = router.handle_pointer(
             sample_event(
                 PointerKind::PenBarrel,
                 PointerPhase::Move,
-                360.0,
-                260.0,
+                357.0,
+                241.0,
                 None,
                 216,
             ),
@@ -1448,8 +1489,8 @@ mod tests {
             sample_event(
                 PointerKind::PenBarrel,
                 PointerPhase::Up,
-                360.0,
-                260.0,
+                357.0,
+                241.0,
                 None,
                 232,
             ),
@@ -1729,6 +1770,87 @@ mod tests {
         };
         assert!((scale - 1.5).abs() <= 1e-4);
         assert!((center.x - 75.0).abs() <= 1e-4);
+    }
+
+    #[test]
+    fn callout_tool_maps_index_ten_and_commits_shape() {
+        assert_eq!(SketchTool::from_index(10), Some(SketchTool::Callout));
+        assert_eq!(SketchTool::Callout.to_index(), 10);
+        assert_eq!(SketchTool::Callout.label(), "Callout");
+
+        let mut router = StylusRouter::new();
+        let mut doc = SketchDocument::new();
+        assert_eq!(
+            router.select_radial_tool_by_index(5),
+            Some(SketchTool::Callout)
+        );
+        assert_eq!(router.active_tool, SketchTool::Callout);
+
+        let down = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Down,
+                100.0,
+                100.0,
+                Some(Point2D { x: 100.0, y: 100.0 }),
+                10,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            down,
+            StylusAction::ShapePreviewUpdated {
+                tool: SketchTool::Callout,
+                page_index: 0,
+                start_pt: Point2D { x: 100.0, y: 100.0 },
+                current_pt: Point2D { x: 100.0, y: 100.0 },
+            }
+        );
+
+        let mv = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Move,
+                220.0,
+                170.0,
+                Some(Point2D { x: 220.0, y: 170.0 }),
+                20,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            mv,
+            StylusAction::ShapePreviewUpdated {
+                tool: SketchTool::Callout,
+                page_index: 0,
+                start_pt: Point2D { x: 100.0, y: 100.0 },
+                current_pt: Point2D { x: 220.0, y: 170.0 },
+            }
+        );
+
+        let up = router.handle_pointer(
+            sample_event(
+                PointerKind::Mouse,
+                PointerPhase::Up,
+                220.0,
+                170.0,
+                Some(Point2D { x: 220.0, y: 170.0 }),
+                30,
+            ),
+            &mut doc,
+            8.0,
+        );
+        assert_eq!(
+            up,
+            StylusAction::ShapeCommitted {
+                tool: SketchTool::Callout,
+                page_index: 0,
+                start_pt: Point2D { x: 100.0, y: 100.0 },
+                end_pt: Point2D { x: 220.0, y: 170.0 },
+            }
+        );
     }
 }
 

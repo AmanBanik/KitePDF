@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use kite_core_types::{PageIndex, PageRectPt, Point2D, Rgba8};
+use kite_core_types::{PageIndex, PageRectPt, Point2D, Rgba8, TextCharBox};
 use kite_sketch::{
     build_render_plan, geometry::apply_stroke_pattern, pdf_export, ArrowHeadStyle, ElementId,
     InkSample, SketchDocument, SketchElement, SketchFontFamily, SketchKind, SketchStyle,
@@ -491,6 +491,235 @@ fn append_live_preview_for_page(
     }
 }
 
+/// Returns the topmost editable text annotation (`FreeText` or `Callout`) on `page_index`
+/// whose bounds intersect `pt` within `tolerance_pt`, for double-click inline editing.
+#[must_use]
+pub fn hit_test_editable_text(
+    doc: &SketchDocument,
+    page_index: PageIndex,
+    pt: Point2D,
+    tolerance_pt: f32,
+) -> Option<(ElementId, PageRectPt, String)> {
+    if !pt.x.is_finite() || !pt.y.is_finite() {
+        return None;
+    }
+    let tol = if tolerance_pt.is_finite() {
+        tolerance_pt.max(0.0)
+    } else {
+        0.0
+    };
+    for element in doc.elements.iter().rev() {
+        if element.page_index != page_index {
+            continue;
+        }
+        let (bounds, text) = match &element.kind {
+            SketchKind::FreeText { bounds, text, .. }
+            | SketchKind::Callout { bounds, text, .. } => (*bounds, text),
+            _ => continue,
+        };
+        if !bounds.left.is_finite()
+            || !bounds.top.is_finite()
+            || !bounds.right.is_finite()
+            || !bounds.bottom.is_finite()
+        {
+            continue;
+        }
+        let norm = normalize_page_rect(bounds);
+        if pt.x >= norm.left - tol
+            && pt.x <= norm.right + tol
+            && pt.y >= norm.top - tol
+            && pt.y <= norm.bottom + tol
+        {
+            return Some((element.id, norm, text.clone()));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct DragTextLineBand {
+    top: f32,
+    bottom: f32,
+    chars: Vec<TextCharBox>,
+}
+
+fn normalize_page_rect(rect: PageRectPt) -> PageRectPt {
+    PageRectPt {
+        left: rect.left.min(rect.right),
+        top: rect.top.min(rect.bottom),
+        right: rect.left.max(rect.right),
+        bottom: rect.top.max(rect.bottom),
+    }
+}
+
+fn group_chars_into_line_bands(chars: &[TextCharBox]) -> Vec<DragTextLineBand> {
+    let mut valid: Vec<TextCharBox> = chars
+        .iter()
+        .copied()
+        .filter(|c| {
+            c.ch != '\0'
+                && (!c.ch.is_control() || c.ch == ' ' || c.ch == '\t')
+                && c.bounds_pt.left.is_finite()
+                && c.bounds_pt.top.is_finite()
+                && c.bounds_pt.right.is_finite()
+                && c.bounds_pt.bottom.is_finite()
+        })
+        .map(|c| TextCharBox {
+            ch: c.ch,
+            bounds_pt: normalize_page_rect(c.bounds_pt),
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return Vec::new();
+    }
+
+    valid.sort_by(|a, b| {
+        let cy_a = f32::midpoint(a.bounds_pt.top, a.bounds_pt.bottom);
+        let cy_b = f32::midpoint(b.bounds_pt.top, b.bounds_pt.bottom);
+        cy_a.total_cmp(&cy_b)
+            .then_with(|| a.bounds_pt.left.total_cmp(&b.bounds_pt.left))
+    });
+
+    let mut raw_bands: Vec<Vec<TextCharBox>> = Vec::new();
+    for ch in valid {
+        let ch_cy = f32::midpoint(ch.bounds_pt.top, ch.bounds_pt.bottom);
+        let ch_h = (ch.bounds_pt.bottom - ch.bounds_pt.top).abs().max(4.0);
+        let placed = if let Some(last_band) = raw_bands.last_mut() {
+            let count =
+                f32::from(u16::try_from(last_band.len().min(usize::from(u16::MAX))).unwrap_or(1));
+            let band_cy = last_band
+                .iter()
+                .map(|c| f32::midpoint(c.bounds_pt.top, c.bounds_pt.bottom))
+                .sum::<f32>()
+                / count;
+            let band_h = last_band
+                .iter()
+                .map(|c| (c.bounds_pt.bottom - c.bounds_pt.top).abs().max(4.0))
+                .sum::<f32>()
+                / count;
+            if (ch_cy - band_cy).abs() <= 0.55 * ch_h.min(band_h) {
+                last_band.push(ch);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !placed {
+            raw_bands.push(vec![ch]);
+        }
+    }
+
+    raw_bands
+        .into_iter()
+        .map(|mut band| {
+            band.sort_by(|a, b| a.bounds_pt.left.total_cmp(&b.bounds_pt.left));
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            for c in &band {
+                top = top.min(c.bounds_pt.top);
+                bottom = bottom.max(c.bounds_pt.bottom);
+            }
+            DragTextLineBand {
+                top,
+                bottom,
+                chars: band,
+            }
+        })
+        .collect()
+}
+
+/// Selects extracted PDF characters between `start_pt` and `end_pt` in reading order across
+/// line bands, joining multi-line runs with `'\n'` and merging each line's selected character
+/// boxes into a single highlight rectangle.
+#[must_use]
+pub fn collect_text_selection_in_drag(
+    chars: &[TextCharBox],
+    start_pt: Point2D,
+    end_pt: Point2D,
+) -> (String, Vec<PageRectPt>) {
+    if chars.is_empty()
+        || !start_pt.x.is_finite()
+        || !start_pt.y.is_finite()
+        || !end_pt.x.is_finite()
+        || !end_pt.y.is_finite()
+    {
+        return (String::new(), Vec::new());
+    }
+
+    let bands = group_chars_into_line_bands(chars);
+    if bands.is_empty() {
+        return (String::new(), Vec::new());
+    }
+
+    let min_y = start_pt.y.min(end_pt.y);
+    let max_y = start_pt.y.max(end_pt.y);
+    let matching_indices: Vec<usize> = bands
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, band)| (band.bottom >= min_y && band.top <= max_y).then_some(idx))
+        .collect();
+
+    let Some(&first_idx) = matching_indices.first() else {
+        return (String::new(), Vec::new());
+    };
+    let last_idx = matching_indices[matching_indices.len() - 1];
+
+    let (top_x, bottom_x) = if start_pt.y <= end_pt.y {
+        (start_pt.x, end_pt.x)
+    } else {
+        (end_pt.x, start_pt.x)
+    };
+    let single_x_min = start_pt.x.min(end_pt.x);
+    let single_x_max = start_pt.x.max(end_pt.x);
+
+    let mut selected_text = String::new();
+    let mut highlight_rects = Vec::new();
+
+    for (idx, band) in bands.iter().enumerate().take(last_idx + 1).skip(first_idx) {
+        let mut line_text = String::new();
+        let mut line_rect: Option<PageRectPt> = None;
+
+        for ch_box in &band.chars {
+            let cx = f32::midpoint(ch_box.bounds_pt.left, ch_box.bounds_pt.right);
+            let in_range = if first_idx == last_idx {
+                cx >= single_x_min && cx <= single_x_max
+            } else if idx == first_idx {
+                cx >= top_x
+            } else if idx == last_idx {
+                cx <= bottom_x
+            } else {
+                true
+            };
+            if !in_range {
+                continue;
+            }
+            line_text.push(ch_box.ch);
+            line_rect = Some(match line_rect {
+                None => ch_box.bounds_pt,
+                Some(acc) => PageRectPt {
+                    left: acc.left.min(ch_box.bounds_pt.left),
+                    top: acc.top.min(ch_box.bounds_pt.top),
+                    right: acc.right.max(ch_box.bounds_pt.right),
+                    bottom: acc.bottom.max(ch_box.bounds_pt.bottom),
+                },
+            });
+        }
+
+        if let Some(rect) = line_rect {
+            if !selected_text.is_empty() {
+                selected_text.push('\n');
+            }
+            selected_text.push_str(&line_text);
+            highlight_rects.push(rect);
+        }
+    }
+
+    (selected_text, highlight_rects)
+}
+
 /// Constructs a [`SketchElement`] from a shape drag `(start_pt, end_pt)` and [`SketchTool`].
 pub fn build_shape_element(
     id: ElementId,
@@ -519,6 +748,16 @@ pub fn build_shape_element(
         },
         SketchTool::Diamond => SketchKind::Diamond { bounds },
         SketchTool::Ellipse => SketchKind::Ellipse { bounds },
+        SketchTool::Callout => SketchKind::Callout {
+            bounds,
+            tail: Some(Point2D {
+                x: (bounds.left - 18.0).max(4.0),
+                y: bounds.bottom + 14.0,
+            }),
+            text: String::from("Callout"),
+            font: SketchFontFamily::HandLettered,
+            font_size_pt: 14.0,
+        },
         _ => return None,
     };
 
@@ -868,18 +1107,10 @@ pub fn save_tab_annotations_to_path(
     output_path: &Path,
     annotations: &SketchDocument,
 ) -> Result<(), UiError> {
-    if let Some(bytes) = source_bytes {
-        let saved_bytes = pdf_export::save_annotations_to_pdf_bytes(bytes, annotations)?;
-        std::fs::write(output_path, saved_bytes)?;
-        return Ok(());
-    }
-
-    if let Some(input_path) = source_pdf_path {
-        pdf_export::save_annotations_to_pdf_file(input_path, output_path, annotations)?;
-        return Ok(());
-    }
-
-    Err(UiError::NoSourcePdf)
+    let base_bytes = crate::toolkit_bridge::resolve_pdf_bytes(source_pdf_path, source_bytes)?;
+    let saved_bytes = pdf_export::save_annotations_to_pdf_bytes(&base_bytes, annotations)?;
+    crate::toolkit_bridge::atomic_write_bytes(output_path, &saved_bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1227,5 +1458,137 @@ mod tests {
             culled_overlay.texts.is_empty(),
             "horizontally off-screen page is culled from overlay"
         );
+    }
+
+    #[test]
+    fn callout_shape_element_and_editable_text_hit_test() {
+        let style = SketchStyle::default();
+        let callout = build_shape_element(
+            21,
+            0,
+            13,
+            SketchTool::Callout,
+            Point2D { x: 100.0, y: 120.0 },
+            Point2D { x: 240.0, y: 180.0 },
+            &style,
+        )
+        .expect("callout builds");
+        match &callout.kind {
+            SketchKind::Callout {
+                bounds,
+                tail,
+                text,
+                font,
+                font_size_pt,
+            } => {
+                assert!((bounds.left - 100.0).abs() < 0.01);
+                assert!((bounds.bottom - 180.0).abs() < 0.01);
+                let tail_pt = tail.expect("callout tail present");
+                assert!((tail_pt.x - 82.0).abs() < 0.01);
+                assert!((tail_pt.y - 194.0).abs() < 0.01);
+                assert_eq!(text, "Callout");
+                assert_eq!(*font, SketchFontFamily::HandLettered);
+                assert!((*font_size_pt - 14.0).abs() < 0.01);
+            }
+            other => panic!("expected callout, got {other:?}"),
+        }
+
+        let mut doc = SketchDocument::new();
+        doc.add_element(SketchElement {
+            id: 1,
+            page_index: 0,
+            seed: 1,
+            kind: SketchKind::FreeText {
+                bounds: PageRectPt {
+                    left: 90.0,
+                    top: 110.0,
+                    right: 220.0,
+                    bottom: 160.0,
+                },
+                text: String::from("Lower Note"),
+                font: SketchFontFamily::Roboto,
+                font_size_pt: 12.0,
+            },
+            style,
+        });
+        doc.add_element(callout);
+
+        // Overlapping area returns topmost element (callout id=21)
+        let hit_top = hit_test_editable_text(&doc, 0, Point2D { x: 150.0, y: 140.0 }, 2.0)
+            .expect("hits topmost editable text");
+        assert_eq!(hit_top.0, 21);
+        assert_eq!(hit_top.2, "Callout");
+
+        // Non-overlapping area of FreeText returns id=1
+        let hit_lower = hit_test_editable_text(&doc, 0, Point2D { x: 95.0, y: 115.0 }, 0.0)
+            .expect("hits lower FreeText");
+        assert_eq!(hit_lower.0, 1);
+        assert_eq!(hit_lower.2, "Lower Note");
+
+        // Wrong page or miss returns None
+        assert!(hit_test_editable_text(&doc, 1, Point2D { x: 150.0, y: 140.0 }, 4.0).is_none());
+        assert!(hit_test_editable_text(&doc, 0, Point2D { x: 400.0, y: 400.0 }, 4.0).is_none());
+    }
+
+    #[test]
+    fn collect_text_selection_handles_single_and_multiline_with_merged_rects() {
+        let mut chars = Vec::new();
+        for (idx, ch) in "Hello world".chars().enumerate() {
+            let x = 50.0 + f32::from(u16::try_from(idx).unwrap_or(0)) * 10.0;
+            chars.push(TextCharBox {
+                ch,
+                bounds_pt: PageRectPt {
+                    left: x,
+                    top: 100.0,
+                    right: x + 9.0,
+                    bottom: 114.0,
+                },
+            });
+        }
+        for (idx, ch) in "Second line".chars().enumerate() {
+            let x = 50.0 + f32::from(u16::try_from(idx).unwrap_or(0)) * 10.0;
+            chars.push(TextCharBox {
+                ch,
+                bounds_pt: PageRectPt {
+                    left: x,
+                    top: 124.0,
+                    right: x + 9.0,
+                    bottom: 138.0,
+                },
+            });
+        }
+
+        // Single-line partial drag ("llo w")
+        let (single_txt, single_rects) = collect_text_selection_in_drag(
+            &chars,
+            Point2D { x: 72.0, y: 107.0 },
+            Point2D { x: 118.0, y: 107.0 },
+        );
+        assert_eq!(single_txt, "llo w");
+        assert_eq!(single_rects.len(), 1);
+        assert!((single_rects[0].left - 70.0).abs() < 0.01);
+        assert!((single_rects[0].right - 119.0).abs() < 0.01);
+
+        // Multi-line forward drag ("world\nSecond")
+        let (multi_txt, multi_rects) = collect_text_selection_in_drag(
+            &chars,
+            Point2D { x: 112.0, y: 106.0 },
+            Point2D { x: 108.0, y: 130.0 },
+        );
+        assert_eq!(multi_txt, "world\nSecond");
+        assert_eq!(multi_rects.len(), 2);
+        assert!((multi_rects[0].left - 110.0).abs() < 0.01);
+        assert!((multi_rects[0].right - 159.0).abs() < 0.01);
+        assert!((multi_rects[1].left - 50.0).abs() < 0.01);
+        assert!((multi_rects[1].right - 109.0).abs() < 0.01);
+
+        // Reverse drag yields identical reading-order selection
+        let (rev_txt, rev_rects) = collect_text_selection_in_drag(
+            &chars,
+            Point2D { x: 108.0, y: 130.0 },
+            Point2D { x: 112.0, y: 106.0 },
+        );
+        assert_eq!(rev_txt, multi_txt);
+        assert_eq!(rev_rects, multi_rects);
     }
 }

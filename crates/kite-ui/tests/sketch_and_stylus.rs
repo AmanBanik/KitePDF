@@ -10,7 +10,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kite_core_types::{PageMetrics, PageRectPt, Point2D, ReadingMode, Rgba8};
+use kite_core_types::{PageMetrics, PageRectPt, Point2D, ReadingMode, Rgba8, TextCharBox};
 use kite_sketch::{
     build_render_plan, pdf_export::import_annotations_from_pdf_bytes, FillStyle, InkSample,
     SketchDocument, SketchElement, SketchFontFamily, SketchKind, SketchStyle, StrokePattern,
@@ -18,11 +18,12 @@ use kite_sketch::{
 use kite_ui::compositor::compute_page_layouts;
 use kite_ui::sketch_bridge::{
     build_pane_sketch_overlays, build_selection_box_overlay, build_shape_element,
-    save_tab_annotations_to_path, LiveSketchPreview, UndoRedoStack,
+    collect_text_selection_in_drag, hit_test_editable_text, save_tab_annotations_to_path,
+    LiveSketchPreview, UndoRedoStack,
 };
 use kite_ui::stylus::{
     select_radial_slice, PointerKind, PointerPhase, PointerSample, SketchTool, StylusAction,
-    StylusRouter,
+    StylusRouter, RADIAL_SLICES,
 };
 use lopdf::content::{Content, Operation};
 use lopdf::dictionary;
@@ -451,4 +452,77 @@ fn text_wrap_parity_matches_layout_plan() {
         .join("\n");
     assert_eq!(overlay.texts.len(), 1);
     assert_eq!(overlay.texts[0].text, expected_text);
+}
+
+#[test]
+fn radial_ten_slices_callout_edit_hit_test_and_text_drag_selection() {
+    assert_eq!(RADIAL_SLICES.len(), 10);
+    assert_eq!(select_radial_slice(0.0, 48.0), Some(SketchTool::Callout));
+    // 198 deg -> (-45.6, -14.8)
+    let sel_rad = 198.0_f32.to_radians();
+    assert_eq!(
+        select_radial_slice(48.0 * sel_rad.cos(), 48.0 * sel_rad.sin()),
+        Some(SketchTool::Select)
+    );
+
+    let style = sample_sketch_style();
+    let mut doc = SketchDocument::new();
+    let callout = build_shape_element(
+        99,
+        0,
+        42,
+        SketchTool::Callout,
+        Point2D { x: 120.0, y: 140.0 },
+        Point2D { x: 260.0, y: 200.0 },
+        &style,
+    )
+    .expect("callout builds");
+    doc.add_element(callout);
+
+    let hit = hit_test_editable_text(&doc, 0, Point2D { x: 180.0, y: 170.0 }, 4.0)
+        .expect("callout hits editable text helper");
+    assert_eq!(hit.0, 99);
+    assert_eq!(hit.2, "Callout");
+
+    let pages = [PageMetrics {
+        page_index: 0,
+        width_pt: 595.0,
+        height_pt: 842.0,
+        rotation_deg: 0,
+    }];
+    let (layouts, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 100, 0, 900.0);
+    let (overlay, _) = build_pane_sketch_overlays(&doc, &layouts, 0.0, 720.0, 0, None);
+    assert!(
+        !overlay.paths.is_empty(),
+        "callout emits outline/tail paths"
+    );
+    assert_eq!(overlay.texts.len(), 1, "callout emits text label");
+    assert_eq!(overlay.texts[0].text, "Callout");
+
+    let chars = ["AB", "CD"]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(row, line)| {
+            let top = 80.0 + f32::from(u16::try_from(row).unwrap_or(0)) * 22.0;
+            line.chars().enumerate().map(move |(col, ch)| {
+                let left = 40.0 + f32::from(u16::try_from(col).unwrap_or(0)) * 12.0;
+                TextCharBox {
+                    ch,
+                    bounds_pt: PageRectPt {
+                        left,
+                        top,
+                        right: left + 10.0,
+                        bottom: top + 14.0,
+                    },
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let (txt, rects) = collect_text_selection_in_drag(
+        &chars,
+        Point2D { x: 52.0, y: 86.0 },
+        Point2D { x: 46.0, y: 108.0 },
+    );
+    assert_eq!(txt, "B\nC");
+    assert_eq!(rects.len(), 2);
 }

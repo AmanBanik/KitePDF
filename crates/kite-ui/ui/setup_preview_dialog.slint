@@ -130,6 +130,16 @@ export component SetupPreviewDialog inherits Rectangle {
     callback register-default-viewer();
     callback dismiss();
 
+    public function focus-dialog() {
+        key-scope.focus();
+    }
+
+    changed open => {
+        if (root.open) {
+            key-scope.focus();
+        }
+    }
+
     visible: root.open;
     width: 100%;
     height: 100%;
@@ -155,6 +165,21 @@ export component SetupPreviewDialog inherits Rectangle {
     TouchArea {
         clicked => { root.dismiss(); }
     }
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            if (ev.text == Key.Tab) {
+                return accept;
+            }
+            reject
+        }
 
     HorizontalLayout {
         alignment: center;
@@ -536,5 +561,6 @@ export component SetupPreviewDialog inherits Rectangle {
                 }
             }
         }
+    }
     }
 }

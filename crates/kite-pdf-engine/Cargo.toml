@@ -18,6 +18,7 @@ kite-tile-cache.workspace = true
 pdfium-render.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 flate2.workspace = true

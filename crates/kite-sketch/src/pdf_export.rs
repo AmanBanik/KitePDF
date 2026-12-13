@@ -13,7 +13,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kite_core_types::{PageIndex, PageRectPt, Point2D, Rgba8};
 use lopdf::dictionary;
@@ -37,18 +40,42 @@ const DEFAULT_PAGE_HEIGHT_PT: f32 = 792.0;
 const BBOX_PADDING_PT: f32 = 2.0;
 const MIN_BBOX_SPAN_PT: f32 = 1.0;
 
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Clone, Copy)]
 struct PdfPageBox {
     media_left: f32,
     media_bottom: f32,
+    width_pt: f32,
     height_pt: f32,
+    rotate_deg: u16,
+}
+
+impl Default for PdfPageBox {
+    fn default() -> Self {
+        Self {
+            media_left: 0.0,
+            media_bottom: 0.0,
+            width_pt: DEFAULT_PAGE_WIDTH_PT,
+            height_pt: DEFAULT_PAGE_HEIGHT_PT,
+            rotate_deg: 0,
+        }
+    }
 }
 
 impl PdfPageBox {
     fn to_pdf_point(self, pt: Point2D) -> (f32, f32) {
         let x = finite_or_zero(pt.x);
         let y = finite_or_zero(pt.y);
-        (self.media_left + x, self.media_bottom + self.height_pt - y)
+        match self.rotate_deg {
+            90 => (self.media_left + y, self.media_bottom + x),
+            180 => (self.media_left + self.width_pt - x, self.media_bottom + y),
+            270 => (
+                self.media_left + self.width_pt - y,
+                self.media_bottom + self.height_pt - x,
+            ),
+            _ => (self.media_left + x, self.media_bottom + self.height_pt - y),
+        }
     }
 
     fn to_pdf_rect(self, rect: PageRectPt) -> [f32; 4] {
@@ -57,10 +84,16 @@ impl PdfPageBox {
         let top = finite_or_zero(rect.top).min(finite_or_zero(rect.bottom));
         let bottom = finite_or_zero(rect.top).max(finite_or_zero(rect.bottom));
 
-        let mut llx = self.media_left + left;
-        let mut urx = self.media_left + right;
-        let mut lly = self.media_bottom + self.height_pt - bottom;
-        let mut ury = self.media_bottom + self.height_pt - top;
+        let (x0, y0) = self.to_pdf_point(Point2D { x: left, y: top });
+        let (x1, y1) = self.to_pdf_point(Point2D {
+            x: right,
+            y: bottom,
+        });
+
+        let mut llx = x0.min(x1);
+        let mut urx = x0.max(x1);
+        let mut lly = y0.min(y1);
+        let mut ury = y0.max(y1);
 
         if (urx - llx) < MIN_BBOX_SPAN_PT {
             let mid_x = f32::midpoint(llx, urx);
@@ -180,11 +213,7 @@ pub fn save_annotations_to_pdf_document(
     let shared_fonts = collect_shared_fonts_for_document(pdf_doc, doc_annotations)?;
 
     for (page_id, elements) in elements_by_page {
-        let page_box = page_boxes.get(&page_id).copied().unwrap_or(PdfPageBox {
-            media_left: 0.0,
-            media_bottom: 0.0,
-            height_pt: DEFAULT_PAGE_HEIGHT_PT,
-        });
+        let page_box = page_boxes.get(&page_id).copied().unwrap_or_default();
 
         let mut new_annot_refs = Vec::with_capacity(elements.len());
         for element in elements {
@@ -253,7 +282,51 @@ pub fn save_annotations_to_pdf_file(
 ) -> Result<(), SketchError> {
     let input_bytes = std::fs::read(input_path)?;
     let output_bytes = save_annotations_to_pdf_bytes(&input_bytes, doc_annotations)?;
-    std::fs::write(output_path, &output_bytes)?;
+    write_bytes_atomically(output_path, &output_bytes)?;
+    Ok(())
+}
+
+fn create_exclusive_temp_file(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".kitepdf-sketch.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file",
+    ))
+}
+
+fn write_bytes_atomically(output_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent_dir = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp_path, mut file) = create_exclusive_temp_file(parent_dir)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, output_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -732,7 +805,13 @@ fn emit_text_ops(
             x: glyph.x_pt,
             y: glyph.y_pt,
         });
-        let _ = writeln!(ops, "1 0 0 1 {px:.3} {py:.3} Tm <{remapped_gid:04X}> Tj");
+        let tm_rot = match page_box.rotate_deg {
+            90 => "0 1 -1 0",
+            180 => "-1 0 0 -1",
+            270 => "0 -1 1 0",
+            _ => "1 0 0 1",
+        };
+        let _ = writeln!(ops, "{tm_rot} {px:.3} {py:.3} Tm <{remapped_gid:04X}> Tj");
     }
 
     ops.push_str("ET\nQ\n");
@@ -1002,6 +1081,7 @@ fn compute_pdf_bbox(plan: &ElementRenderPlan, page_box: PdfPageBox) -> [f32; 4] 
 fn resolve_page_box(pdf_doc: &Document, page_id: ObjectId) -> Result<PdfPageBox, SketchError> {
     let media_box = find_inherited_rect(pdf_doc, page_id, b"MediaBox")?;
     let crop_box = find_inherited_rect(pdf_doc, page_id, b"CropBox")?;
+    let rotate_deg = find_inherited_rotate(pdf_doc, page_id)?;
 
     let effective = match (media_box, crop_box) {
         (Some(media), Some(crop)) => intersect_rects(media, crop).unwrap_or(crop),
@@ -1010,13 +1090,71 @@ fn resolve_page_box(pdf_doc: &Document, page_id: ObjectId) -> Result<PdfPageBox,
         (None, None) => [0.0, 0.0, DEFAULT_PAGE_WIDTH_PT, DEFAULT_PAGE_HEIGHT_PT],
     };
 
+    let width_pt = (effective[2] - effective[0]).max(MIN_BBOX_SPAN_PT);
     let height_pt = (effective[3] - effective[1]).max(MIN_BBOX_SPAN_PT);
 
     Ok(PdfPageBox {
         media_left: effective[0],
         media_bottom: effective[1],
+        width_pt,
         height_pt,
+        rotate_deg,
     })
+}
+
+fn find_inherited_rotate(pdf_doc: &Document, start_page_id: ObjectId) -> Result<u16, SketchError> {
+    let mut current_id = Some(start_page_id);
+    let mut seen = HashSet::new();
+
+    while let Some(node_id) = current_id {
+        if !seen.insert(node_id) {
+            return Err(SketchError::PdfParse(String::from(
+                "cycle detected in PDF page tree /Parent references",
+            )));
+        }
+        let dict = pdf_doc
+            .get_dictionary(node_id)
+            .map_err(|err| SketchError::PdfParse(err.to_string()))?;
+
+        if let Ok(obj) = dict.get_deref(b"Rotate", pdf_doc) {
+            return match *obj {
+                Object::Integer(deg) => Ok(normalize_rotate_i64(deg)),
+                Object::Real(deg) => Ok(normalize_rotate_f64(deg)),
+                _ => Err(SketchError::PdfParse(String::from(
+                    "page /Rotate entry must be a numeric value",
+                ))),
+            };
+        }
+
+        current_id = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+
+    Ok(0)
+}
+
+fn normalize_rotate_i64(deg: i64) -> u16 {
+    match deg.rem_euclid(360) {
+        45..=134 => 90,
+        135..=224 => 180,
+        225..=314 => 270,
+        _ => 0,
+    }
+}
+
+fn normalize_rotate_f64(deg: f64) -> u16 {
+    if !deg.is_finite() {
+        return 0;
+    }
+    let rem = deg.rem_euclid(360.0);
+    if !(45.0..315.0).contains(&rem) {
+        0
+    } else if rem < 135.0 {
+        90
+    } else if rem < 225.0 {
+        180
+    } else {
+        270
+    }
 }
 
 fn find_inherited_rect(
@@ -2025,6 +2163,7 @@ mod tests {
                             tile_x: 0,
                             tile_y: 0,
                             zoom_pct: 100,
+                            preset: kite_core_types::RenderPreset::TypedAcademic,
                         },
                         priority: kite_core_types::TilePriority::Visible,
                         preset: kite_core_types::RenderPreset::TypedAcademic,
@@ -2543,5 +2682,517 @@ mod tests {
             ),
             "invalid PDF bytes must return SketchError::PdfParse"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "uses filesystem I/O unsupported under Miri")]
+    fn save_annotations_to_pdf_file_writes_atomically_and_preserves_target_on_error() {
+        let base_pdf =
+            create_blank_pdf_bytes(&[[0.0, 0.0, 595.0, 842.0], [0.0, 0.0, 595.0, 842.0]], None);
+        let sketch = all_sample_elements();
+
+        let dir = std::env::temp_dir().join(format!("kite_sketch_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let input_path = dir.join("input.pdf");
+        let output_path = dir.join("output.pdf");
+        let bad_input_path = dir.join("bad.pdf");
+
+        fs::write(&input_path, &base_pdf).expect("write input");
+        fs::write(&output_path, b"prior-content").expect("write existing target");
+        fs::write(&bad_input_path, b"not-a-pdf").expect("write invalid pdf");
+
+        assert!(matches!(
+            save_annotations_to_pdf_file(&bad_input_path, &output_path, &sketch),
+            Err(SketchError::PdfParse(_))
+        ));
+        assert_eq!(
+            fs::read(&output_path).expect("read untouched target"),
+            b"prior-content"
+        );
+
+        save_annotations_to_pdf_file(&input_path, &output_path, &sketch)
+            .expect("atomic save succeeds");
+
+        let saved_bytes = fs::read(&output_path).expect("read saved output");
+        assert_eq!(
+            import_annotations_from_pdf_bytes(&saved_bytes).ok(),
+            Some(sketch)
+        );
+
+        let dir_entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(dir_entries.len(), 3, "no temporary files may remain");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_rotated_test_pdf(
+        media_box: [f32; 4],
+        root_rotate: Option<Object>,
+        page_rotates: &[Option<Object>],
+    ) -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let root_pages_id = doc.new_object_id();
+        let nested_pages_id = doc.new_object_id();
+        let mut root_kids = Vec::new();
+        let mut nested_kids = Vec::new();
+
+        for (idx, rot) in page_rotates.iter().enumerate() {
+            let parent_id = if idx == 0 {
+                nested_pages_id
+            } else {
+                root_pages_id
+            };
+            let content_id = doc.add_object(Stream::new(Dictionary::new(), Vec::new()));
+            let mut page = dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(parent_id),
+                "MediaBox" => Object::Array(media_box.into_iter().map(Object::from).collect()),
+                "Contents" => Object::Reference(content_id),
+                "Resources" => Dictionary::new(),
+            };
+            if let Some(rot_obj) = rot {
+                page.set("Rotate", rot_obj.clone());
+            }
+            let page_id = doc.add_object(page);
+            if idx == 0 {
+                nested_kids.push(Object::Reference(page_id));
+            } else {
+                root_kids.push(Object::Reference(page_id));
+            }
+        }
+
+        let nested_dict = dictionary! {
+            "Type" => "Pages",
+            "Parent" => Object::Reference(root_pages_id),
+            "Count" => Object::Integer(i64::try_from(nested_kids.len()).unwrap_or(0)),
+            "Kids" => Object::Array(nested_kids),
+        };
+        doc.objects
+            .insert(nested_pages_id, Object::Dictionary(nested_dict));
+
+        let mut all_root_kids = vec![Object::Reference(nested_pages_id)];
+        all_root_kids.extend(root_kids);
+        let mut root_dict = dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(i64::try_from(page_rotates.len()).unwrap_or(0)),
+            "Kids" => Object::Array(all_root_kids),
+        };
+        if let Some(rot_obj) = root_rotate {
+            root_dict.set("Rotate", rot_obj);
+        }
+        doc.objects
+            .insert(root_pages_id, Object::Dictionary(root_dict));
+
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(root_pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mut bytes = Vec::new();
+        assert!(
+            doc.save_to(&mut bytes).is_ok(),
+            "rotated test PDF should serialize"
+        );
+        bytes
+    }
+
+    #[test]
+    fn find_inherited_rotate_handles_direct_wrapped_inherited_and_cycles() {
+        let bytes = build_rotated_test_pdf(
+            [0.0, 0.0, 400.0, 500.0],
+            Some(Object::Integer(180)),
+            &[
+                None,
+                Some(Object::Integer(90)),
+                Some(Object::Integer(-90)),
+                Some(Object::Integer(450)),
+                Some(Object::Real(-180.0)),
+                Some(Object::Integer(0)),
+            ],
+        );
+        let pdf_doc = match Document::load_mem(&bytes) {
+            Ok(doc) => doc,
+            Err(err) => panic!("rotated PDF must load: {err}"),
+        };
+        let pages = pdf_doc.get_pages();
+        let expected = [180_u16, 90, 270, 90, 180, 0];
+        for (idx, &exp_deg) in expected.iter().enumerate() {
+            let page_num = u32::try_from(idx + 1).unwrap_or(1);
+            let page_id = pages[&page_num];
+            let resolved = resolve_page_box(&pdf_doc, page_id);
+            assert!(
+                resolved.is_ok(),
+                "resolve_page_box should succeed for page {idx}: {:?}",
+                resolved.err()
+            );
+            if let Ok(page_box) = resolved {
+                assert_eq!(
+                    page_box.rotate_deg, exp_deg,
+                    "unexpected /Rotate on page {idx}"
+                );
+                assert!((page_box.width_pt - 400.0).abs() < 0.01);
+                assert!((page_box.height_pt - 500.0).abs() < 0.01);
+            }
+        }
+
+        // Verify /Parent cycle detection terminates with PdfParse error.
+        let mut cyclic_doc = Document::with_version("1.5");
+        let a_id = cyclic_doc.new_object_id();
+        let b_id = cyclic_doc.new_object_id();
+        cyclic_doc.objects.insert(
+            a_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(b_id),
+            }),
+        );
+        cyclic_doc.objects.insert(
+            b_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Parent" => Object::Reference(a_id),
+            }),
+        );
+        assert!(
+            matches!(
+                find_inherited_rotate(&cyclic_doc, a_id),
+                Err(SketchError::PdfParse(_))
+            ),
+            "cyclic /Parent chain must return SketchError::PdfParse"
+        );
+    }
+
+    fn verify_rotated_page_annots_and_tm(
+        pdf_doc: &Document,
+        page_id: ObjectId,
+        page_idx: usize,
+        expected_line: [f32; 4],
+        expected_tm: &str,
+    ) {
+        let annots = pdf_doc.get_page_annotations(page_id).unwrap_or_default();
+        assert_eq!(annots.len(), 2, "expected 2 annots on page {page_idx}");
+
+        let line_arr = annots[0]
+            .get(b"L")
+            .and_then(Object::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| o.as_float().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert_eq!(line_arr.len(), 4, "/L must have 4 coordinates");
+        for (got, exp) in line_arr.iter().zip(expected_line.iter()) {
+            assert!(
+                (got - exp).abs() < 0.01,
+                "page {page_idx} /L mismatch: got {line_arr:?}, expected {expected_line:?}"
+            );
+        }
+
+        let ap_id = annots[1]
+            .get_deref(b"AP", pdf_doc)
+            .and_then(Object::as_dict)
+            .and_then(|ap| ap.get(b"N"))
+            .and_then(Object::as_reference);
+        assert!(ap_id.is_ok(), "FreeText must have /AP /N");
+        if let Ok(stream_id) = ap_id {
+            if let Ok(stream) = pdf_doc.get_object(stream_id).and_then(Object::as_stream) {
+                let plain = stream.get_plain_content().unwrap_or_default();
+                let ops = String::from_utf8_lossy(&plain);
+                assert!(
+                    ops.contains(expected_tm),
+                    "page {page_idx} FreeText Tm must contain {expected_tm:?}: {ops}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_pages_transform_coordinates_and_text_matrix() {
+        let base_pdf = build_rotated_test_pdf(
+            [10.0, 20.0, 410.0, 520.0],
+            Some(Object::Integer(90)),
+            &[
+                None,
+                Some(Object::Integer(180)),
+                Some(Object::Integer(-90)),
+                Some(Object::Integer(0)),
+            ],
+        );
+
+        let mut sketch = SketchDocument::new();
+        for page_index in 0_u32..4 {
+            let id_base = u64::from(page_index) * 10;
+            sketch.add_element(SketchElement {
+                id: id_base + 1,
+                page_index,
+                seed: id_base + 101,
+                kind: SketchKind::Line {
+                    start: Point2D { x: 30.0, y: 40.0 },
+                    end: Point2D { x: 130.0, y: 90.0 },
+                    arrow: ArrowHeadStyle::None,
+                },
+                style: SketchStyle::default(),
+            });
+            sketch.add_element(SketchElement {
+                id: id_base + 2,
+                page_index,
+                seed: id_base + 102,
+                kind: SketchKind::FreeText {
+                    bounds: PageRectPt {
+                        left: 200.0,
+                        top: 300.0,
+                        right: 340.0,
+                        bottom: 380.0,
+                    },
+                    text: String::from("Rot"),
+                    font: SketchFontFamily::Roboto,
+                    font_size_pt: 16.0,
+                },
+                style: SketchStyle::default(),
+            });
+        }
+
+        let saved_res = save_annotations_to_pdf_bytes(&base_pdf, &sketch);
+        assert!(
+            saved_res.is_ok(),
+            "saving on rotated pages must succeed: {:?}",
+            saved_res.as_ref().err()
+        );
+        let Ok(saved_bytes) = saved_res else {
+            return;
+        };
+
+        let reimported = import_annotations_from_pdf_bytes(&saved_bytes);
+        assert_eq!(
+            reimported.ok(),
+            Some(sketch),
+            "rotated-page export must roundtrip losslessly"
+        );
+
+        let pdf_doc = match Document::load_mem(&saved_bytes) {
+            Ok(doc) => doc,
+            Err(err) => panic!("saved rotated PDF must reload: {err}"),
+        };
+        let pages = pdf_doc.get_pages();
+
+        let expected_lines: [[f32; 4]; 4] = [
+            [50.0, 50.0, 100.0, 150.0],   // 90°: (10+y, 20+x)
+            [380.0, 60.0, 280.0, 110.0],  // 180°: (10+400-x, 20+y)
+            [370.0, 490.0, 320.0, 390.0], // 270°: (10+400-y, 20+500-x)
+            [40.0, 480.0, 140.0, 430.0],  // 0°: (10+x, 20+500-y)
+        ];
+        let expected_tm = ["0 1 -1 0 ", "-1 0 0 -1 ", "0 -1 1 0 ", "1 0 0 1 "];
+
+        for page_idx in 0..4 {
+            let page_num = u32::try_from(page_idx + 1).unwrap_or(1);
+            verify_rotated_page_annots_and_tm(
+                &pdf_doc,
+                pages[&page_num],
+                page_idx,
+                expected_lines[page_idx],
+                expected_tm[page_idx],
+            );
+        }
+    }
+
+    fn build_rotated_quadrant_sketch(text_rects: &[PageRectPt; 4]) -> SketchDocument {
+        let mut sketch = SketchDocument::new();
+        for (idx, &text_bounds) in text_rects.iter().enumerate() {
+            let page_index = u32::try_from(idx).unwrap_or(0);
+            let id_base = u64::from(page_index) * 10;
+            sketch.add_element(SketchElement {
+                id: id_base + 1,
+                page_index,
+                seed: id_base + 201,
+                kind: SketchKind::Rectangle {
+                    bounds: PageRectPt {
+                        left: 25.0,
+                        top: 25.0,
+                        right: 125.0,
+                        bottom: 95.0,
+                    },
+                    corner_radius_pt: 0.0,
+                },
+                style: SketchStyle {
+                    stroke: Rgba8::new(0, 60, 240, 255),
+                    fill: Some(Rgba8::new(0, 80, 240, 255)),
+                    fill_style: FillStyle::Solid,
+                    stroke_width_pt: 2.0,
+                    ..SketchStyle::default()
+                },
+            });
+            sketch.add_element(SketchElement {
+                id: id_base + 2,
+                page_index,
+                seed: id_base + 202,
+                kind: SketchKind::FreeText {
+                    bounds: text_bounds,
+                    text: String::from("HI"),
+                    font: SketchFontFamily::Roboto,
+                    font_size_pt: 28.0,
+                },
+                style: SketchStyle {
+                    stroke: Rgba8::new(230, 20, 20, 255),
+                    fill: None,
+                    fill_style: FillStyle::None,
+                    ..SketchStyle::default()
+                },
+            });
+        }
+        sketch
+    }
+
+    fn assert_rotated_tile_quadrants(
+        tile: &kite_core_types::TileBitmap,
+        idx: usize,
+        exp_rot: u16,
+        tb: PageRectPt,
+    ) {
+        let mut blue_inside = 0_usize;
+        let mut blue_outside = 0_usize;
+        let mut red_inside = 0_usize;
+        let mut red_outside = 0_usize;
+
+        let w_usize = usize::try_from(tile.width()).unwrap_or(1);
+        for (px_idx, px) in tile.rgba().as_chunks::<4>().0.iter().enumerate() {
+            let xf = f32::from(u16::try_from(px_idx % w_usize).unwrap_or(0));
+            let yf = f32::from(u16::try_from(px_idx / w_usize).unwrap_or(0));
+            if px[2] > 170 && px[0] < 90 {
+                if (15.0..=135.0).contains(&xf) && (15.0..=105.0).contains(&yf) {
+                    blue_inside += 1;
+                } else {
+                    blue_outside += 1;
+                }
+            }
+            if px[0] > 170 && px[2] < 90 {
+                if xf >= tb.left - 8.0
+                    && xf <= tb.right + 8.0
+                    && yf >= tb.top - 8.0
+                    && yf <= tb.bottom + 8.0
+                {
+                    red_inside += 1;
+                } else {
+                    red_outside += 1;
+                }
+            }
+        }
+
+        assert!(
+            blue_inside > 500 && blue_outside == 0,
+            "page {idx} (rot {exp_rot}) blue shape must land in top-left box: inside={blue_inside}, outside={blue_outside}"
+        );
+        assert!(
+            red_inside > 20 && red_outside == 0,
+            "page {idx} (rot {exp_rot}) red FreeText must land inside bottom-right text bounds: inside={red_inside}, outside={red_outside}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "PDFium C FFI unsupported under Miri")]
+    fn rotated_pages_pdfium_render_places_annotations_in_expected_quadrants() {
+        let base_pdf = build_rotated_test_pdf(
+            [0.0, 0.0, 400.0, 500.0],
+            Some(Object::Integer(90)),
+            &[
+                None,                       // inherited 90° -> display 500x400
+                Some(Object::Integer(180)), // direct 180° -> display 400x500
+                Some(Object::Integer(-90)), // wrapped 270° -> display 500x400
+                Some(Object::Integer(0)),   // override 0° -> display 400x500
+            ],
+        );
+
+        let display_dims: [(u32, u32, u16); 4] = [
+            (500, 400, 90),
+            (400, 500, 180),
+            (500, 400, 270),
+            (400, 500, 0),
+        ];
+        let text_rects: [PageRectPt; 4] = [
+            PageRectPt {
+                left: 290.0,
+                top: 250.0,
+                right: 440.0,
+                bottom: 350.0,
+            },
+            PageRectPt {
+                left: 230.0,
+                top: 320.0,
+                right: 360.0,
+                bottom: 420.0,
+            },
+            PageRectPt {
+                left: 290.0,
+                top: 250.0,
+                right: 440.0,
+                bottom: 350.0,
+            },
+            PageRectPt {
+                left: 230.0,
+                top: 320.0,
+                right: 360.0,
+                bottom: 420.0,
+            },
+        ];
+        let sketch = build_rotated_quadrant_sketch(&text_rects);
+
+        let saved_bytes = match save_annotations_to_pdf_bytes(&base_pdf, &sketch) {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("save on rotated pages must succeed: {err}"),
+        };
+
+        let engine_res =
+            kite_pdf_engine::PdfEngine::new(kite_pdf_engine::PdfEngineConfig::default());
+        assert!(
+            engine_res.is_ok(),
+            "PdfEngine must initialize in verification environment: {:?}",
+            engine_res.as_ref().err()
+        );
+        let Ok(engine) = engine_res else {
+            return;
+        };
+        let open_res = engine.open_bytes(saved_bytes, None);
+        assert!(
+            open_res.is_ok(),
+            "PdfEngine must open rotated annotated PDF: {:?}",
+            open_res.as_ref().err()
+        );
+        let Ok((doc_id, _, metrics)) = open_res else {
+            return;
+        };
+
+        for (idx, &(exp_w, exp_h, exp_rot)) in display_dims.iter().enumerate() {
+            assert_eq!(metrics[idx].rotation_deg, exp_rot);
+            let page_index = u32::try_from(idx).unwrap_or(0);
+            let tile_res = engine.get_or_render_tile(kite_pdf_engine::RenderRequest {
+                key: kite_core_types::TileKey {
+                    doc_id,
+                    page_index,
+                    tile_x: 0,
+                    tile_y: 0,
+                    zoom_pct: 100,
+                    preset: kite_core_types::RenderPreset::TypedAcademic,
+                },
+                priority: kite_core_types::TilePriority::Visible,
+                preset: kite_core_types::RenderPreset::TypedAcademic,
+            });
+            assert!(
+                tile_res.is_ok(),
+                "render rotated page {idx} failed: {:?}",
+                tile_res.as_ref().err()
+            );
+            if let Ok(tile) = tile_res {
+                assert_eq!(tile.width(), exp_w);
+                assert_eq!(tile.height(), exp_h);
+                assert_rotated_tile_quadrants(&tile, idx, exp_rot, text_rects[idx]);
+            }
+        }
+        let _ = engine.close_document(doc_id);
     }
 }

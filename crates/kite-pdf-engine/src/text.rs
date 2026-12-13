@@ -4,9 +4,12 @@
 //! upwards). This module converts every bounding rectangle to [`PageRectPt`] with `(0, 0)`
 //! at the top-left corner (`y` increasing downwards) and validates all floating-point values.
 
-use kite_core_types::{EngineError, PageIndex, PageRectPt, TextCharBox, TextSearchHit};
+use kite_core_types::{
+    EngineError, PageIndex, PageRectPt, PdfLinkTarget, PdfPageLink, TextCharBox, TextSearchHit,
+};
 use pdfium_render::prelude::{
-    PdfDocument, PdfPage, PdfPageIndex, PdfRect, PdfSearchDirection, PdfSearchOptions,
+    PdfAction, PdfDocument, PdfLink, PdfPage, PdfPageIndex, PdfRect, PdfSearchDirection,
+    PdfSearchOptions,
 };
 
 const MAX_COORD_ABS_PT: f32 = 1_000_000.0;
@@ -54,6 +57,93 @@ pub(crate) fn extract_page_text_from_page(
     }
 
     Ok(boxes)
+}
+
+/// Extracts all clickable hyperlink regions and resolved targets from `page`.
+///
+/// # Errors
+/// Returns [`EngineError::MalformedDocument`] if the page height is non-finite or out of range.
+pub(crate) fn extract_page_links_from_page(
+    page: &PdfPage<'_>,
+    page_count: u32,
+) -> Result<Vec<PdfPageLink>, EngineError> {
+    let page_height_pt = page.height().value;
+    if !page_height_pt.is_finite() || page_height_pt <= 0.0 || page_height_pt > MAX_COORD_ABS_PT {
+        return Err(EngineError::MalformedDocument {
+            reason: format!("invalid page height ({page_height_pt} pt) during link extraction"),
+        });
+    }
+
+    let mut links = Vec::new();
+    for link in page.links().iter() {
+        let Ok(pdf_rect) = link.rect() else {
+            continue;
+        };
+        let Some(bounds_pt) = pdf_rect_to_top_down(pdf_rect, page_height_pt) else {
+            continue;
+        };
+        let Some(target) = resolve_link_target(&link, page_count) else {
+            continue;
+        };
+        links.push(PdfPageLink { bounds_pt, target });
+    }
+
+    Ok(links)
+}
+
+fn resolve_link_target(link: &PdfLink<'_>, page_count: u32) -> Option<PdfLinkTarget> {
+    if let Some(page_index) = link
+        .destination()
+        .and_then(|dest| dest.page_index().ok())
+        .and_then(|idx| PageIndex::try_from(idx).ok())
+        .filter(|&idx| idx < page_count)
+    {
+        return Some(PdfLinkTarget::Page(page_index));
+    }
+
+    match link.action()? {
+        PdfAction::LocalDestination(local) => {
+            let dest = local.destination().ok()?;
+            let raw_idx = dest.page_index().ok()?;
+            let page_index = PageIndex::try_from(raw_idx).ok()?;
+            if page_index < page_count {
+                Some(PdfLinkTarget::Page(page_index))
+            } else {
+                None
+            }
+        }
+        PdfAction::Uri(uri_action) => {
+            let raw_uri = uri_action.uri().ok()?;
+            sanitize_external_uri(&raw_uri).map(PdfLinkTarget::Uri)
+        }
+        PdfAction::RemoteDestination(_)
+        | PdfAction::EmbeddedDestination(_)
+        | PdfAction::Launch(_)
+        | PdfAction::Unsupported(_) => None,
+    }
+}
+
+fn sanitize_external_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+
+    let is_safe_scheme = trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"));
+
+    if is_safe_scheme {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 /// Searches all pages in `document` for `query` (case-insensitive) up to `max_hits`.
@@ -309,5 +399,30 @@ mod tests {
 
         let huge_rect = PdfRect::new_from_values(0.0, 0.0, 2_000_000.0, 10.0);
         assert!(pdf_rect_to_top_down(huge_rect, 800.0).is_none());
+    }
+
+    #[test]
+    fn sanitizes_external_uris_and_rejects_unsafe_or_control_chars() {
+        assert_eq!(
+            sanitize_external_uri("  https://example.org/docs  ").as_deref(),
+            Some("https://example.org/docs")
+        );
+        assert_eq!(
+            sanitize_external_uri("HTTP://example.com").as_deref(),
+            Some("HTTP://example.com")
+        );
+        assert_eq!(
+            sanitize_external_uri("MailTo:team@example.org").as_deref(),
+            Some("MailTo:team@example.org")
+        );
+
+        assert!(sanitize_external_uri("").is_none());
+        assert!(sanitize_external_uri("   ").is_none());
+        assert!(sanitize_external_uri("javascript:alert(1)").is_none());
+        assert!(sanitize_external_uri("file:///etc/passwd").is_none());
+        assert!(sanitize_external_uri("data:text/html,<script>").is_none());
+        assert!(sanitize_external_uri("https://example.org/\nfoo").is_none());
+        assert!(sanitize_external_uri("https://example.org/\rfoo").is_none());
+        assert!(sanitize_external_uri("https://example.org/\0foo").is_none());
     }
 }

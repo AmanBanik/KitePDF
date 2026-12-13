@@ -162,15 +162,18 @@ impl SlidingWindowTileCache {
         true
     }
 
-    /// Atomically evicts stale-zoom tiles on `(key.doc_id, key.page_index)` (any
-    /// `zoom_pct != key.zoom_pct`) and inserts the new high-resolution `bitmap`.
+    /// Atomically evicts stale-zoom tiles on `(key.doc_id, key.page_index)` matching
+    /// `key.preset` (any `zoom_pct != key.zoom_pct`) and inserts the new high-resolution `bitmap`.
     ///
+    /// Tiles belonging to other [`RenderPreset`]s are preserved so switching presets does
+    /// not discard cached tiles from the previous preset.
     /// Returns `false` without evicting fallback tiles if `bitmap.byte_len() > self.max_bytes`.
     pub fn insert_and_replace_stale_zoom(&mut self, key: TileKey, bitmap: TileBitmap) -> bool {
         if bitmap.byte_len() > self.max_bytes {
             return false;
         }
-        let _ = self.evict_stale_zoom(key.doc_id, key.page_index, key.zoom_pct);
+        let _ =
+            self.evict_stale_zoom_for_preset(key.doc_id, key.page_index, key.zoom_pct, key.preset);
         self.insert(key, bitmap)
     }
 
@@ -196,6 +199,27 @@ impl SlidingWindowTileCache {
             .collect()
     }
 
+    /// Returns resident tiles on `(doc_id, page_index)` matching `preset` rendered at a
+    /// zoom scale other than `target_zoom_pct`, in deterministic FIFO order.
+    pub fn get_stale_fallback_for_page_preset(
+        &self,
+        doc_id: DocId,
+        page_index: PageIndex,
+        target_zoom_pct: u16,
+        preset: RenderPreset,
+    ) -> Vec<(TileKey, &TileBitmap)> {
+        self.fifo_order
+            .iter()
+            .filter(|key| {
+                key.doc_id == doc_id
+                    && key.page_index == page_index
+                    && key.preset == preset
+                    && key.zoom_pct != target_zoom_pct
+            })
+            .filter_map(|key| self.entries.get(key).map(|bmp| (*key, bmp)))
+            .collect()
+    }
+
     /// Evicts all tiles on `(doc_id, page_index)` whose `zoom_pct` differs from `keep_zoom_pct`.
     ///
     /// Returns the number of evicted tiles.
@@ -209,6 +233,28 @@ impl SlidingWindowTileCache {
             |key| {
                 !(key.doc_id == doc_id
                     && key.page_index == page_index
+                    && key.zoom_pct != keep_zoom_pct)
+            },
+            EvictionAccounting::Record,
+        )
+    }
+
+    /// Evicts tiles on `(doc_id, page_index)` matching `preset` whose `zoom_pct` differs
+    /// from `keep_zoom_pct`, preserving tiles rendered with other presets.
+    ///
+    /// Returns the number of evicted tiles.
+    pub fn evict_stale_zoom_for_preset(
+        &mut self,
+        doc_id: DocId,
+        page_index: PageIndex,
+        keep_zoom_pct: u16,
+        preset: RenderPreset,
+    ) -> usize {
+        self.retain_where(
+            |key| {
+                !(key.doc_id == doc_id
+                    && key.page_index == page_index
+                    && key.preset == preset
                     && key.zoom_pct != keep_zoom_pct)
             },
             EvictionAccounting::Record,
@@ -315,12 +361,29 @@ mod tests {
     use super::*;
 
     fn make_key(doc_id: DocId, page_index: PageIndex, tile_x: u16, zoom_pct: u16) -> TileKey {
+        make_key_with_preset(
+            doc_id,
+            page_index,
+            tile_x,
+            zoom_pct,
+            RenderPreset::TypedAcademic,
+        )
+    }
+
+    fn make_key_with_preset(
+        doc_id: DocId,
+        page_index: PageIndex,
+        tile_x: u16,
+        zoom_pct: u16,
+        preset: RenderPreset,
+    ) -> TileKey {
         TileKey {
             doc_id,
             page_index,
             tile_x,
             tile_y: 0,
             zoom_pct,
+            preset,
         }
     }
 
@@ -639,6 +702,58 @@ mod tests {
             cache.current_bytes(),
             0,
             "current_bytes must be 0 when empty"
+        );
+    }
+
+    #[test]
+    fn different_presets_coexist_and_evict_stale_zoom_independently() {
+        let mut cache = SlidingWindowTileCache::new(8 * TILE_BYTES_RGBA8);
+        let typed_100 = make_key_with_preset(1, 0, 0, 100, RenderPreset::TypedAcademic);
+        let slides_100 = make_key_with_preset(1, 0, 0, 100, RenderPreset::PresentationGraphics);
+        let scan_100 = make_key_with_preset(1, 0, 0, 100, RenderPreset::ScannedNotes);
+
+        assert!(cache.insert(typed_100, make_bitmap(64, 64, 11)));
+        assert!(cache.insert(slides_100, make_bitmap(64, 64, 22)));
+        assert!(cache.insert(scan_100, make_bitmap(64, 64, 33)));
+        assert_eq!(
+            cache.len(),
+            3,
+            "distinct presets at same coords must coexist"
+        );
+        assert_eq!(cache.peek(&typed_100).map(|b| b.rgba()[0]), Some(11));
+        assert_eq!(cache.peek(&slides_100).map(|b| b.rgba()[0]), Some(22));
+        assert_eq!(cache.peek(&scan_100).map(|b| b.rgba()[0]), Some(33));
+
+        // Zooming TypedAcademic to 150% evicts only TypedAcademic@100%, keeping other presets.
+        let typed_150 = make_key_with_preset(1, 0, 0, 150, RenderPreset::TypedAcademic);
+        assert!(cache.insert_and_replace_stale_zoom(typed_150, make_bitmap(64, 64, 44)));
+        assert!(
+            cache.peek(&typed_100).is_none(),
+            "stale TypedAcademic@100% evicted"
+        );
+        assert!(
+            cache.peek(&typed_150).is_some(),
+            "new TypedAcademic@150% resident"
+        );
+        assert!(
+            cache.peek(&slides_100).is_some(),
+            "PresentationGraphics@100% preserved"
+        );
+        assert!(
+            cache.peek(&scan_100).is_some(),
+            "ScannedNotes@100% preserved"
+        );
+
+        // Preset-filtered fallback only returns stale tiles for that preset.
+        let slides_fb =
+            cache.get_stale_fallback_for_page_preset(1, 0, 150, RenderPreset::PresentationGraphics);
+        assert_eq!(slides_fb.len(), 1);
+        assert_eq!(slides_fb[0].0, slides_100);
+        assert!(
+            cache
+                .get_stale_fallback_for_page_preset(1, 0, 150, RenderPreset::TypedAcademic)
+                .is_empty(),
+            "TypedAcademic@100% was already evicted"
         );
     }
 

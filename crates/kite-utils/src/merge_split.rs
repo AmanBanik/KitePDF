@@ -8,6 +8,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use crate::UtilsError;
 
 const MAX_TREE_DEPTH: usize = 64;
+const MAX_MERGE_PDF_BYTES: usize = 256 * 1024 * 1024;
 
 /// A single source PDF and optional zero-based page selection for [`merge_pdfs`].
 #[derive(Debug, Clone)]
@@ -44,12 +45,14 @@ struct ExtractedOutline {
 /// # Errors
 /// Returns [`UtilsError::EmptyInput`] if `sources` is empty, any source buffer is empty,
 /// or zero total pages are selected; [`UtilsError::InvalidPageIndex`] if any selected
-/// page index exceeds a source's page count; [`UtilsError::PdfParse`] if any source PDF
-/// cannot be parsed; or [`UtilsError::PdfWrite`] if the merged PDF cannot be serialized.
+/// page index exceeds a source's page count; [`UtilsError::PdfParse`] if any source or
+/// aggregate input exceeds the `256 MiB` limit or cannot be parsed; or
+/// [`UtilsError::PdfWrite`] if the merged PDF cannot be serialized.
 pub fn merge_pdfs(sources: &[MergeSource]) -> Result<Vec<u8>, UtilsError> {
     if sources.is_empty() {
         return Err(UtilsError::EmptyInput("sources must not be empty"));
     }
+    validate_merge_sources_budget(sources)?;
 
     let mut target = Document::with_version("1.5");
     let pages_root_id = target
@@ -151,6 +154,7 @@ pub fn reorder_split_delete_pages(
     if ops.is_empty() {
         return Err(UtilsError::EmptyInput("ops must not be empty"));
     }
+    validate_pdf_byte_budget(pdf_bytes.len(), "input PDF")?;
 
     let src_doc =
         Document::load_mem(pdf_bytes).map_err(|err| UtilsError::PdfParse(err.to_string()))?;
@@ -174,6 +178,7 @@ pub fn split_pdf_ranges(
     if ranges.is_empty() {
         return Err(UtilsError::EmptyInput("ranges must not be empty"));
     }
+    validate_pdf_byte_budget(pdf_bytes.len(), "input PDF")?;
 
     let src_doc =
         Document::load_mem(pdf_bytes).map_err(|err| UtilsError::PdfParse(err.to_string()))?;
@@ -209,6 +214,38 @@ pub fn split_pdf_ranges(
     }
 
     Ok(outputs)
+}
+
+fn validate_merge_sources_budget(sources: &[MergeSource]) -> Result<(), UtilsError> {
+    validate_merge_byte_lengths(sources.iter().map(|s| s.pdf_bytes.len()))
+}
+
+fn validate_merge_byte_lengths(lengths: impl IntoIterator<Item = usize>) -> Result<(), UtilsError> {
+    let mut aggregate_bytes: usize = 0;
+    for len in lengths {
+        if len == 0 {
+            return Err(UtilsError::EmptyInput("source pdf_bytes must not be empty"));
+        }
+        validate_pdf_byte_budget(len, "source PDF")?;
+        aggregate_bytes = aggregate_bytes
+            .checked_add(len)
+            .filter(|&total| total <= MAX_MERGE_PDF_BYTES)
+            .ok_or_else(|| {
+                UtilsError::PdfParse(format!(
+                    "aggregate merge input exceeds {MAX_MERGE_PDF_BYTES}-byte limit"
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+fn validate_pdf_byte_budget(len: usize, label: &str) -> Result<(), UtilsError> {
+    if len > MAX_MERGE_PDF_BYTES {
+        return Err(UtilsError::PdfParse(format!(
+            "{label} size ({len} bytes) exceeds {MAX_MERGE_PDF_BYTES}-byte limit"
+        )));
+    }
+    Ok(())
 }
 
 fn build_edited_pdf(src_doc: &Document, ops: &[PageEditOp]) -> Result<Vec<u8>, UtilsError> {
@@ -1191,6 +1228,24 @@ mod tests {
                 }]
             ),
             Err(UtilsError::InvalidPageIndex { .. })
+        ));
+    }
+
+    #[test]
+    fn enforces_max_merge_pdf_bytes_per_source_and_aggregate() {
+        assert!(validate_merge_byte_lengths([MAX_MERGE_PDF_BYTES]).is_ok());
+        assert!(validate_merge_byte_lengths([128 * 1024 * 1024, 128 * 1024 * 1024]).is_ok());
+        assert!(matches!(
+            validate_merge_byte_lengths([MAX_MERGE_PDF_BYTES + 1]),
+            Err(UtilsError::PdfParse(_))
+        ));
+        assert!(matches!(
+            validate_merge_byte_lengths([128 * 1024 * 1024, 128 * 1024 * 1024 + 1]),
+            Err(UtilsError::PdfParse(_))
+        ));
+        assert!(matches!(
+            validate_merge_byte_lengths([usize::MAX, 1]),
+            Err(UtilsError::PdfParse(_))
         ));
     }
 }

@@ -1,6 +1,7 @@
 //! Pure-Rust workspace state machine: multi-tab documents, split panes,
 //! Exam-Mode Pin Snippets, zoom calculations, and JSON session persistence.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,144 @@ const MIN_PIN_OPACITY: f32 = 0.2;
 const MAX_PIN_OPACITY: f32 = 1.0;
 /// Minimum width/height in pixels for a resized Pin Snippet card.
 const MIN_PIN_EXTENT_PX: f32 = 48.0;
+/// Maximum number of Back or Forward navigation jump entries retained per tab.
+const MAX_NAV_HISTORY: usize = 64;
+
+/// Navigation jump destination recorded for Back / Forward reading history.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavJumpEntry {
+    /// Zero-based page index of the jump location.
+    pub page_index: PageIndex,
+    /// Vertical scroll offset in device-independent pixels.
+    pub scroll_y_px: f32,
+}
+
+/// Bounded Back / Forward navigation jump stacks for a single document tab.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TabNavHistory {
+    /// Previously visited locations pushed before navigating away (most recent last).
+    pub back_history: Vec<NavJumpEntry>,
+    /// Locations popped by [`Self::jump_back`] available for [`Self::jump_forward`].
+    pub forward_history: Vec<NavJumpEntry>,
+}
+
+impl TabNavHistory {
+    /// Records `from` onto the Back stack, deduplicating near-identical consecutive entries
+    /// (`same page_index` and `|scroll_y_px - prev| < 2.0`), capping at 64 entries, and
+    /// clearing the Forward stack.
+    pub fn record_nav_jump(&mut self, from: NavJumpEntry) {
+        if !from.scroll_y_px.is_finite() {
+            return;
+        }
+        let sanitized = NavJumpEntry {
+            page_index: from.page_index,
+            scroll_y_px: from.scroll_y_px.max(0.0),
+        };
+        if let Some(prev) = self.back_history.last() {
+            if prev.page_index == sanitized.page_index
+                && (sanitized.scroll_y_px - prev.scroll_y_px).abs() < 2.0
+            {
+                self.forward_history.clear();
+                return;
+            }
+        }
+        if self.back_history.len() >= MAX_NAV_HISTORY {
+            let overflow = self.back_history.len() + 1 - MAX_NAV_HISTORY;
+            self.back_history.drain(0..overflow);
+        }
+        self.back_history.push(sanitized);
+        self.forward_history.clear();
+    }
+
+    /// Pops the most recent Back entry, pushes `current` onto the Forward stack, and returns
+    /// the popped Back target if available.
+    pub fn jump_back(&mut self, current: NavJumpEntry) -> Option<NavJumpEntry> {
+        let target = self.back_history.pop()?;
+        let safe_current = NavJumpEntry {
+            page_index: current.page_index,
+            scroll_y_px: if current.scroll_y_px.is_finite() {
+                current.scroll_y_px.max(0.0)
+            } else {
+                0.0
+            },
+        };
+        if self.forward_history.len() >= MAX_NAV_HISTORY {
+            let overflow = self.forward_history.len() + 1 - MAX_NAV_HISTORY;
+            self.forward_history.drain(0..overflow);
+        }
+        self.forward_history.push(safe_current);
+        Some(target)
+    }
+
+    /// Pops the most recent Forward entry, pushes `current` onto the Back stack, and returns
+    /// the popped Forward target if available.
+    pub fn jump_forward(&mut self, current: NavJumpEntry) -> Option<NavJumpEntry> {
+        let target = self.forward_history.pop()?;
+        let safe_current = NavJumpEntry {
+            page_index: current.page_index,
+            scroll_y_px: if current.scroll_y_px.is_finite() {
+                current.scroll_y_px.max(0.0)
+            } else {
+                0.0
+            },
+        };
+        if self.back_history.len() >= MAX_NAV_HISTORY {
+            let overflow = self.back_history.len() + 1 - MAX_NAV_HISTORY;
+            self.back_history.drain(0..overflow);
+        }
+        self.back_history.push(safe_current);
+        Some(target)
+    }
+
+    /// Returns `true` when at least one Back navigation target exists.
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        !self.back_history.is_empty()
+    }
+
+    /// Returns `true` when at least one Forward navigation target exists.
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward_history.is_empty()
+    }
+}
+
+/// Computes the anchored `(scroll_x_px, scroll_y_px)` after a cursor-centered zoom from
+/// `old_pct` to `new_pct` so the document point under `(cursor_x, cursor_y)` stays fixed.
+#[must_use]
+pub fn compute_cursor_zoom_scroll(
+    old_scroll_x: f32,
+    old_scroll_y: f32,
+    old_pct: u16,
+    new_pct: u16,
+    cursor_x: f32,
+    cursor_y: f32,
+) -> (f32, f32) {
+    let sx = if old_scroll_x.is_finite() {
+        old_scroll_x.max(0.0)
+    } else {
+        0.0
+    };
+    let sy = if old_scroll_y.is_finite() {
+        old_scroll_y.max(0.0)
+    } else {
+        0.0
+    };
+    let cx = if cursor_x.is_finite() {
+        cursor_x.max(0.0)
+    } else {
+        0.0
+    };
+    let cy = if cursor_y.is_finite() {
+        cursor_y.max(0.0)
+    } else {
+        0.0
+    };
+    let scale_ratio = f32::from(new_pct) / f32::from(old_pct.max(1));
+    let anchored_x = ((sx + cx) * scale_ratio - cx).max(0.0);
+    let anchored_y = ((sy + cy) * scale_ratio - cy).max(0.0);
+    (anchored_x, anchored_y)
+}
 
 /// Session-unique identifier for an open workspace tab.
 pub type TabId = u64;
@@ -298,6 +437,7 @@ pub struct WorkspaceState {
     pub auto_beautify_writing: bool,
     /// Up to 5 recently opened local PDF paths (most recent first).
     pub recent_files: Vec<PathBuf>,
+    nav_histories: HashMap<TabId, TabNavHistory>,
     next_tab_id: TabId,
 }
 
@@ -315,6 +455,7 @@ impl Default for WorkspaceState {
             zen_mode: false,
             auto_beautify_writing: false,
             recent_files: Vec::new(),
+            nav_histories: HashMap::new(),
             next_tab_id: 1,
         }
     }
@@ -398,6 +539,7 @@ impl WorkspaceState {
     pub fn close_tab(&mut self, tab_id: TabId) -> Option<DocId> {
         let idx = self.tabs.iter().position(|t| t.tab_id == tab_id)?;
         let removed = self.tabs.remove(idx);
+        self.nav_histories.remove(&tab_id);
 
         let fallback_tab = if self.tabs.is_empty() {
             None
@@ -494,6 +636,49 @@ impl WorkspaceState {
             .filter(|t| t.dirty)
             .map(|t| (t.tab_id, t.title.clone()))
             .collect()
+    }
+
+    /// Records a Back navigation jump origin `from` for `tab_id` if the tab is open.
+    pub fn record_nav_jump(&mut self, tab_id: TabId, from: NavJumpEntry) {
+        if !self.tabs.iter().any(|t| t.tab_id == tab_id) {
+            return;
+        }
+        self.nav_histories
+            .entry(tab_id)
+            .or_default()
+            .record_nav_jump(from);
+    }
+
+    /// Jumps Back in `tab_id`'s history, recording `current` onto the Forward stack.
+    pub fn jump_back(&mut self, tab_id: TabId, current: NavJumpEntry) -> Option<NavJumpEntry> {
+        self.nav_histories.get_mut(&tab_id)?.jump_back(current)
+    }
+
+    /// Jumps Forward in `tab_id`'s history, recording `current` onto the Back stack.
+    pub fn jump_forward(&mut self, tab_id: TabId, current: NavJumpEntry) -> Option<NavJumpEntry> {
+        self.nav_histories.get_mut(&tab_id)?.jump_forward(current)
+    }
+
+    /// Returns `true` if `tab_id` has at least one Back navigation jump entry.
+    #[must_use]
+    pub fn can_go_back(&self, tab_id: TabId) -> bool {
+        self.nav_histories
+            .get(&tab_id)
+            .is_some_and(TabNavHistory::can_go_back)
+    }
+
+    /// Returns `true` if `tab_id` has at least one Forward navigation jump entry.
+    #[must_use]
+    pub fn can_go_forward(&self, tab_id: TabId) -> bool {
+        self.nav_histories
+            .get(&tab_id)
+            .is_some_and(TabNavHistory::can_go_forward)
+    }
+
+    /// Returns an immutable reference to `tab_id`'s navigation jump history, if any.
+    #[must_use]
+    pub fn nav_history(&self, tab_id: TabId) -> Option<&TabNavHistory> {
+        self.nav_histories.get(&tab_id)
     }
 
     /// Returns a reference to the tab assigned to `pane`, if any.
@@ -748,9 +933,19 @@ impl WorkspaceState {
         true
     }
 
-    /// Captures a serializable [`SessionSnapshot`] of open file-backed tabs and theme state.
+    /// Captures a serializable [`SessionSnapshot`] representing a clean exit (`unclean_exit: false`).
     pub fn to_snapshot(&self) -> SessionSnapshot {
+        self.build_snapshot(SessionExitMarker::Clean)
+    }
+
+    /// Captures a serializable [`SessionSnapshot`] marked active (`unclean_exit: true`) for crash recovery.
+    pub fn to_active_snapshot(&self) -> SessionSnapshot {
+        self.build_snapshot(SessionExitMarker::ActiveOrUnclean)
+    }
+
+    fn build_snapshot(&self, exit_marker: SessionExitMarker) -> SessionSnapshot {
         let mut open_paths = Vec::new();
+        let mut tabs = Vec::new();
         let mut active_index = 0usize;
 
         for tab in &self.tabs {
@@ -759,26 +954,59 @@ impl WorkspaceState {
                     active_index = open_paths.len();
                 }
                 open_paths.push(path.clone());
+                tabs.push(SessionTabState {
+                    path: path.clone(),
+                    page_index: tab.current_page,
+                    zoom_pct: tab.effective_zoom_pct,
+                });
             }
         }
 
         SessionSnapshot {
             open_paths,
+            tabs,
             active_index,
             dark_mode: self.dark_mode,
             theme_mode: Some(self.theme_preference),
             accent: self.accent_preset,
             auto_beautify_writing: self.auto_beautify_writing,
             recent_files: self.recent_files.clone(),
+            unclean_exit: exit_marker == SessionExitMarker::ActiveOrUnclean,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionExitMarker {
+    Clean,
+    ActiveOrUnclean,
+}
+
+const fn default_session_zoom_pct() -> u16 {
+    100
+}
+
+/// Serializable per-tab reading state for crash-safe session recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTabState {
+    /// Local PDF file path.
+    pub path: PathBuf,
+    /// Zero-based active page index at snapshot time.
+    #[serde(default)]
+    pub page_index: PageIndex,
+    /// Effective zoom percentage (`25..=600`).
+    #[serde(default = "default_session_zoom_pct")]
+    pub zoom_pct: u16,
 }
 
 /// Serializable workspace session snapshot for crash-safe tab restoration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
-    /// Ordered file paths of open tabs at snapshot time.
+    /// Ordered file paths of open tabs at snapshot time (kept for backward compatibility).
     pub open_paths: Vec<PathBuf>,
+    /// Per-tab path, page index, and zoom state at snapshot time.
+    #[serde(default)]
+    pub tabs: Vec<SessionTabState>,
     /// Zero-based index into `open_paths` of the active tab.
     pub active_index: usize,
     /// Persisted dark-mode preference (kept for backward compatibility).
@@ -795,6 +1023,27 @@ pub struct SessionSnapshot {
     /// Most recently opened local PDF paths (capped at 5).
     #[serde(default)]
     pub recent_files: Vec<PathBuf>,
+    /// True while a session is running cleanly or left behind by an unclean/forced exit.
+    #[serde(default)]
+    pub unclean_exit: bool,
+}
+
+impl SessionSnapshot {
+    /// Returns per-tab saved state, falling back cleanly to `open_paths` for legacy snapshots.
+    pub fn effective_tabs(&self) -> Vec<SessionTabState> {
+        if !self.tabs.is_empty() {
+            return self.tabs.clone();
+        }
+        self.open_paths
+            .iter()
+            .cloned()
+            .map(|path| SessionTabState {
+                path,
+                page_index: 0,
+                zoom_pct: 100,
+            })
+            .collect()
+    }
 }
 
 /// Persists `snap` as pretty-printed JSON at `path`, creating parent directories if needed.
@@ -808,7 +1057,7 @@ pub fn save_session(path: &Path, snap: &SessionSnapshot) -> io::Result<()> {
         }
     }
     let bytes = serde_json::to_vec_pretty(snap).map_err(io::Error::other)?;
-    fs::write(path, bytes)
+    crate::toolkit_bridge::atomic_write_bytes(path, &bytes)
 }
 
 /// Loads a [`SessionSnapshot`] from a JSON file at `path`.
@@ -1170,5 +1419,198 @@ mod tests {
             ws.dirty_tabs(),
             vec![(t1, String::from("First")), (t2, String::from("Second"))]
         );
+    }
+
+    #[test]
+    fn nav_jump_history_dedup_and_back_forward() {
+        let mut ws = WorkspaceState::new();
+        let t1 = ws.open_tab(
+            1,
+            None,
+            &sample_meta(Some("History"), 100),
+            vec![sample_page(595.0, 842.0)],
+            Vec::new(),
+        );
+        assert!(!ws.can_go_back(t1));
+        assert!(!ws.can_go_forward(t1));
+
+        // Deduplicates consecutive jumps on same page within 2.0px
+        ws.record_nav_jump(
+            t1,
+            NavJumpEntry {
+                page_index: 2,
+                scroll_y_px: 100.0,
+            },
+        );
+        ws.record_nav_jump(
+            t1,
+            NavJumpEntry {
+                page_index: 2,
+                scroll_y_px: 101.5,
+            },
+        );
+        assert_eq!(
+            ws.nav_history(t1).map(|h| h.back_history.len()),
+            Some(1),
+            "near-duplicate consecutive jump is deduplicated"
+        );
+
+        // Non-finite jump ignored
+        ws.record_nav_jump(
+            t1,
+            NavJumpEntry {
+                page_index: 3,
+                scroll_y_px: f32::NAN,
+            },
+        );
+        assert_eq!(ws.nav_history(t1).map(|h| h.back_history.len()), Some(1));
+
+        // Jump back & forward swaps current position cleanly
+        ws.record_nav_jump(
+            t1,
+            NavJumpEntry {
+                page_index: 5,
+                scroll_y_px: 420.0,
+            },
+        );
+        assert!(ws.can_go_back(t1));
+        assert!(!ws.can_go_forward(t1));
+
+        let back = ws
+            .jump_back(
+                t1,
+                NavJumpEntry {
+                    page_index: 12,
+                    scroll_y_px: 980.0,
+                },
+            )
+            .expect("back target");
+        assert_eq!(
+            back,
+            NavJumpEntry {
+                page_index: 5,
+                scroll_y_px: 420.0,
+            }
+        );
+        assert!(ws.can_go_back(t1));
+        assert!(ws.can_go_forward(t1));
+
+        let fwd = ws.jump_forward(t1, back).expect("forward target");
+        assert_eq!(
+            fwd,
+            NavJumpEntry {
+                page_index: 12,
+                scroll_y_px: 980.0,
+            }
+        );
+        assert!(!ws.can_go_forward(t1));
+
+        // New jump clears forward history
+        let _ = ws.jump_back(
+            t1,
+            NavJumpEntry {
+                page_index: 12,
+                scroll_y_px: 980.0,
+            },
+        );
+        assert!(ws.can_go_forward(t1));
+        ws.record_nav_jump(
+            t1,
+            NavJumpEntry {
+                page_index: 8,
+                scroll_y_px: 600.0,
+            },
+        );
+        assert!(!ws.can_go_forward(t1), "new jump clears forward history");
+    }
+
+    #[test]
+    fn nav_jump_history_cap_and_close_cleanup() {
+        let mut ws = WorkspaceState::new();
+        let t1 = ws.open_tab(
+            1,
+            None,
+            &sample_meta(Some("HistoryCap"), 120),
+            vec![sample_page(595.0, 842.0)],
+            Vec::new(),
+        );
+
+        // Cap at 64 entries, dropping oldest
+        for i in 0_u16..80 {
+            ws.record_nav_jump(
+                t1,
+                NavJumpEntry {
+                    page_index: u32::from(i) + 10,
+                    scroll_y_px: f32::from(i) * 10.0,
+                },
+            );
+        }
+        let hist = ws.nav_history(t1).expect("history present");
+        assert_eq!(hist.back_history.len(), 64, "back stack capped at 64");
+        assert_eq!(hist.back_history[0].page_index, 10 + 16);
+        assert_eq!(hist.back_history[63].page_index, 10 + 79);
+
+        // Closing tab cleans up nav_histories
+        assert_eq!(ws.close_tab(t1), Some(1));
+        assert!(ws.nav_history(t1).is_none());
+    }
+
+    #[test]
+    fn cursor_zoom_scroll_anchors_point_under_cursor() {
+        // Point under cursor at 100%: doc_x = 120 + 300 = 420, doc_y = 240 + 180 = 420
+        // At 200%: doc_x = 840 -> new_sx = 840 - 300 = 540; doc_y = 840 -> new_sy = 840 - 180 = 660
+        let (sx, sy) = compute_cursor_zoom_scroll(120.0, 240.0, 100, 200, 300.0, 180.0);
+        assert!((sx - 540.0).abs() < 1e-4);
+        assert!((sy - 660.0).abs() < 1e-4);
+
+        // Zooming back to 100% restores original scroll
+        let (rx, ry) = compute_cursor_zoom_scroll(sx, sy, 200, 100, 300.0, 180.0);
+        assert!((rx - 120.0).abs() < 1e-4);
+        assert!((ry - 240.0).abs() < 1e-4);
+
+        // Zooming out near origin clamps to 0.0 and ignores non-finite inputs cleanly
+        let (cx, cy) = compute_cursor_zoom_scroll(10.0, 10.0, 200, 50, 200.0, 200.0);
+        assert!(cx.abs() < 1e-5 && cy.abs() < 1e-5);
+        let (nx, ny) = compute_cursor_zoom_scroll(f32::NAN, f32::INFINITY, 0, 100, f32::NAN, 50.0);
+        assert!(nx.is_finite() && ny.is_finite());
+    }
+
+    #[test]
+    fn session_snapshot_tracks_tab_pages_and_unclean_exit_flag() {
+        let mut ws = WorkspaceState::new();
+        let t1 = ws.open_tab(
+            1,
+            Some(PathBuf::from("/docs/alpha.pdf")),
+            &sample_meta(Some("Alpha"), 12),
+            vec![sample_page(595.0, 842.0); 12],
+            Vec::new(),
+        );
+        if let Some(t) = ws.tab_for_pane_mut(PaneId::Primary) {
+            t.current_page = 7;
+            t.effective_zoom_pct = 135;
+        }
+        let active_snap = ws.to_active_snapshot();
+        assert!(active_snap.unclean_exit);
+        assert_eq!(active_snap.tabs.len(), 1);
+        assert_eq!(active_snap.tabs[0].page_index, 7);
+        assert_eq!(active_snap.tabs[0].zoom_pct, 135);
+        assert_eq!(active_snap.effective_tabs().len(), 1);
+        assert_eq!(t1, 1);
+
+        let clean_snap = ws.to_snapshot();
+        assert!(!clean_snap.unclean_exit);
+
+        let legacy_json = r#"{
+            "open_paths": ["/docs/legacy.pdf"],
+            "active_index": 0,
+            "dark_mode": true
+        }"#;
+        let legacy: SessionSnapshot = serde_json::from_str(legacy_json).expect("parse legacy json");
+        assert!(!legacy.unclean_exit);
+        let legacy_tabs = legacy.effective_tabs();
+        assert_eq!(legacy_tabs.len(), 1);
+        assert_eq!(legacy_tabs[0].path, PathBuf::from("/docs/legacy.pdf"));
+        assert_eq!(legacy_tabs[0].page_index, 0);
+        assert_eq!(legacy_tabs[0].zoom_pct, 100);
     }
 }

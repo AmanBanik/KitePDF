@@ -29,6 +29,76 @@ const STRONG_MIN_LEN: usize = 10;
 const STRONG_MAX_LEN: usize = 128;
 /// Default JPEG quality used when exporting PDF pages to JPEG.
 const DEFAULT_JPEG_QUALITY: u8 = 90;
+/// Maximum number of expanded output pages permitted in a single Page Surgery expression.
+const MAX_SURGERY_OUTPUT_PAGES: usize = 10_000;
+/// Maximum file size (256 MiB) permitted before reading an entire file into toolkit memory.
+const MAX_TOOLKIT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` via an exclusive temporary file in `path.parent()`
+/// followed by `flush` and `fs::rename`.
+///
+/// # Errors
+/// Returns an [`std::io::Error`] if creating, writing, flushing, or renaming the file fails.
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    for attempt in 0..64_u8 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".kitepdf_tmp_{pid}_{nanos}_{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                let write_res = file.write_all(bytes).and_then(|()| file.flush());
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                if let Err(err) = std::fs::rename(&tmp_path, path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 63 => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file for atomic write",
+    ))
+}
+
+fn read_bounded_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TOOLKIT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "File '{}' ({} bytes) exceeds 256 MiB toolkit limit ({MAX_TOOLKIT_FILE_BYTES} bytes)",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    std::fs::read(path)
+}
 
 /// Real-time UI validation state computed via [`kite_crypto::live_validation_status`].
 #[derive(Debug, Clone, PartialEq)]
@@ -201,7 +271,14 @@ pub fn parse_page_surgery_spec(spec: &str, page_count: u32) -> Result<Vec<PageEd
         }
 
         let (range_part, rotate_cw_deg) = split_rotation_suffix(seg)?;
-        let pages = parse_one_based_range_or_single(range_part, page_count)?;
+        let remaining = MAX_SURGERY_OUTPUT_PAGES.saturating_sub(ops.len());
+        let pages =
+            parse_one_based_range_or_single_bounded(range_part, page_count, Some(remaining))?;
+        if ops.len().saturating_add(pages.len()) > MAX_SURGERY_OUTPUT_PAGES {
+            return Err(format!(
+                "Page surgery expression exceeds maximum of {MAX_SURGERY_OUTPUT_PAGES} output pages"
+            ));
+        }
         for page_one_based in pages {
             ops.push(PageEditOp {
                 page_index: page_one_based - 1,
@@ -238,6 +315,14 @@ fn split_rotation_suffix(seg: &str) -> Result<(&str, u16), String> {
 }
 
 fn parse_one_based_range_or_single(part: &str, page_count: u32) -> Result<Vec<u32>, String> {
+    parse_one_based_range_or_single_bounded(part, page_count, None)
+}
+
+fn parse_one_based_range_or_single_bounded(
+    part: &str,
+    page_count: u32,
+    max_pages: Option<usize>,
+) -> Result<Vec<u32>, String> {
     let trimmed = part.trim();
     if let Some((lhs_raw, rhs_raw)) = trimmed.split_once('-') {
         if rhs_raw.contains('-') {
@@ -245,6 +330,16 @@ fn parse_one_based_range_or_single(part: &str, page_count: u32) -> Result<Vec<u3
         }
         let start = parse_one_based_page(lhs_raw.trim(), page_count)?;
         let end = parse_one_based_page(rhs_raw.trim(), page_count)?;
+        let span = usize::try_from(start.abs_diff(end))
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        if let Some(limit) = max_pages {
+            if span > limit {
+                return Err(format!(
+                    "Page surgery expression exceeds maximum of {MAX_SURGERY_OUTPUT_PAGES} output pages"
+                ));
+            }
+        }
         if start <= end {
             Ok((start..=end).collect())
         } else {
@@ -252,6 +347,11 @@ fn parse_one_based_range_or_single(part: &str, page_count: u32) -> Result<Vec<u3
         }
     } else {
         let page = parse_one_based_page(trimmed, page_count)?;
+        if max_pages.is_some_and(|limit| limit == 0) {
+            return Err(format!(
+                "Page surgery expression exceeds maximum of {MAX_SURGERY_OUTPUT_PAGES} output pages"
+            ));
+        }
         Ok(vec![page])
     }
 }
@@ -325,7 +425,7 @@ pub fn resolve_pdf_bytes(
         return Ok(bytes.to_vec());
     }
     if let Some(path) = source_path {
-        return Ok(std::fs::read(path)?);
+        return Ok(read_bounded_file(path)?);
     }
     Err(UiError::NoSourcePdf)
 }
@@ -353,7 +453,7 @@ pub fn protect_and_save_pdf(
     };
 
     let encrypted = encrypt_pdf_bytes(&pdf_bytes, opts)?;
-    std::fs::write(output_path, encrypted)?;
+    atomic_write_bytes(output_path, &encrypted)?;
     Ok(output_path.to_path_buf())
 }
 
@@ -423,7 +523,7 @@ pub fn open_possibly_encrypted_pdf(
     password: Option<&Zeroizing<String>>,
 ) -> Result<OpenPdfOutcome, UiError> {
     if let Some(secret) = password {
-        let raw_bytes = std::fs::read(path)?;
+        let raw_bytes = read_bounded_file(path)?;
         match decrypt_pdf_bytes(&raw_bytes, secret) {
             Ok(decrypted) => {
                 let annotations = pdf_export::import_annotations_from_pdf_bytes(&decrypted)?;
@@ -443,7 +543,7 @@ pub fn open_possibly_encrypted_pdf(
                 return Err(UiError::Crypto(CryptoError::WrongPassword));
             }
             Err(CryptoError::UnsupportedEncryption(_) | CryptoError::MalformedPdf(_)) => {
-                match engine.open_file(path, Some(secret.as_str())) {
+                match engine.open_file_secret(path, Some(secret.clone())) {
                     Ok((doc_id, metadata, pages)) => {
                         let outline = engine.outline_tree(doc_id).unwrap_or_default();
                         return Ok(OpenPdfOutcome::Opened {
@@ -468,7 +568,7 @@ pub fn open_possibly_encrypted_pdf(
 
     match engine.open_file(path, None) {
         Ok((doc_id, metadata, pages)) => {
-            let bytes = match std::fs::read(path) {
+            let bytes = match read_bounded_file(path) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     let _ = engine.close_document(doc_id);
@@ -509,7 +609,7 @@ pub fn open_possibly_encrypted_pdf(
             }
         }
         Err(EngineError::EncryptedDocument) => {
-            let info = std::fs::read(path)
+            let info = read_bounded_file(path)
                 .ok()
                 .and_then(|bytes| inspect_encryption_status(&bytes).ok());
             Ok(OpenPdfOutcome::PasswordRequired {
@@ -548,16 +648,7 @@ pub fn pick_export_folder() -> Option<PathBuf> {
 
 /// Opens a native save-file dialog for exporting a `.pptx` presentation.
 pub fn pick_save_pptx(default_name: &str) -> Option<PathBuf> {
-    let trimmed = default_name.trim();
-    let stem = Path::new(if trimmed.is_empty() {
-        "slides"
-    } else {
-        trimmed
-    })
-    .file_stem()
-    .and_then(|s| s.to_str())
-    .unwrap_or("slides");
-    let file_name = format!("{stem}.pptx");
+    let file_name = crate::dialogs::sanitize_dialog_filename(default_name, "slides", "pptx");
     FileDialog::new()
         .set_title("Export PDF to PowerPoint (.pptx)")
         .add_filter("PowerPoint Presentation", &["pptx"])
@@ -572,14 +663,14 @@ pub fn pick_save_pptx(default_name: &str) -> Option<PathBuf> {
 pub fn merge_pdf_files(paths: &[PathBuf], output_path: &Path) -> Result<PathBuf, UiError> {
     let mut sources = Vec::with_capacity(paths.len());
     for path in paths {
-        let pdf_bytes = std::fs::read(path)?;
+        let pdf_bytes = read_bounded_file(path)?;
         sources.push(MergeSource {
             pdf_bytes,
             pages: None,
         });
     }
     let merged = merge_pdfs(&sources)?;
-    std::fs::write(output_path, merged)?;
+    atomic_write_bytes(output_path, &merged)?;
     Ok(output_path.to_path_buf())
 }
 
@@ -607,7 +698,7 @@ pub fn apply_page_surgery_to_file(
         pdf_export::save_annotations_to_pdf_bytes(&base_bytes, annotations)?
     };
     let out_bytes = reorder_split_delete_pages(&pdf_bytes, &ops)?;
-    std::fs::write(output_path, out_bytes)?;
+    atomic_write_bytes(output_path, &out_bytes)?;
     Ok((output_path.to_path_buf(), ops.len()))
 }
 
@@ -624,7 +715,7 @@ pub fn compile_images_to_pdf_file(
 ) -> Result<(PathBuf, usize), UiError> {
     let mut inputs = Vec::with_capacity(image_paths.len());
     for path in image_paths {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_bounded_file(path)?;
         let label = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -641,7 +732,7 @@ pub fn compile_images_to_pdf_file(
         },
     };
     let pdf_bytes = images_to_pdf(&inputs, &opts)?;
-    std::fs::write(output_path, pdf_bytes)?;
+    atomic_write_bytes(output_path, &pdf_bytes)?;
     Ok((output_path.to_path_buf(), inputs.len()))
 }
 
@@ -845,6 +936,45 @@ mod tests {
         assert!(parse_page_surgery_spec("6", 5).is_err());
         assert!(parse_page_surgery_spec("2r45", 5).is_err());
         assert!(parse_page_surgery_spec("1, , 2", 5).is_err());
+
+        let at_cap = parse_page_surgery_spec("1-10000", 10_000).expect("cap boundary allowed");
+        assert_eq!(at_cap.len(), MAX_SURGERY_OUTPUT_PAGES);
+        assert!(
+            parse_page_surgery_spec("1-10001", 20_000).is_err(),
+            "single range exceeding 10_000 pages must be rejected"
+        );
+        assert!(
+            parse_page_surgery_spec("1-6000, 1-4001", 10_000).is_err(),
+            "cumulative output pages exceeding 10_000 must be rejected"
+        );
+    }
+
+    #[test]
+    fn atomic_write_bytes_replaces_target_without_stray_temp_files() {
+        let dir = temp_test_dir("atomic_write");
+        let target = dir.join("out.pdf");
+
+        atomic_write_bytes(&target, b"first").expect("initial atomic write");
+        assert_eq!(
+            std::fs::read(&target).expect("read initial"),
+            b"first",
+            "initial payload matches"
+        );
+
+        atomic_write_bytes(&target, b"second").expect("overwrite atomic write");
+        assert_eq!(
+            std::fs::read(&target).expect("read overwritten"),
+            b"second",
+            "overwritten payload matches"
+        );
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("list dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "no leftover temporary files remain");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

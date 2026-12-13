@@ -38,7 +38,7 @@ pub type DocId = u64;
 /// Zero-based page index within a document.
 pub type PageIndex = u32;
 
-/// Unique cache key identifying a single `512x512` tile at a quantized zoom scale.
+/// Unique cache key identifying a single `512x512` tile at a quantized zoom scale and render preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKey {
     /// Owning document identifier.
@@ -51,6 +51,8 @@ pub struct TileKey {
     pub tile_y: u16,
     /// Quantized zoom percentage (e.g., `100` for `100%`, up to `600`).
     pub zoom_pct: u16,
+    /// Rendering optimization preset (`TypedAcademic`, `PresentationGraphics`, `ScannedNotes`).
+    pub preset: RenderPreset,
 }
 
 /// Decoded RGBA8 pixel payload for a single tile (up to `512x512 px`).
@@ -243,6 +245,25 @@ pub struct OutlineNode {
     pub page_index: Option<PageIndex>,
     /// Nested child outline entries.
     pub children: Vec<OutlineNode>,
+}
+
+/// Target destination for a clickable hyperlink annotation on a PDF page.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfLinkTarget {
+    /// Internal navigation link pointing to a zero-based page index in the same document.
+    Page(PageIndex),
+    /// External URI link (e.g., `https://...`, `http://...`, `mailto:...`).
+    Uri(String),
+}
+
+/// Clickable hyperlink region on a PDF page in top-down page points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfPageLink {
+    /// Hit-test bounding rectangle in top-down PDF points.
+    pub bounds_pt: PageRectPt,
+    /// Resolved internal page destination or external URI target.
+    pub target: PdfLinkTarget,
 }
 
 /// High-level document metadata extracted on open.

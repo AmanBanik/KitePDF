@@ -89,6 +89,9 @@ export component ConfirmDialog inherits Rectangle {
                 root.save-clicked();
                 return accept;
             }
+            if (ev.text == Key.Tab) {
+                return accept;
+            }
             reject
         }
 
@@ -195,12 +198,12 @@ export component ConfirmDialog inherits Rectangle {
                             wrap: word-wrap;
                         }
 
-                        // Action footer: destructive Discard separated left, Cancel + primary Save grouped right
+                        // Action footer: optional destructive/secondary left, Cancel + primary right
                         HorizontalLayout {
                             spacing: 8px;
                             padding-top: 2px;
 
-                            ConfirmActionButton {
+                            if (root.discard-label != ""): ConfirmActionButton {
                                 label: root.discard-label;
                                 tone: 2;
                                 min-w: 84px;
@@ -211,7 +214,7 @@ export component ConfirmDialog inherits Rectangle {
                                 horizontal-stretch: 1;
                             }
 
-                            ConfirmActionButton {
+                            if (root.cancel-label != ""): ConfirmActionButton {
                                 label: root.cancel-label;
                                 tone: 0;
                                 min-w: 78px;

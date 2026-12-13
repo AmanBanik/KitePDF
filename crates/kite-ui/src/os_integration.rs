@@ -96,14 +96,44 @@ pub enum OsIntegrationError {
     Io(#[from] io::Error),
 }
 
+/// Validates that an executable path is non-empty and free of newline or NUL injection bytes.
+fn validate_exec_path(exec_path: &Path) -> Result<(), OsIntegrationError> {
+    if exec_path.as_os_str().is_empty() {
+        return Err(OsIntegrationError::InvalidExecutablePath);
+    }
+    if exec_path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'\r' | b'\n' | 0))
+    {
+        return Err(OsIntegrationError::InvalidExecutablePath);
+    }
+    Ok(())
+}
+
 /// Formats a valid XDG `.desktop` entry registering `KitePDF` for `application/pdf`.
 pub fn build_linux_desktop_entry(exec_path: &Path) -> String {
-    let raw_exec = exec_path.to_string_lossy();
-    let exec_field = if raw_exec.chars().any(char::is_whitespace) || raw_exec.contains('"') {
-        let escaped = raw_exec.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
+    let sanitized: String = exec_path
+        .to_string_lossy()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
+        .collect();
+    let needs_quotes = sanitized.chars().any(char::is_whitespace)
+        || sanitized.contains('"')
+        || sanitized.contains('\\')
+        || sanitized.contains('$')
+        || sanitized.contains('`');
+    let escaped_common = sanitized
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('`', "\\`")
+        .replace('$', "$$")
+        .replace('%', "%%");
+    let exec_field = if needs_quotes {
+        format!("\"{escaped_common}\"")
     } else {
-        raw_exec.into_owned()
+        escaped_common
     };
 
     format!(
@@ -127,7 +157,7 @@ pub fn build_linux_desktop_entry(exec_path: &Path) -> String {
 ///
 /// # Errors
 /// Returns [`OsIntegrationError::UnsupportedPlatform`] on non-Linux targets,
-/// [`OsIntegrationError::InvalidExecutablePath`] if `exec_path` is empty,
+/// [`OsIntegrationError::InvalidExecutablePath`] if `exec_path` is empty or contains `\r`, `\n`, or `\0`,
 /// [`OsIntegrationError::MissingHomeDirectory`] if `XDG_DATA_HOME`/`HOME` is unset,
 /// or [`OsIntegrationError::Io`] on filesystem write failure.
 pub fn install_linux_default_viewer(exec_path: &Path) -> Result<PathBuf, OsIntegrationError> {
@@ -139,6 +169,7 @@ pub fn install_linux_default_viewer(exec_path: &Path) -> Result<PathBuf, OsInteg
 
     #[cfg(target_os = "linux")]
     {
+        validate_exec_path(exec_path)?;
         let data_home = linux_xdg_data_home()?;
         let desktop_path = install_linux_desktop_entry_in(&data_home, exec_path)?;
         best_effort_linux_mime_sync(&desktop_path);
@@ -169,7 +200,11 @@ pub fn uninstall_linux_default_viewer() -> Result<(), OsIntegrationError> {
 /// Builds user-scoped Windows registry `(key_path, value_name, value_data)` entries under
 /// `HKCU\Software\Classes` requiring zero administrator elevation.
 pub fn build_windows_progid_entries(exec_path: &Path) -> Vec<(String, String, String)> {
-    let exec_str = exec_path.to_string_lossy();
+    let exec_str: String = exec_path
+        .to_string_lossy()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0') && !c.is_control())
+        .collect();
     vec![
         (
             r"HKCU\Software\Classes\KitePDF.Document".to_owned(),
@@ -198,7 +233,7 @@ pub fn build_windows_progid_entries(exec_path: &Path) -> Vec<(String, String, St
 ///
 /// # Errors
 /// Returns [`OsIntegrationError::UnsupportedPlatform`] on non-Windows platforms,
-/// [`OsIntegrationError::InvalidExecutablePath`] if `exec_path` is empty,
+/// [`OsIntegrationError::InvalidExecutablePath`] if `exec_path` is empty or contains `\r`, `\n`, or `\0`,
 /// [`OsIntegrationError::CommandFailed`] if `reg.exe` returns a non-zero exit code,
 /// or [`OsIntegrationError::Io`] if invoking `reg.exe` fails.
 pub fn install_windows_default_viewer(exec_path: &Path) -> Result<(), OsIntegrationError> {
@@ -210,9 +245,7 @@ pub fn install_windows_default_viewer(exec_path: &Path) -> Result<(), OsIntegrat
 
     #[cfg(target_os = "windows")]
     {
-        if exec_path.as_os_str().is_empty() {
-            return Err(OsIntegrationError::InvalidExecutablePath);
-        }
+        validate_exec_path(exec_path)?;
         for (key_path, value_name, value_data) in build_windows_progid_entries(exec_path) {
             run_windows_reg_add(&key_path, &value_name, &value_data)?;
         }
@@ -257,17 +290,27 @@ fn linux_xdg_data_home() -> Result<PathBuf, OsIntegrationError> {
 }
 
 #[cfg(target_os = "linux")]
+const LINUX_ICON_256_PNG: &[u8] = include_bytes!("../../../assets/icons/kitepdf-icon-256.png");
+
+#[cfg(target_os = "linux")]
 fn install_linux_desktop_entry_in(
     data_home: &Path,
     exec_path: &Path,
 ) -> Result<PathBuf, OsIntegrationError> {
-    if exec_path.as_os_str().is_empty() {
-        return Err(OsIntegrationError::InvalidExecutablePath);
-    }
+    validate_exec_path(exec_path)?;
     let apps_dir = data_home.join("applications");
     fs::create_dir_all(&apps_dir)?;
+    let icon_dir = data_home
+        .join("icons")
+        .join("hicolor")
+        .join("256x256")
+        .join("apps");
+    fs::create_dir_all(&icon_dir)?;
+    let icon_path = icon_dir.join("kitepdf.png");
+    crate::toolkit_bridge::atomic_write_bytes(&icon_path, LINUX_ICON_256_PNG)?;
     let desktop_path = apps_dir.join("kitepdf.desktop");
-    fs::write(&desktop_path, build_linux_desktop_entry(exec_path))?;
+    let content = build_linux_desktop_entry(exec_path);
+    crate::toolkit_bridge::atomic_write_bytes(&desktop_path, content.as_bytes())?;
     Ok(desktop_path)
 }
 
@@ -276,6 +319,17 @@ fn uninstall_linux_desktop_entry_in(data_home: &Path) -> Result<(), OsIntegratio
     let apps_dir = data_home.join("applications");
     let desktop_path = apps_dir.join("kitepdf.desktop");
     match fs::remove_file(&desktop_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(OsIntegrationError::Io(err)),
+    }
+    let icon_path = data_home
+        .join("icons")
+        .join("hicolor")
+        .join("256x256")
+        .join("apps")
+        .join("kitepdf.png");
+    match fs::remove_file(&icon_path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(OsIntegrationError::Io(err)),
@@ -307,6 +361,14 @@ fn best_effort_linux_mime_sync(desktop_path: &Path) {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_reg_exe_path() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    sys_root.join("System32").join("reg.exe")
+}
+
+#[cfg(target_os = "windows")]
 fn run_windows_reg_add(
     key_path: &str,
     value_name: &str,
@@ -314,7 +376,7 @@ fn run_windows_reg_add(
 ) -> Result<(), OsIntegrationError> {
     use std::process::Command;
 
-    let mut cmd = Command::new("reg.exe");
+    let mut cmd = Command::new(windows_reg_exe_path());
     cmd.args(["add", key_path]);
     if value_name.is_empty() {
         cmd.arg("/ve");
@@ -338,7 +400,7 @@ fn run_windows_reg_add(
 fn run_windows_reg_delete(args: &[&str]) -> Result<(), OsIntegrationError> {
     use std::process::Command;
 
-    let output = Command::new("reg.exe").args(args).output()?;
+    let output = Command::new(windows_reg_exe_path()).args(args).output()?;
     if output.status.success() {
         return Ok(());
     }
@@ -403,6 +465,40 @@ mod tests {
             spaced.contains("Exec=\"/opt/Kite PDF/kitepdf\" %F"),
             "spaces in path are quoted"
         );
+
+        let special = build_linux_desktop_entry(Path::new("/opt/bin/kite$app`100%\r\n"));
+        assert!(
+            !special.contains('\r') && !special.lines().any(|l| l.starts_with("Injected")),
+            "control characters are stripped from Exec"
+        );
+        assert!(
+            special.contains("Exec=\"/opt/bin/kite$$app\\`100%%\" %F"),
+            "dollar, backtick, and percent are escaped per XDG desktop spec"
+        );
+    }
+
+    #[test]
+    fn validate_exec_path_rejects_empty_and_control_injection() {
+        assert!(matches!(
+            validate_exec_path(Path::new("")),
+            Err(OsIntegrationError::InvalidExecutablePath)
+        ));
+        assert!(matches!(
+            validate_exec_path(Path::new("/usr/bin/kitepdf\nExec=evil")),
+            Err(OsIntegrationError::InvalidExecutablePath)
+        ));
+        assert!(matches!(
+            validate_exec_path(Path::new("/usr/bin/kitepdf\r")),
+            Err(OsIntegrationError::InvalidExecutablePath)
+        ));
+        assert!(matches!(
+            validate_exec_path(Path::new("/usr/bin/kitepdf\0")),
+            Err(OsIntegrationError::InvalidExecutablePath)
+        ));
+        assert!(
+            validate_exec_path(Path::new("/usr/bin/kitepdf")).is_ok(),
+            "clean path validates"
+        );
     }
 
     #[test]
@@ -438,9 +534,32 @@ mod tests {
         let installed = install_linux_desktop_entry_in(&temp_root, Path::new("/usr/bin/kitepdf"))
             .expect("install in temp XDG dir");
         assert!(installed.exists(), "desktop file written");
+        let icon_file = temp_root
+            .join("icons")
+            .join("hicolor")
+            .join("256x256")
+            .join("apps")
+            .join("kitepdf.png");
+        assert!(icon_file.exists(), "hicolor 256px app icon written");
+
+        let cr_err = install_linux_desktop_entry_in(&temp_root, Path::new("/usr/bin/kite\rpdf"))
+            .expect_err("CR in exec_path must be rejected");
+        assert!(
+            matches!(cr_err, OsIntegrationError::InvalidExecutablePath),
+            "CR returns InvalidExecutablePath"
+        );
+
+        let lf_err =
+            install_linux_desktop_entry_in(&temp_root, Path::new("/usr/bin/kite\nName=Evil"))
+                .expect_err("LF in exec_path must be rejected");
+        assert!(
+            matches!(lf_err, OsIntegrationError::InvalidExecutablePath),
+            "LF returns InvalidExecutablePath"
+        );
 
         uninstall_linux_desktop_entry_in(&temp_root).expect("uninstall in temp XDG dir");
         assert!(!installed.exists(), "desktop file removed");
+        assert!(!icon_file.exists(), "hicolor 256px app icon removed");
 
         let _ = fs::remove_dir_all(&temp_root);
     }

@@ -1,14 +1,27 @@
 //! Converting `PNG`, `JPEG`, and `WebP` raster images into multi-page PDF documents.
 
-use image::{ColorType, DynamicImage, GenericImageView, ImageFormat};
+use std::io::Cursor;
+
+use image::{ColorType, DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits};
 use lopdf::{Dictionary, Document, Object, Stream};
 
+use crate::page_export::validate_export_rgba_bytes;
 use crate::UtilsError;
 
 const A4_WIDTH_PT: f64 = 595.28;
 const A4_HEIGHT_PT: f64 = 841.89;
 const LETTER_WIDTH_PT: f64 = 612.0;
 const LETTER_HEIGHT_PT: f64 = 792.0;
+pub(crate) const MAX_DECODE_DIMENSION_PX: u32 = 16_384;
+pub(crate) const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn bounded_decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION_PX);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION_PX);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
 
 /// Target PDF page size preset for [`images_to_pdf`].
 #[non_exhaustive]
@@ -59,9 +72,10 @@ impl Default for ImagesToPdfOptions {
 ///
 /// # Errors
 /// Returns [`UtilsError::EmptyInput`] if `images` is empty or any image buffer is empty;
-/// [`UtilsError::ImageDecode`] if any image cannot be decoded or has zero dimensions; or
-/// [`UtilsError::PdfWrite`] if `margin_pt` is invalid/exceeds page bounds or PDF
-/// serialization fails.
+/// [`UtilsError::ImageDecode`] if any image cannot be decoded, exceeds `16_384` px per side,
+/// or has zero dimensions; [`UtilsError::ImageEncode`] if decoded RGBA dimensions exceed the
+/// `256 MiB` limit; or [`UtilsError::PdfWrite`] if `margin_pt` is invalid/exceeds page
+/// bounds or PDF serialization fails.
 pub fn images_to_pdf(
     images: &[ImageInput],
     opts: &ImagesToPdfOptions,
@@ -124,8 +138,31 @@ fn append_image_page(
         return Err(UtilsError::EmptyInput("image bytes must not be empty"));
     }
 
-    let guessed_format = image::guess_format(&input.bytes).ok();
-    let decoded = image::load_from_memory(&input.bytes).map_err(|err| {
+    let mut dim_reader = ImageReader::new(Cursor::new(&input.bytes))
+        .with_guessed_format()
+        .map_err(|err| {
+            UtilsError::ImageDecode(format!("failed to inspect '{}': {err}", input.label))
+        })?;
+    dim_reader.limits(bounded_decode_limits());
+    let (hdr_w, hdr_h) = dim_reader.into_dimensions().map_err(|err| {
+        UtilsError::ImageDecode(format!("failed to decode '{}': {err}", input.label))
+    })?;
+    if hdr_w == 0 || hdr_h == 0 {
+        return Err(UtilsError::ImageDecode(format!(
+            "image '{}' has zero dimensions ({hdr_w}x{hdr_h})",
+            input.label
+        )));
+    }
+    let _ = validate_export_rgba_bytes(hdr_w, hdr_h)?;
+
+    let mut reader = ImageReader::new(Cursor::new(&input.bytes))
+        .with_guessed_format()
+        .map_err(|err| {
+            UtilsError::ImageDecode(format!("failed to inspect '{}': {err}", input.label))
+        })?;
+    reader.limits(bounded_decode_limits());
+    let guessed_format = reader.format();
+    let decoded = reader.decode().map_err(|err| {
         UtilsError::ImageDecode(format!("failed to decode '{}': {err}", input.label))
     })?;
     let (width_px, height_px) = decoded.dimensions();
@@ -135,6 +172,7 @@ fn append_image_page(
             input.label
         )));
     }
+    let _ = validate_export_rgba_bytes(width_px, height_px)?;
 
     let image_stream = build_image_xobject(&input.bytes, guessed_format, &decoded)?;
     let image_id = doc
@@ -403,6 +441,68 @@ mod tests {
                 &ImagesToPdfOptions::default()
             ),
             Err(UtilsError::ImageDecode(_))
+        ));
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn patch_png_ihdr_dimensions(mut png: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
+        assert!(png.len() >= 33, "expected valid PNG header + IHDR");
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32_ieee(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn rejects_adversarial_oversized_image_headers_cleanly() {
+        let base_png = encode_png_rgba(1, 1);
+
+        let too_wide = patch_png_ihdr_dimensions(base_png.clone(), 16_385, 1);
+        assert!(matches!(
+            images_to_pdf(
+                &[ImageInput {
+                    bytes: too_wide,
+                    label: String::from("too-wide.png"),
+                }],
+                &ImagesToPdfOptions::default(),
+            ),
+            Err(UtilsError::ImageDecode(_))
+        ));
+
+        let too_tall = patch_png_ihdr_dimensions(base_png.clone(), 1, 16_385);
+        assert!(matches!(
+            images_to_pdf(
+                &[ImageInput {
+                    bytes: too_tall,
+                    label: String::from("too-tall.png"),
+                }],
+                &ImagesToPdfOptions::default(),
+            ),
+            Err(UtilsError::ImageDecode(_))
+        ));
+
+        let exceeds_rgba_cap = patch_png_ihdr_dimensions(base_png, 9_000, 9_000);
+        assert!(matches!(
+            images_to_pdf(
+                &[ImageInput {
+                    bytes: exceeds_rgba_cap,
+                    label: String::from("rgba-bomb.png"),
+                }],
+                &ImagesToPdfOptions::default(),
+            ),
+            Err(UtilsError::ImageEncode(_))
         ));
     }
 }

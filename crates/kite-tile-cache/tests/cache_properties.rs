@@ -27,6 +27,7 @@ fn make_key(
         tile_x,
         tile_y,
         zoom_pct,
+        preset: RenderPreset::TypedAcademic,
     }
 }
 

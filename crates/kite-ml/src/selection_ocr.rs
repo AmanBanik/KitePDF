@@ -189,6 +189,8 @@ impl SelectionOcrEngine {
         }
         let dict_raw = fs::read_to_string(&self.config.dict_path)
             .map_err(|err| MlError::Inference(format!("failed reading OCR dictionary: {err}")))?;
+        // Empty lines (including trailing EOF newline) are excluded, while single-space
+        // lines (`" "`) are preserved because `" ".is_empty() == false` (required by PP-OCRv4).
         let dict: Vec<String> = dict_raw
             .lines()
             .filter(|l| !l.is_empty())
@@ -225,7 +227,33 @@ impl SelectionOcrEngine {
         Ok(true)
     }
 
+    fn infer_patch(&mut self, region: &RgbaImage) -> Result<(String, f32), MlError> {
+        let patch = preprocess_ocr_patch(region)?;
+        let input_tensor = TensorRef::from_array_view(&patch)
+            .map_err(|err| MlError::Inference(format!("failed creating ort TensorRef: {err}")))?;
+
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| MlError::Inference("OCR session missing after load".to_owned()))?;
+        let outputs = session
+            .run(ort::inputs![input_tensor])
+            .map_err(|err| MlError::Inference(format!("ort execution failed: {err}")))?;
+        if outputs.len() == 0 {
+            return Err(MlError::Inference(
+                "OCR model produced zero outputs".to_owned(),
+            ));
+        }
+        let logits = outputs[0].try_extract_array::<f32>().map_err(|err| {
+            MlError::Inference(format!("failed extracting OCR f32 logits: {err}"))
+        })?;
+        ctc_greedy_decode(&logits, &self.dict)
+    }
+
     /// Runs OCR strictly on a user-selected `region` crop, lazily initializing `ort` if idle.
+    ///
+    /// Multi-line regions are segmented top-to-bottom via [`segment_text_lines`], recognized
+    /// per line, and joined with `"\n"`.
     ///
     /// # Errors
     ///
@@ -234,35 +262,57 @@ impl SelectionOcrEngine {
     pub fn recognize_region(&mut self, region: &RgbaImage) -> Result<OcrRecognition, MlError> {
         let started = Instant::now();
         let cold_loaded = self.ensure_loaded()?;
-        let patch = preprocess_ocr_patch(region)?;
+        let bands = segment_text_lines(region);
 
-        let input_tensor = TensorRef::from_array_view(&patch)
-            .map_err(|err| MlError::Inference(format!("failed creating ort TensorRef: {err}")))?;
+        let (text, confidence, latency_ms) = if bands.len() <= 1 {
+            let (text, confidence) = self.infer_patch(region)?;
+            let latency_ms = started.elapsed().as_secs_f32() * 1000.0;
+            (text, confidence, latency_ms)
+        } else {
+            let mut non_empty_lines: Vec<String> = Vec::with_capacity(bands.len());
+            let mut weighted_conf_sum = 0.0_f64;
+            let mut total_chars = 0_u32;
+            let mut total_latency_ms = 0.0_f32;
 
-        let (text, confidence) = {
-            let session = self
-                .session
-                .as_mut()
-                .ok_or_else(|| MlError::Inference("OCR session missing after load".to_owned()))?;
-            let outputs = session
-                .run(ort::inputs![input_tensor])
-                .map_err(|err| MlError::Inference(format!("ort execution failed: {err}")))?;
-            if outputs.len() == 0 {
-                return Err(MlError::Inference(
-                    "OCR model produced zero outputs".to_owned(),
-                ));
+            for (idx, &(y0, y1)) in bands.iter().enumerate() {
+                let line_started = if idx == 0 { started } else { Instant::now() };
+                let band_height = y1.saturating_sub(y0).saturating_add(1);
+                let band_img =
+                    image::imageops::crop_imm(region, 0, y0, region.width(), band_height)
+                        .to_image();
+                let (line_text, line_conf) = self.infer_patch(&band_img)?;
+                total_latency_ms += line_started.elapsed().as_secs_f32() * 1000.0;
+
+                let char_count = u32::try_from(line_text.chars().count()).unwrap_or(u32::MAX);
+                if char_count > 0 {
+                    weighted_conf_sum += f64::from(line_conf) * f64::from(char_count);
+                    total_chars = total_chars.saturating_add(char_count);
+                    non_empty_lines.push(line_text);
+                }
             }
-            let logits = outputs[0].try_extract_array::<f32>().map_err(|err| {
-                MlError::Inference(format!("failed extracting OCR f32 logits: {err}"))
-            })?;
-            ctc_greedy_decode(&logits, &self.dict)?
+
+            let text = non_empty_lines.join("\n");
+            let confidence = if total_chars == 0 {
+                0.0
+            } else {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "weighted mean of f32 confidences in [0.0, 1.0] fits in f32"
+                )]
+                {
+                    (weighted_conf_sum / f64::from(total_chars)) as f32
+                }
+            };
+            (text, confidence, total_latency_ms)
         };
 
         self.last_used = Some(Instant::now());
-        let latency_ms = started.elapsed().as_secs_f32() * 1000.0;
         debug!(
             chars = text.len(),
-            confidence, latency_ms, "selection OCR completed"
+            bands = bands.len(),
+            confidence,
+            latency_ms,
+            "selection OCR completed"
         );
 
         Ok(OcrRecognition {
@@ -272,6 +322,130 @@ impl SelectionOcrEngine {
             model_was_cold_loaded: cold_loaded,
         })
     }
+}
+
+fn estimate_background_threshold(region: &RgbaImage) -> Option<f32> {
+    let mut luma_hist = [0_u64; 256];
+    let mut opaque_pixels = 0_u64;
+    for px in region.pixels() {
+        if px[3] < 16 {
+            continue;
+        }
+        let luma = 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "weighted RGB luminance is bounded in [0.0, 255.0]"
+        )]
+        let bin = (luma.round().clamp(0.0, 255.0) as u8) as usize;
+        luma_hist[bin] += 1;
+        opaque_pixels += 1;
+    }
+
+    if opaque_pixels == 0 {
+        return None;
+    }
+
+    let target_rank = (opaque_pixels * 9) / 10;
+    let mut cumulative = 0_u64;
+    let mut bg_luma_u8 = 255_u8;
+    for (bin, &count) in luma_hist.iter().enumerate() {
+        cumulative += count;
+        if cumulative > target_rank {
+            bg_luma_u8 = u8::try_from(bin).unwrap_or(255);
+            break;
+        }
+    }
+    let bg_luma = f32::from(bg_luma_u8);
+    Some((bg_luma - (bg_luma * 0.14).max(28.0)).max(0.0))
+}
+
+/// Segments a dark-on-light RGBA crop into top-to-bottom horizontal text line bands
+/// `(y_start, y_end_inclusive)` in `0..region.height()`.
+///
+/// Uses a horizontal foreground projection profile relative to the crop's 90th-percentile
+/// background luminance, coalesces vertical gaps `<= 2px` (for diacritics/dots on `i`/`j`),
+/// splits on blank gaps `>= 3px`, drops low-ink noise slivers (`height < 4px`), and pads
+/// each surviving line band by `2px` top/bottom clamped to image bounds.
+pub fn segment_text_lines(region: &RgbaImage) -> Vec<(u32, u32)> {
+    let (w, h) = region.dimensions();
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let Some(background_thresh) = estimate_background_threshold(region) else {
+        return Vec::new();
+    };
+
+    let mut row_ink = vec![0_u32; h as usize];
+    for (y, count) in row_ink.iter_mut().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "y is bounded by region height"
+        )]
+        let py = y as u32;
+        let mut ink = 0_u32;
+        for x in 0..w {
+            let px = region.get_pixel(x, py);
+            if px[3] < 16 {
+                continue;
+            }
+            let luma =
+                0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+            if luma < background_thresh {
+                ink += 1;
+            }
+        }
+        *count = ink;
+    }
+
+    let mut raw_runs: Vec<(u32, u32)> = Vec::new();
+    let mut active_start: Option<u32> = None;
+    for (y, &ink) in row_ink.iter().enumerate() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "y is bounded by region height"
+        )]
+        let row = y as u32;
+        if ink > 0 {
+            if active_start.is_none() {
+                active_start = Some(row);
+            }
+        } else if let Some(start) = active_start.take() {
+            raw_runs.push((start, row - 1));
+        }
+    }
+    if let Some(start) = active_start.take() {
+        raw_runs.push((start, h - 1));
+    }
+    if raw_runs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut coalesced: Vec<(u32, u32)> = Vec::with_capacity(raw_runs.len());
+    for (start, end) in raw_runs {
+        if let Some(prev) = coalesced.last_mut() {
+            if start.saturating_sub(prev.1).saturating_sub(1) <= 2 {
+                prev.1 = end;
+                continue;
+            }
+        }
+        coalesced.push((start, end));
+    }
+
+    let min_sliver_ink = (w / 10).clamp(8, 20);
+    let max_y = h - 1;
+    coalesced
+        .into_iter()
+        .filter(|&(start, end)| {
+            let band_height = end - start + 1;
+            if band_height >= 4 {
+                return true;
+            }
+            let band_ink: u32 = row_ink[start as usize..=end as usize].iter().sum();
+            band_ink >= min_sliver_ink
+        })
+        .map(|(start, end)| (start.saturating_sub(2), end.saturating_add(2).min(max_y)))
+        .collect()
 }
 
 /// Resizes an RGBA selection crop to height `48` with width aligned to a multiple of `4`
@@ -504,5 +678,116 @@ mod tests {
         assert!(engine.is_loaded());
         assert!(engine.unload_if_idle(Instant::now()));
         assert!(!engine.is_loaded());
+    }
+
+    #[test]
+    fn optional_ort_fixture_segments_multiline_region_when_ort_dylib_configured() {
+        let Ok(dylib) = std::env::var("ORT_DYLIB_PATH") else {
+            return;
+        };
+        let models_dir = workspace_models_dir();
+        let model_path = models_dir.join("ocr_rec_fixture.onnx");
+        let dict_path = models_dir.join("ocr_dict.txt");
+        if !model_path.is_file() || !dict_path.is_file() {
+            return;
+        }
+
+        let mut cfg = OcrConfig::new(model_path, dict_path);
+        cfg.runtime_dylib_path = Some(PathBuf::from(dylib));
+        let mut engine = SelectionOcrEngine::new(cfg);
+
+        let mut multiline = RgbaImage::from_pixel(140, 60, Rgba([245, 245, 245, 255]));
+        let ink = Rgba([20, 20, 20, 255]);
+        paint_rect(&mut multiline, 10, 6, 120, 16, ink);
+        paint_rect(&mut multiline, 10, 32, 120, 42, ink);
+        assert_eq!(segment_text_lines(&multiline).len(), 2);
+
+        let res = match engine.recognize_region(&multiline) {
+            Ok(r) => r,
+            Err(err) => panic!("multiline ort fixture execution failed: {err}"),
+        };
+        assert!(res.model_was_cold_loaded);
+        assert!(res.latency_ms >= 0.0);
+    }
+
+    fn paint_rect(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, color: Rgba<u8>) {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                img.put_pixel(x, y, color);
+            }
+        }
+    }
+
+    #[test]
+    fn segment_text_lines_returns_empty_for_blank_and_empty_images() {
+        let empty = RgbaImage::new(0, 0);
+        assert!(
+            segment_text_lines(&empty).is_empty(),
+            "zero-sized image must yield zero bands"
+        );
+
+        let blank_white = RgbaImage::from_pixel(120, 48, Rgba([255, 255, 255, 255]));
+        assert!(
+            segment_text_lines(&blank_white).is_empty(),
+            "uniform white image must yield zero bands"
+        );
+
+        let blank_gray = RgbaImage::from_pixel(120, 48, Rgba([220, 220, 220, 255]));
+        assert!(
+            segment_text_lines(&blank_gray).is_empty(),
+            "uniform gray scan must yield zero bands"
+        );
+    }
+
+    #[test]
+    fn segment_text_lines_coalesces_diacritic_gap_into_single_padded_line() {
+        let mut img = RgbaImage::from_pixel(120, 40, Rgba([250, 250, 250, 255]));
+        let ink = Rgba([20, 20, 20, 255]);
+        // Dot of `i` at y=8..=9, 2px blank gap (y=10..=11), main glyph body y=12..=22.
+        paint_rect(&mut img, 30, 8, 33, 9, ink);
+        paint_rect(&mut img, 12, 12, 90, 22, ink);
+
+        let bands = segment_text_lines(&img);
+        assert_eq!(
+            bands,
+            vec![(6, 24)],
+            "2px vertical diacritic gap must coalesce into one 2px-padded band"
+        );
+    }
+
+    #[test]
+    fn segment_text_lines_splits_multiline_block_and_drops_noise_slivers() {
+        let mut img = RgbaImage::from_pixel(160, 80, Rgba([248, 248, 248, 255]));
+        let ink = Rgba([18, 18, 18, 255]);
+        // Line 1: y=6..=15 -> padded (4, 17)
+        paint_rect(&mut img, 12, 6, 130, 15, ink);
+        // Dust sliver in blank gap: 2x2 pixels at y=22..=23 (4px ink < min_sliver_ink)
+        paint_rect(&mut img, 70, 22, 71, 23, ink);
+        // Line 2: y=30..=40 -> padded (28, 42) (gap from line 1 is >= 3px)
+        paint_rect(&mut img, 15, 30, 140, 40, ink);
+        // Line 3: y=44..=55 (gap rows 41, 42, 43 = 3px) -> padded (42, 57)
+        paint_rect(&mut img, 10, 44, 125, 55, ink);
+
+        let bands = segment_text_lines(&img);
+        assert_eq!(
+            bands,
+            vec![(4, 17), (28, 42), (42, 57)],
+            "expected three top-to-bottom bands with dust sliver dropped"
+        );
+    }
+
+    #[test]
+    fn dictionary_lines_preserve_single_space_token() {
+        let raw = "0\nA\n \n\n";
+        let dict: Vec<String> = raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            dict,
+            vec!["0", "A", " "],
+            "single-space token must be kept while empty trailing lines are skipped"
+        );
     }
 }

@@ -25,7 +25,10 @@ use kite_ui::os_integration::{
     build_linux_desktop_entry, build_windows_progid_entries, CliArgs, CliPreset,
 };
 use kite_ui::print::{build_linux_lp_args, validate_print_request, PrintError, PrintRequest};
-use kite_ui::workspace::{load_session, save_session, PaneId, PinSnippetItem, WorkspaceState};
+use kite_ui::workspace::{
+    compute_cursor_zoom_scroll, load_session, save_session, NavJumpEntry, PaneId, PinSnippetItem,
+    WorkspaceState,
+};
 use lopdf::content::{Content, Operation};
 use lopdf::dictionary;
 use lopdf::{Document, Object, Stream};
@@ -625,4 +628,58 @@ fn os_integration_desktop_progid_cli_and_low_power_gpu_preference() {
         PowerPreference::LowPower,
         "KitePDF WGPU configuration must enforce PowerPreference::LowPower"
     );
+}
+
+#[test]
+fn workspace_nav_history_and_cursor_zoom_scroll() {
+    let mut ws = WorkspaceState::new();
+    let tab_id = ws.open_tab(
+        77,
+        None,
+        &sample_meta(Some("NavTest"), 20),
+        sample_pages(20, 595.0, 842.0),
+        Vec::new(),
+    );
+
+    ws.record_nav_jump(
+        tab_id,
+        NavJumpEntry {
+            page_index: 0,
+            scroll_y_px: 16.0,
+        },
+    );
+    ws.record_nav_jump(
+        tab_id,
+        NavJumpEntry {
+            page_index: 5,
+            scroll_y_px: 4300.0,
+        },
+    );
+    assert!(ws.can_go_back(tab_id));
+    assert!(!ws.can_go_forward(tab_id));
+
+    let back = ws
+        .jump_back(
+            tab_id,
+            NavJumpEntry {
+                page_index: 12,
+                scroll_y_px: 10200.0,
+            },
+        )
+        .expect("back jump succeeds");
+    assert_eq!(back.page_index, 5);
+    assert!(ws.can_go_forward(tab_id));
+
+    let fwd = ws
+        .jump_forward(tab_id, back)
+        .expect("forward jump succeeds");
+    assert_eq!(fwd.page_index, 12);
+
+    let (anchored_x, anchored_y) = compute_cursor_zoom_scroll(100.0, 250.0, 100, 150, 400.0, 300.0);
+    // (100+400)*1.5 - 400 = 350; (250+300)*1.5 - 300 = 525
+    assert!((anchored_x - 350.0).abs() < 1e-3);
+    assert!((anchored_y - 525.0).abs() < 1e-3);
+
+    assert_eq!(ws.close_tab(tab_id), Some(77));
+    assert!(!ws.can_go_back(tab_id));
 }

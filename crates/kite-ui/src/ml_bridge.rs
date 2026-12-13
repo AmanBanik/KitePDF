@@ -78,20 +78,74 @@ pub fn discover_models_dir() -> Option<PathBuf> {
         }
     }
 
-    let cwd_candidate = PathBuf::from("assets").join("models");
-    if cwd_candidate.is_dir() {
-        return Some(cwd_candidate);
+    #[cfg(any(test, debug_assertions))]
+    {
+        let cwd_candidate = PathBuf::from("assets").join("models");
+        if cwd_candidate.is_dir() {
+            return Some(cwd_candidate);
+        }
+
+        let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("models");
+        if manifest_candidate.is_dir() {
+            return Some(manifest_candidate);
+        }
     }
 
-    let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("assets")
-        .join("models");
-    if manifest_candidate.is_dir() {
-        return Some(manifest_candidate);
-    }
+    None
+}
 
+fn first_ort_dylib_in_dir(dir: &Path) -> Option<PathBuf> {
+    const CANDIDATE_NAMES: &[&str] = &[
+        #[cfg(target_os = "linux")]
+        "libonnxruntime.so",
+        #[cfg(target_os = "linux")]
+        "libonnxruntime.so.1",
+        #[cfg(target_os = "windows")]
+        "onnxruntime.dll",
+        #[cfg(target_os = "macos")]
+        "libonnxruntime.dylib",
+        #[cfg(target_os = "macos")]
+        "libonnxruntime.1.dylib",
+    ];
+    for name in CANDIDATE_NAMES {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(any(test, debug_assertions))]
+fn discover_dev_venv_ort_dylib(base: &Path) -> Option<PathBuf> {
+    let lib_dir = base.join(".venv-ml").join("lib");
+    let entries = std::fs::read_dir(&lib_dir).ok()?;
+    for entry in entries.flatten() {
+        let capi_dir = entry
+            .path()
+            .join("site-packages")
+            .join("onnxruntime")
+            .join("capi");
+        if !capi_dir.is_dir() {
+            continue;
+        }
+        if let Some(found) = first_ort_dylib_in_dir(&capi_dir) {
+            return Some(found);
+        }
+        if let Ok(files) = std::fs::read_dir(&capi_dir) {
+            for file in files.flatten() {
+                let name = file.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("libonnxruntime.so.") && file.path().is_file() {
+                    return Some(file.path());
+                }
+            }
+        }
+    }
     None
 }
 
@@ -104,21 +158,94 @@ fn discover_ort_dylib() -> Option<PathBuf> {
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in [
-                "libonnxruntime.so",
-                "onnxruntime.dll",
-                "libonnxruntime.dylib",
-            ] {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
+        for ancestor in exe.ancestors().skip(1).take(3) {
+            for sub in ["", "lib", "vendor/ort", "assets/models"] {
+                let dir = if sub.is_empty() {
+                    ancestor.to_path_buf()
+                } else {
+                    ancestor.join(sub)
+                };
+                if let Some(found) = first_ort_dylib_in_dir(&dir) {
+                    return Some(found);
                 }
             }
         }
     }
 
+    #[cfg(target_os = "linux")]
+    for sys_dir in ["/usr/local/lib", "/usr/lib", "/usr/lib/x86_64-linux-gnu"] {
+        if let Some(found) = first_ort_dylib_in_dir(Path::new(sys_dir)) {
+            return Some(found);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let sys32 = PathBuf::from(sys_root).join("System32");
+        if let Some(found) = first_ort_dylib_in_dir(&sys32) {
+            return Some(found);
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    {
+        for base in [
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+        ] {
+            for sub in ["vendor/ort", "assets/models"] {
+                if let Some(found) = first_ort_dylib_in_dir(&base.join(sub)) {
+                    return Some(found);
+                }
+            }
+            if let Some(found) = discover_dev_venv_ort_dylib(&base) {
+                return Some(found);
+            }
+        }
+    }
+
     None
+}
+
+#[derive(Clone, Copy)]
+enum OcrAssetPolicy {
+    StrictPpocrV4,
+    #[cfg(test)]
+    AllowFixtureForTests,
+}
+
+fn resolve_ocr_asset_paths(
+    dir: &Path,
+    policy: OcrAssetPolicy,
+) -> Result<(PathBuf, PathBuf), MlError> {
+    let full_ocr = dir.join("en_PP-OCRv4_rec_infer.onnx");
+    if full_ocr.is_file() {
+        let ppocr_dict = dir.join("ppocr_en_dict.txt");
+        if ppocr_dict.is_file() {
+            return Ok((full_ocr, ppocr_dict));
+        }
+        let legacy_en_dict = dir.join("en_dict.txt");
+        if legacy_en_dict.is_file() {
+            return Ok((full_ocr, legacy_en_dict));
+        }
+        return Err(MlError::ModelNotFound(format!(
+            "PP-OCRv4 dictionary missing in {} (expected ppocr_en_dict.txt or en_dict.txt); run `ml-lab/fetch_ocr_model.py --ppocr-dict`",
+            dir.display()
+        )));
+    }
+
+    match policy {
+        #[cfg(test)]
+        OcrAssetPolicy::AllowFixtureForTests => {
+            Ok((dir.join("ocr_rec_fixture.onnx"), dir.join("ocr_dict.txt")))
+        }
+        OcrAssetPolicy::StrictPpocrV4 => Err(MlError::ModelNotFound(format!(
+            "selection OCR model `en_PP-OCRv4_rec_infer.onnx` not found in {}; run `ml-lab/fetch_ocr_model.py --download`",
+            dir.display()
+        ))),
+    }
 }
 
 fn ink_samples_to_stroke_samples(samples: &[InkSample]) -> Vec<StrokeSample> {
@@ -461,6 +588,8 @@ pub fn beautify_writing_in_tab(
 pub struct MlBridge {
     models_dir: Option<PathBuf>,
     explicit_models_dir: bool,
+    #[cfg(test)]
+    allow_fixture_ocr_for_tests: bool,
     math_snap: Option<MathSnapEngine>,
     ocr_engine: Option<SelectionOcrEngine>,
     idle_timeout: Duration,
@@ -478,6 +607,8 @@ impl MlBridge {
         Self {
             models_dir: discover_models_dir(),
             explicit_models_dir: false,
+            #[cfg(test)]
+            allow_fixture_ocr_for_tests: false,
             math_snap: None,
             ocr_engine: None,
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_UNLOAD_SECS),
@@ -489,6 +620,20 @@ impl MlBridge {
         Self {
             models_dir: Some(models_dir),
             explicit_models_dir: true,
+            #[cfg(test)]
+            allow_fixture_ocr_for_tests: false,
+            math_snap: None,
+            ocr_engine: None,
+            idle_timeout,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_fixture_ocr_for_tests(models_dir: PathBuf, idle_timeout: Duration) -> Self {
+        Self {
+            models_dir: Some(models_dir),
+            explicit_models_dir: true,
+            allow_fixture_ocr_for_tests: true,
             math_snap: None,
             ocr_engine: None,
             idle_timeout,
@@ -538,16 +683,24 @@ impl MlBridge {
     fn ensure_ocr_engine(&mut self) -> Result<&mut SelectionOcrEngine, MlError> {
         if self.ocr_engine.is_none() {
             let dir = self.models_dir.as_ref().ok_or_else(|| {
-                MlError::ModelNotFound("assets/models directory not found".to_owned())
+                MlError::ModelNotFound(
+                    "selection OCR assets directory not found; run `ml-lab/fetch_ocr_model.py --download`"
+                        .to_owned(),
+                )
             })?;
-            let full_ocr = dir.join("en_PP-OCRv4_rec_infer.onnx");
-            let fixture_ocr = dir.join("ocr_rec_fixture.onnx");
-            let model_path = if full_ocr.is_file() {
-                full_ocr
+
+            #[cfg(test)]
+            let policy = if self.allow_fixture_ocr_for_tests {
+                OcrAssetPolicy::AllowFixtureForTests
             } else {
-                fixture_ocr
+                OcrAssetPolicy::StrictPpocrV4
             };
-            let mut cfg = OcrConfig::new(model_path, dir.join("ocr_dict.txt"));
+            #[cfg(not(test))]
+            let policy = OcrAssetPolicy::StrictPpocrV4;
+
+            let (model_path, dict_path) = resolve_ocr_asset_paths(dir, policy)?;
+
+            let mut cfg = OcrConfig::new(model_path, dict_path);
             cfg.idle_timeout = self.idle_timeout;
             cfg.runtime_dylib_path = discover_ort_dylib();
             self.ocr_engine = Some(SelectionOcrEngine::new(cfg));
@@ -817,6 +970,49 @@ mod tests {
             Err(MlError::ModelNotFound(_))
         ));
         let _ = DocumentMetadata::default();
+    }
+
+    #[test]
+    fn ocr_bridge_rejects_fixture_only_dir_without_silent_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "kite_ocr_strict_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("ocr_rec_fixture.onnx"), b"stub").expect("write fixture stub");
+        std::fs::write(dir.join("ocr_dict.txt"), b"0\n1\n").expect("write fixture dict");
+
+        let mut bridge = MlBridge::with_models_dir(dir.clone(), Duration::from_secs(300));
+        let crop = vec![255_u8; 64 * 24 * 4];
+        let err = bridge
+            .recognize_ocr_crop(&crop, 64, 24, OcrDeskewMode::None)
+            .expect_err("fixture-only directory must NOT silently fall back in production mode");
+        assert!(
+            matches!(err, MlError::ModelNotFound(_)),
+            "expected ModelNotFound, got {err}"
+        );
+
+        // Even with `en_PP-OCRv4_rec_infer.onnx` present, missing `ppocr_en_dict.txt`/`en_dict.txt`
+        // must NOT silently use fixture `ocr_dict.txt`.
+        std::fs::write(dir.join("en_PP-OCRv4_rec_infer.onnx"), b"stub").expect("write ppocr stub");
+        let mut bridge2 = MlBridge::with_models_dir(dir.clone(), Duration::from_secs(300));
+        let err2 = bridge2
+            .recognize_ocr_crop(&crop, 64, 24, OcrDeskewMode::None)
+            .expect_err("PP-OCRv4 must require ppocr_en_dict.txt or en_dict.txt");
+        assert!(
+            matches!(err2, MlError::ModelNotFound(_)),
+            "expected ModelNotFound for missing dict, got {err2}"
+        );
+
+        // Opt-in test helper stays available when requested explicitly.
+        let mut fixture_bridge =
+            MlBridge::with_fixture_ocr_for_tests(dir.clone(), Duration::from_secs(300));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(
+            fixture_bridge.recognize_ocr_crop(&crop, 64, 24, OcrDeskewMode::None),
+            Err(MlError::ModelNotFound(_))
+        ));
     }
 
     #[test]

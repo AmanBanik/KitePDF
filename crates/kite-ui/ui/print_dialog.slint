@@ -192,6 +192,12 @@ export component PrintDialog inherits Rectangle {
                 root.submit-print();
                 return accept;
             }
+            if (ev.text == Key.Tab) {
+                if (root.page-range-mode == 1) {
+                    range-input.focus();
+                }
+                return accept;
+            }
             reject
         }
 

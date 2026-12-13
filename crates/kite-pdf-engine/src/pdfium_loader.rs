@@ -6,7 +6,7 @@
 //! 1. Explicit override path (`PdfEngineConfig::pdfium_dir`)
 //! 2. Runtime `KITEPDF_PDFIUM_DIR` environment variable, then compile-time `KITEPDF_PDFIUM_DIR`
 //! 3. Directory containing the current executable
-//! 4. `<ancestor>/vendor/pdfium/chromium-8179-<os>-x64/`
+//! 4. `<ancestor>/vendor/pdfium/chromium-8179-<os>-x64/` (debug/test builds only)
 //! 5. System library loader fallback
 
 use std::path::{Path, PathBuf};
@@ -75,12 +75,42 @@ fn reattach_existing_bindings() -> Pdfium {
     Pdfium::default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeScope {
+    #[cfg_attr(
+        all(not(test), debug_assertions),
+        expect(
+            dead_code,
+            reason = "Release variant is constructed in release builds and unit tests"
+        )
+    )]
+    Release,
+    #[cfg_attr(
+        all(not(test), not(debug_assertions)),
+        expect(
+            dead_code,
+            reason = "DevAndTest variant is constructed in debug and test builds"
+        )
+    )]
+    DevAndTest,
+}
+
 pub(crate) fn collect_candidate_paths(override_path: Option<&Path>) -> Vec<PathBuf> {
     let runtime_dir = std::env::var_os("KITEPDF_PDFIUM_DIR")
         .filter(|val| !val.is_empty())
         .map(PathBuf::from);
     let exe_path = std::env::current_exe().ok();
-    let cwd = std::env::current_dir().ok();
+
+    #[cfg(any(test, debug_assertions))]
+    let (scope, cwd, manifest_dir) = (
+        ProbeScope::DevAndTest,
+        std::env::current_dir().ok(),
+        option_env!("CARGO_MANIFEST_DIR"),
+    );
+
+    #[cfg(not(any(test, debug_assertions)))]
+    let (scope, cwd, manifest_dir): (ProbeScope, Option<PathBuf>, Option<&str>) =
+        (ProbeScope::Release, None, None);
 
     collect_candidate_paths_with(
         override_path,
@@ -88,7 +118,8 @@ pub(crate) fn collect_candidate_paths(override_path: Option<&Path>) -> Vec<PathB
         option_env!("KITEPDF_PDFIUM_DIR"),
         exe_path.as_deref(),
         cwd.as_deref(),
-        option_env!("CARGO_MANIFEST_DIR"),
+        manifest_dir,
+        scope,
     )
 }
 
@@ -99,6 +130,7 @@ fn collect_candidate_paths_with(
     exe_path: Option<&Path>,
     cwd: Option<&Path>,
     manifest_dir: Option<&str>,
+    scope: ProbeScope,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
@@ -122,17 +154,25 @@ fn collect_candidate_paths_with(
                 &mut candidates,
                 Pdfium::pdfium_platform_library_name_at_path(exe_dir),
             );
-            push_vendor_ancestors(&mut candidates, exe_dir);
+            match scope {
+                ProbeScope::Release => {}
+                ProbeScope::DevAndTest => push_vendor_ancestors(&mut candidates, exe_dir),
+            }
         }
     }
 
-    if let Some(cwd_dir) = cwd {
-        push_vendor_ancestors(&mut candidates, cwd_dir);
-    }
+    match scope {
+        ProbeScope::Release => {}
+        ProbeScope::DevAndTest => {
+            if let Some(cwd_dir) = cwd {
+                push_vendor_ancestors(&mut candidates, cwd_dir);
+            }
 
-    if let Some(manifest) = manifest_dir {
-        if !manifest.is_empty() {
-            push_vendor_ancestors(&mut candidates, Path::new(manifest));
+            if let Some(manifest) = manifest_dir {
+                if !manifest.is_empty() {
+                    push_vendor_ancestors(&mut candidates, Path::new(manifest));
+                }
+            }
         }
     }
 
@@ -180,19 +220,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exe_dir_follows_override_and_pdfium_dir_without_short_circuiting() {
+    fn release_scope_excludes_cwd_manifest_and_vendor_ancestors() {
         let override_dir = Path::new("/nonexistent/override");
         let runtime_dir = Path::new("/nonexistent/runtime_pdfium");
         let compile_dir = "/nonexistent/build-host/vendor/pdfium/chromium-8179-linux-x64";
         let exe_path = Path::new("/opt/kitepdf/kitepdf");
+        let cwd_dir = Path::new("/tmp/untrusted_cwd");
+        let manifest_dir = "/home/builder/KitePDF/crates/kite-pdf-engine";
 
         let candidates = collect_candidate_paths_with(
             Some(override_dir),
             Some(runtime_dir),
             Some(compile_dir),
             Some(exe_path),
-            None,
-            None,
+            Some(cwd_dir),
+            Some(manifest_dir),
+            ProbeScope::Release,
         );
 
         let expected_override = Pdfium::pdfium_platform_library_name_at_path(override_dir);
@@ -201,21 +244,79 @@ mod tests {
         let expected_exe = Pdfium::pdfium_platform_library_name_at_path(Path::new("/opt/kitepdf"));
 
         assert_eq!(
-            candidates.get(..4),
-            Some(
-                [
-                    expected_override,
-                    expected_runtime,
-                    expected_compile,
-                    expected_exe.clone(),
-                ]
-                .as_slice()
-            ),
-            "expected override -> runtime KITEPDF_PDFIUM_DIR -> compile KITEPDF_PDFIUM_DIR -> exe_dir"
+            candidates,
+            vec![
+                expected_override,
+                expected_runtime,
+                expected_compile,
+                expected_exe.clone(),
+            ],
+            "release probing must include only override -> runtime KITEPDF_PDFIUM_DIR -> compile KITEPDF_PDFIUM_DIR -> exe_dir"
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|p| p.starts_with(cwd_dir) || p.starts_with(manifest_dir)),
+            "release probing must never include CWD or manifest dir paths"
         );
         assert!(
             !expected_exe.is_file(),
             "synthetic bundle path should not exist in workspace"
+        );
+    }
+
+    #[test]
+    fn dev_and_test_scope_includes_workspace_vendor_fallbacks() {
+        let exe_path = Path::new("/workspace/target/debug/kitepdf");
+        let cwd_dir = Path::new("/workspace/sub/dir");
+        let manifest_dir = "/workspace/crates/kite-pdf-engine";
+
+        let candidates = collect_candidate_paths_with(
+            None,
+            None,
+            None,
+            Some(exe_path),
+            Some(cwd_dir),
+            Some(manifest_dir),
+            ProbeScope::DevAndTest,
+        );
+
+        let os_slug = if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        let vendor_rel = Path::new("vendor")
+            .join("pdfium")
+            .join(format!("chromium-8179-{os_slug}-x64"));
+
+        let expected_exe_dir =
+            Pdfium::pdfium_platform_library_name_at_path(Path::new("/workspace/target/debug"));
+        let expected_workspace_vendor = Pdfium::pdfium_platform_library_name_at_path(
+            &Path::new("/workspace").join(&vendor_rel),
+        );
+        let expected_cwd_vendor =
+            Pdfium::pdfium_platform_library_name_at_path(&cwd_dir.join(&vendor_rel));
+        let expected_manifest_vendor = Pdfium::pdfium_platform_library_name_at_path(
+            &Path::new(manifest_dir).join(&vendor_rel),
+        );
+
+        assert_eq!(
+            candidates.first(),
+            Some(&expected_exe_dir),
+            "exe_dir must precede vendor ancestor fallbacks"
+        );
+        assert!(
+            candidates.contains(&expected_workspace_vendor),
+            "dev/test scope must probe workspace vendor ancestors"
+        );
+        assert!(
+            candidates.contains(&expected_cwd_vendor),
+            "dev/test scope must include CWD vendor fallback"
+        );
+        assert!(
+            candidates.contains(&expected_manifest_vendor),
+            "dev/test scope must include manifest vendor fallback"
         );
     }
 }

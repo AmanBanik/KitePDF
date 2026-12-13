@@ -10,8 +10,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use kite_pdf_engine::{
-    CacheConfig, EngineError, PdfEngine, PdfEngineConfig, RenderPreset, RenderRequest, TileKey,
-    TilePriority, MAX_ZOOM_PCT, MIN_ZOOM_PCT, TILE_BYTES_RGBA8, TILE_SIZE_PX,
+    CacheConfig, EngineError, PdfEngine, PdfEngineConfig, PdfLinkTarget, RenderPreset,
+    RenderRequest, TileKey, TilePriority, MAX_ZOOM_PCT, MIN_ZOOM_PCT, TILE_BYTES_RGBA8,
+    TILE_SIZE_PX,
 };
 use lopdf::content::{Content, Operation};
 use lopdf::dictionary;
@@ -192,6 +193,7 @@ fn opens_renders_tiles_and_verifies_600_pct_tile_alignment() {
                 tile_x: tx,
                 tile_y: ty,
                 zoom_pct: 100,
+                preset,
             },
             priority: TilePriority::Visible,
             preset,
@@ -245,6 +247,7 @@ fn opens_renders_tiles_and_verifies_600_pct_tile_alignment() {
                 tile_x: 0,
                 tile_y: 0,
                 zoom_pct: 100,
+                preset: RenderPreset::TypedAcademic,
             },
             priority: TilePriority::Visible,
             preset: RenderPreset::TypedAcademic,
@@ -262,6 +265,7 @@ fn opens_renders_tiles_and_verifies_600_pct_tile_alignment() {
                 tile_x: 5,
                 tile_y: 4,
                 zoom_pct: MAX_ZOOM_PCT,
+                preset: RenderPreset::TypedAcademic,
             },
             priority: TilePriority::Visible,
             preset: RenderPreset::TypedAcademic,
@@ -388,6 +392,7 @@ fn prefetches_sliding_window_and_sheds_inactive_tabs_within_budget() {
                     tile_x: tx,
                     tile_y: 0,
                     zoom_pct: 100,
+                    preset: RenderPreset::TypedAcademic,
                 },
                 priority: TilePriority::Visible,
                 preset: RenderPreset::TypedAcademic,
@@ -529,6 +534,7 @@ fn handles_malformed_encrypted_and_out_of_bounds_inputs_without_panicking() {
                 tile_x: 0,
                 tile_y: 0,
                 zoom_pct: MIN_ZOOM_PCT - 1,
+                preset: RenderPreset::TypedAcademic,
             },
             priority: TilePriority::Visible,
             preset: RenderPreset::TypedAcademic,
@@ -628,6 +634,7 @@ fn handles_rotated_pages_and_cyclic_outlines_safely() {
                 tile_x: 1,
                 tile_y: 1,
                 zoom_pct: 100,
+                preset: RenderPreset::TypedAcademic,
             },
             priority: TilePriority::Visible,
             preset: RenderPreset::TypedAcademic,
@@ -635,4 +642,307 @@ fn handles_rotated_pages_and_cyclic_outlines_safely() {
         .expect("rotated edge tile renders");
     assert_eq!(tile.width(), 288);
     assert_eq!(tile.height(), 88);
+}
+
+#[test]
+fn presets_coexist_and_render_tile_uncached_preserves_viewport_cache() {
+    let engine = new_engine(16 * TILE_BYTES_RGBA8, 1);
+    let (doc_id, _, _) = engine
+        .open_bytes(build_test_pdf(2, OutlineMode::None), None)
+        .expect("open PDF");
+
+    let presets = [
+        RenderPreset::TypedAcademic,
+        RenderPreset::PresentationGraphics,
+        RenderPreset::ScannedNotes,
+    ];
+    let keys: Vec<TileKey> = presets
+        .iter()
+        .map(|&preset| TileKey {
+            doc_id,
+            page_index: 0,
+            tile_x: 0,
+            tile_y: 0,
+            zoom_pct: 100,
+            preset,
+        })
+        .collect();
+
+    for &key in &keys {
+        let _ = engine
+            .get_or_render_tile(RenderRequest {
+                key,
+                priority: TilePriority::Visible,
+                preset: key.preset,
+            })
+            .expect("viewport preset tile");
+    }
+
+    let before_stats = engine.cache_stats().expect("stats before uncached render");
+    assert_eq!(
+        before_stats.resident_tiles, 3,
+        "all 3 presets at identical coordinates must coexist"
+    );
+    for key in &keys {
+        assert!(engine.try_get_cached_tile(key).expect("lookup").is_some());
+    }
+
+    // Render uncached at 250% zoom -> must NOT evict 100% tiles or insert into cache.
+    let uncached_250 = engine
+        .render_tile_uncached(RenderRequest {
+            key: TileKey {
+                doc_id,
+                page_index: 0,
+                tile_x: 0,
+                tile_y: 0,
+                zoom_pct: 250,
+                preset: RenderPreset::PresentationGraphics,
+            },
+            priority: TilePriority::Visible,
+            preset: RenderPreset::PresentationGraphics,
+        })
+        .expect("250% uncached render succeeds");
+    assert_eq!(uncached_250.width(), TILE_SIZE_PX);
+    assert_eq!(uncached_250.height(), TILE_SIZE_PX);
+
+    let after_stats = engine.cache_stats().expect("stats after uncached render");
+    assert_eq!(
+        after_stats.resident_tiles, before_stats.resident_tiles,
+        "render_tile_uncached must not change resident_tiles"
+    );
+    assert_eq!(
+        after_stats.evictions, before_stats.evictions,
+        "render_tile_uncached must not trigger evictions"
+    );
+    for key in &keys {
+        assert!(
+            engine.try_get_cached_tile(key).expect("lookup").is_some(),
+            "100% {:?} tile must remain cached",
+            key.preset
+        );
+    }
+
+    engine.close_document(doc_id).expect("close doc");
+}
+
+#[test]
+fn prefetch_window_async_notifies_damage_and_provides_stale_zoom_fallback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let engine = new_engine(16 * TILE_BYTES_RGBA8, 1);
+    let (doc_id, _, _) = engine
+        .open_bytes(build_test_pdf(3, OutlineMode::None), None)
+        .expect("open PDF");
+
+    let damage_count = Arc::new(AtomicUsize::new(0));
+    let cb_counter = Arc::clone(&damage_count);
+    // Callback verifies cache mutex is NOT held by calling cache_stats inside the callback.
+    let engine_in_cb = engine.clone();
+    engine.set_damage_callback(Some(Arc::new(move || {
+        let _ = engine_in_cb.cache_stats();
+        cb_counter.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    // Render 100% page 0 tiles synchronously first via prefetch_window_async.
+    engine
+        .prefetch_window_async(doc_id, 0, 0, 100, RenderPreset::TypedAcademic)
+        .expect("async prefetch queues cleanly");
+
+    let target_key_100 = TileKey {
+        doc_id,
+        page_index: 0,
+        tile_x: 0,
+        tile_y: 0,
+        zoom_pct: 100,
+        preset: RenderPreset::TypedAcademic,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if engine
+            .try_get_cached_tile(&target_key_100)
+            .expect("cache lookup")
+            .is_some()
+            && damage_count.load(Ordering::SeqCst) > 0
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        damage_count.load(Ordering::SeqCst) > 0,
+        "damage_callback must be invoked asynchronously on prefetch"
+    );
+    assert!(
+        engine
+            .try_get_cached_tile(&target_key_100)
+            .expect("cache lookup")
+            .is_some(),
+        "async prefetch must populate 100% tile into cache"
+    );
+
+    // Before 150% tiles arrive (or before 150% replaces 100%), stale fallback for 150% returns 100% tiles.
+    let fallbacks = engine
+        .get_stale_fallback_tiles(doc_id, 0, 150, RenderPreset::TypedAcademic)
+        .expect("stale fallback query");
+    assert!(
+        !fallbacks.is_empty(),
+        "get_stale_fallback_tiles must return matching 100% preset tiles for target 150%"
+    );
+    assert!(fallbacks
+        .iter()
+        .all(|(k, _)| k.zoom_pct == 100 && k.preset == RenderPreset::TypedAcademic));
+
+    // Other presets must not leak into TypedAcademic fallback query.
+    let other_preset_fallbacks = engine
+        .get_stale_fallback_tiles(doc_id, 0, 150, RenderPreset::PresentationGraphics)
+        .expect("other preset fallback query");
+    assert!(
+        other_preset_fallbacks.is_empty(),
+        "stale fallback must be filtered by preset"
+    );
+
+    engine.set_damage_callback(None);
+    engine.close_document(doc_id).expect("close doc");
+}
+
+fn build_link_test_pdf() -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let page_tree_id = doc.new_object_id();
+    let first_page_id = doc.new_object_id();
+    let second_page_id = doc.new_object_id();
+
+    let dest_link_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![50.into(), 700.into(), 200.into(), 720.into()],
+        "Dest" => vec![second_page_id.into(), Object::Name("Fit".into())],
+    });
+    let goto_link_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![50.into(), 670.into(), 200.into(), 690.into()],
+        "A" => dictionary! {
+            "Type" => "Action",
+            "S" => "GoTo",
+            "D" => vec![second_page_id.into(), Object::Name("Fit".into())],
+        },
+    });
+    let https_link_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![50.into(), 640.into(), 250.into(), 660.into()],
+        "A" => dictionary! {
+            "Type" => "Action",
+            "S" => "URI",
+            "URI" => Object::string_literal("https://example.org/docs"),
+        },
+    });
+    let unsafe_js_link_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Link",
+        "Rect" => vec![50.into(), 580.into(), 250.into(), 600.into()],
+        "A" => dictionary! {
+            "Type" => "Action",
+            "S" => "URI",
+            "URI" => Object::string_literal("javascript:alert(1)"),
+        },
+    });
+
+    doc.objects.insert(
+        first_page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Annots" => vec![
+                dest_link_id.into(),
+                goto_link_id.into(),
+                https_link_id.into(),
+                unsafe_js_link_id.into(),
+            ],
+        }),
+    );
+    doc.objects.insert(
+        second_page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => page_tree_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+        }),
+    );
+    doc.objects.insert(
+        page_tree_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Count" => 2,
+            "Kids" => vec![first_page_id.into(), second_page_id.into()],
+        }),
+    );
+    let cat_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => page_tree_id,
+    });
+    doc.trailer.set("Root", cat_id);
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes)
+        .expect("serialize link test PDF");
+    pdf_bytes
+}
+
+#[test]
+fn extracts_page_links_and_rejects_unsafe_uri_schemes() {
+    let engine = new_engine(4 * TILE_BYTES_RGBA8, 1);
+    let pdf_bytes = build_link_test_pdf();
+
+    let (doc_id, meta, _) = engine.open_bytes(pdf_bytes, None).expect("open link PDF");
+    assert_eq!(meta.page_count, 2);
+
+    let links = engine
+        .extract_page_links(doc_id, 0)
+        .expect("extract page 0 links");
+    assert_eq!(
+        links.len(),
+        3,
+        "unsafe javascript: URI must be filtered out while keeping valid links"
+    );
+
+    assert_eq!(links[0].target, PdfLinkTarget::Page(1));
+    assert!((links[0].bounds_pt.left - 50.0).abs() < 0.01);
+    assert!((links[0].bounds_pt.top - 80.0).abs() < 0.01);
+    assert!((links[0].bounds_pt.right - 200.0).abs() < 0.01);
+    assert!((links[0].bounds_pt.bottom - 100.0).abs() < 0.01);
+
+    assert_eq!(links[1].target, PdfLinkTarget::Page(1));
+    assert!((links[1].bounds_pt.left - 50.0).abs() < 0.01);
+    assert!((links[1].bounds_pt.top - 110.0).abs() < 0.01);
+    assert!((links[1].bounds_pt.right - 200.0).abs() < 0.01);
+    assert!((links[1].bounds_pt.bottom - 130.0).abs() < 0.01);
+
+    assert_eq!(
+        links[2].target,
+        PdfLinkTarget::Uri(String::from("https://example.org/docs"))
+    );
+    assert!((links[2].bounds_pt.left - 50.0).abs() < 0.01);
+    assert!((links[2].bounds_pt.top - 140.0).abs() < 0.01);
+    assert!((links[2].bounds_pt.right - 250.0).abs() < 0.01);
+    assert!((links[2].bounds_pt.bottom - 160.0).abs() < 0.01);
+
+    assert!(
+        engine
+            .extract_page_links(doc_id, 1)
+            .expect("page 1 links")
+            .is_empty(),
+        "page 1 has no link annotations"
+    );
+    assert!(matches!(
+        engine.extract_page_links(doc_id, 99),
+        Err(EngineError::InvalidPageIndex { .. })
+    ));
+
+    engine.close_document(doc_id).expect("close link PDF");
 }

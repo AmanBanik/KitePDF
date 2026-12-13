@@ -2,6 +2,8 @@ import { KiteTheme } from "theme.slint";
 
 component PillButton inherits Rectangle {
     in property <string> label;
+    in property <string> tooltip: "";
+    in-out property <string> hover-tip: "";
     in property <bool> active: false;
     in property <bool> mono: false;
     in property <bool> enabled: true;
@@ -35,6 +37,13 @@ component PillButton inherits Rectangle {
 
     touch := TouchArea {
         mouse-cursor: root.enabled ? pointer : default;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.hover-tip = root.tooltip;
+            } else if (!self.has-hover && root.hover-tip == root.tooltip) {
+                root.hover-tip = "";
+            }
+        }
         clicked => {
             if (root.enabled) {
                 root.clicked();
@@ -156,9 +165,15 @@ export component FloatingToolbar inherits Rectangle {
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
     in property <bool> can-math-snap: false;
+    in property <bool> can-go-back: false;
+    in property <bool> can-go-forward: false;
+    in-out property <string> hover-tip: "";
 
     callback prev-page();
     callback next-page();
+    callback jump-to-page(int);
+    callback nav-back();
+    callback nav-forward();
     callback zoom-out();
     callback zoom-in();
     callback zoom-reset();
@@ -265,6 +280,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Pan";
+                    tooltip: "Browse, Select Text & Click Links";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 0 && !root.lasso-active;
                     clicked => { root.select-tool(0); }
                 }
@@ -273,6 +290,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Select";
+                    tooltip: "Select & Move Sketch Elements";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 9;
                     clicked => { root.select-tool(9); }
                 }
@@ -281,6 +300,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Ink";
+                    tooltip: "Freehand Rough Ink Pen";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 1;
                     clicked => { root.select-tool(1); }
                 }
@@ -289,6 +310,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Arrow";
+                    tooltip: "Sketch Arrow Connector";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 2;
                     clicked => { root.select-tool(2); }
                 }
@@ -297,6 +320,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Box";
+                    tooltip: "Sketch Box Rectangle";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 3;
                     clicked => { root.select-tool(3); }
                 }
@@ -305,6 +330,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Diam";
+                    tooltip: "Sketch Diamond Shape";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 4;
                     clicked => { root.select-tool(4); }
                 }
@@ -313,6 +340,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Oval";
+                    tooltip: "Sketch Ellipse Shape";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 5;
                     clicked => { root.select-tool(5); }
                 }
@@ -320,7 +349,19 @@ export component FloatingToolbar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 PillButton {
+                    label: "Callout";
+                    tooltip: "Sketch Speech Callout Bubble";
+                    hover-tip <=> root.hover-tip;
+                    active: root.active-tool == 10;
+                    clicked => { root.select-tool(10); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PillButton {
                     label: "Text";
+                    tooltip: "Place FreeText Note (Double-Click to Edit)";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 6;
                     clicked => { root.select-tool(6); }
                 }
@@ -329,6 +370,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Erase";
+                    tooltip: "Erase Sketch Strokes";
+                    hover-tip <=> root.hover-tip;
                     active: root.active-tool == 8;
                     clicked => { root.select-tool(8); }
                 }
@@ -417,6 +460,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Beautify";
+                    tooltip: "Beautify Handwritten Math / Symbols (Ctrl+M)";
+                    hover-tip <=> root.hover-tip;
                     enabled: root.can-math-snap;
                     min-w: 56px;
                     clicked => { root.math-snap-stroke(); }
@@ -426,6 +471,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: root.beautify-lasso-active ? "Box..." : "B-Box";
+                    tooltip: "Beautify Selection Box";
+                    hover-tip <=> root.hover-tip;
                     active: root.beautify-lasso-active;
                     min-w: 44px;
                     clicked => { root.toggle-beautify-lasso(); }
@@ -435,6 +482,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: root.auto-beautify ? "Auto:On" : "Auto:Off";
+                    tooltip: "Toggle Automatic Ink-to-Math Recognition";
+                    hover-tip <=> root.hover-tip;
                     active: root.auto-beautify;
                     min-w: 54px;
                     clicked => { root.toggle-auto-beautify(); }
@@ -444,6 +493,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Undo";
+                    tooltip: "Undo Sketch Action (Ctrl+Z)";
+                    hover-tip <=> root.hover-tip;
                     enabled: root.can-undo;
                     clicked => { root.undo(); }
                 }
@@ -452,6 +503,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Redo";
+                    tooltip: "Redo Sketch Action (Ctrl+Y)";
+                    hover-tip <=> root.hover-tip;
                     enabled: root.can-redo;
                     clicked => { root.redo(); }
                 }
@@ -460,6 +513,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "Save";
+                    tooltip: "Save Portable PDF (Ctrl+S / Ctrl+Shift+S As)";
+                    hover-tip <=> root.hover-tip;
                     active: true;
                     clicked => { root.save-pdf(); }
                 }
@@ -541,7 +596,35 @@ export component FloatingToolbar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 PillButton {
+                    label: "←";
+                    tooltip: "Back in Navigation History (Alt+Left)";
+                    hover-tip <=> root.hover-tip;
+                    enabled: root.can-go-back;
+                    min-w: 24px;
+                    clicked => { root.nav-back(); }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
+                    label: "→";
+                    tooltip: "Forward in Navigation History (Alt+Right)";
+                    hover-tip <=> root.hover-tip;
+                    enabled: root.can-go-forward;
+                    min-w: 24px;
+                    clicked => { root.nav-forward(); }
+                }
+            }
+
+            HairlineDivider {}
+
+            VerticalLayout {
+                alignment: center;
+                PillButton {
                     label: "‹";
+                    tooltip: "Previous Page (PgUp)";
+                    hover-tip <=> root.hover-tip;
                     min-w: 22px;
                     clicked => { root.prev-page(); }
                 }
@@ -550,13 +633,55 @@ export component FloatingToolbar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 Rectangle {
+                    property <int> synced-page: root.current-page;
+                    changed synced-page => {
+                        page-jump-input.text = root.page-count > 0 ? root.current-page : "0";
+                    }
+
                     height: 24px;
+                    border-radius: KiteTheme.radius-sm;
+                    background: page-jump-input.has-focus ? KiteTheme.sidebar-bg : transparent;
+                    border-width: page-jump-input.has-focus ? 1px : 0px;
+                    border-color: KiteTheme.focus-ring;
+
                     HorizontalLayout {
                         padding-left: 4px;
                         padding-right: 4px;
+                        spacing: 3px;
+                        alignment: center;
+
+                        Rectangle {
+                            width: 32px;
+                            height: 20px;
+                            clip: true;
+
+                            page-jump-input := TextInput {
+                                width: 100%;
+                                height: 100%;
+                                text: root.page-count > 0 ? root.current-page : "0";
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-mono;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                single-line: true;
+                                enabled: root.page-count > 0;
+
+                                accepted => {
+                                    if (self.text.is-float() && root.page-count > 0) {
+                                        let target = clamp(round(self.text.to-float()), 1, root.page-count);
+                                        root.jump-to-page(target - 1);
+                                    } else {
+                                        self.text = root.page-count > 0 ? root.current-page : "0";
+                                    }
+                                }
+                            }
+                        }
+
                         Text {
-                            text: root.page-count > 0 ? (root.current-page + " / " + root.page-count) : "0 / 0";
-                            color: KiteTheme.text-primary;
+                            text: "/ " + root.page-count;
+                            color: KiteTheme.text-secondary;
                             font-family: KiteTheme.font-mono;
                             font-size: 11px;
                             font-weight: 500;
@@ -570,6 +695,8 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: "›";
+                    tooltip: "Next Page (PgDn)";
+                    hover-tip <=> root.hover-tip;
                     min-w: 22px;
                     clicked => { root.next-page(); }
                 }

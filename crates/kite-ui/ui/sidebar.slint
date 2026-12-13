@@ -6,11 +6,15 @@ export component Sidebar inherits Rectangle {
     in property <[UiOutlineItem]> outline-items;
     in-out property <string> search-query: "";
     in property <[UiSearchHit]> search-hits;
+    in property <int> current-search-hit: 0;
     out property <bool> search-has-focus: search-input.has-focus;
 
     callback select-section(int);
     callback jump-to-page(int);
     callback run-search(string);
+    callback prev-search-hit();
+    callback next-search-hit();
+    callback jump-search-hit(int);
     callback close-sidebar();
 
     public function focus-search() {
@@ -245,6 +249,63 @@ export component Sidebar inherits Rectangle {
                     }
                 }
 
+                if (root.search-hits.length > 0): HorizontalLayout {
+                    spacing: 4px;
+                    alignment: space-between;
+
+                    Text {
+                        text: (root.current-search-hit + 1) + " / " + root.search-hits.length + " matches";
+                        color: KiteTheme.text-secondary;
+                        font-family: KiteTheme.font-mono;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 4px;
+
+                        Rectangle {
+                            width: 24px;
+                            height: 22px;
+                            border-radius: 4px;
+                            background: prev-hit-touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg;
+                            border-width: 1px;
+                            border-color: KiteTheme.hairline-strong;
+                            Text {
+                                text: "‹";
+                                color: KiteTheme.text-primary;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            prev-hit-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.prev-search-hit(); }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 24px;
+                            height: 22px;
+                            border-radius: 4px;
+                            background: next-hit-touch.has-hover ? KiteTheme.hover-bg : KiteTheme.active-tab-bg;
+                            border-width: 1px;
+                            border-color: KiteTheme.hairline-strong;
+                            Text {
+                                text: "›";
+                                color: KiteTheme.text-primary;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            next-hit-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.next-search-hit(); }
+                            }
+                        }
+                    }
+                }
+
                 Rectangle {
                     vertical-stretch: 1;
                     clip: true;
@@ -269,12 +330,13 @@ export component Sidebar inherits Rectangle {
                             width: 100%;
                             spacing: 4px;
 
-                            for hit in root.search-hits: Rectangle {
+                            for hit[idx] in root.search-hits: Rectangle {
+                                property <bool> is-current: idx == root.current-search-hit;
                                 min-height: 44px;
                                 border-radius: KiteTheme.radius-sm;
-                                background: hit-touch.has-hover ? KiteTheme.hover-bg : transparent;
+                                background: is-current ? KiteTheme.accent-soft : (hit-touch.has-hover ? KiteTheme.hover-bg : transparent);
                                 border-width: 1px;
-                                border-color: KiteTheme.hairline;
+                                border-color: is-current ? KiteTheme.accent : KiteTheme.hairline;
 
                                 VerticalLayout {
                                     padding: 7px;
@@ -290,7 +352,7 @@ export component Sidebar inherits Rectangle {
 
                                     Text {
                                         text: hit.snippet;
-                                        color: KiteTheme.text-secondary;
+                                        color: is-current ? KiteTheme.text-primary : KiteTheme.text-secondary;
                                         font-family: KiteTheme.font-sans;
                                         font-size: 11px;
                                         wrap: word-wrap;
@@ -299,7 +361,7 @@ export component Sidebar inherits Rectangle {
 
                                 hit-touch := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.jump-to-page(hit.page-index); }
+                                    clicked => { root.jump-search-hit(idx); }
                                 }
                             }
                         }

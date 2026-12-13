@@ -52,6 +52,10 @@ jobs:
         if: steps.has_cargo.outputs.exists == 'true'
         run: cargo test --workspace
 
+      - name: Verify release profile check
+        if: steps.has_cargo.outputs.exists == 'true'
+        run: cargo check --workspace --release
+
       - name: License & advisory check (Linux)
         if: runner.os == 'Linux' && steps.has_cargo.outputs.exists == 'true'
         uses: EmbarkStudios/cargo-deny-action@v2

@@ -1,7 +1,7 @@
 //! Exporting PDF pages to ECMA-376 `OpenXML` `.pptx` presentations.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
 
@@ -13,7 +13,11 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::page_export::{encode_png_rgba, render_page_at_dpi_rgba, validate_export_rgba_bytes};
+use crate::images_to_pdf::{bounded_decode_limits, MAX_DECODE_DIMENSION_PX};
+use crate::page_export::{
+    create_exclusive_temp_file, encode_png_rgba, render_page_at_dpi_rgba,
+    validate_export_rgba_bytes,
+};
 use crate::UtilsError;
 
 const EMU_PER_PT: f64 = 12_700.0;
@@ -110,7 +114,50 @@ pub fn export_pdf_to_pptx(
     let slide_width_emu = pt_to_emu_i64(first_width_pt).max(12_700);
     let slide_height_emu = pt_to_emu_i64(first_height_pt).max(12_700);
 
-    let file = File::create(output_path)?;
+    let parent_dir = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (tmp_path, file) = create_exclusive_temp_file(parent_dir, "kitepdf-pptx")?;
+
+    let write_result = write_pptx_archive(
+        file,
+        engine,
+        doc_id,
+        &doc,
+        &page_ids,
+        &page_sizes,
+        mode,
+        dpi,
+        (slide_width_emu, slide_height_emu),
+    );
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, output_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(UtilsError::Io(err));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Archive writer helper threads PDF engine, parsed doc, slide sizes, and target file cleanly"
+)]
+fn write_pptx_archive(
+    file: fs::File,
+    engine: &PdfEngine,
+    doc_id: DocId,
+    doc: &Document,
+    page_ids: &[ObjectId],
+    page_sizes: &[(f64, f64)],
+    mode: PptxExportMode,
+    dpi: u16,
+    (slide_width_emu, slide_height_emu): (i64, i64),
+) -> Result<(), UtilsError> {
     let writer = BufWriter::new(file);
     let mut zip = ZipWriter::new(writer);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -152,7 +199,7 @@ pub fn export_pdf_to_pptx(
             PptxExportMode::EditableLayoutBlocks => build_editable_slide(
                 engine,
                 doc_id,
-                &doc,
+                doc,
                 page_id,
                 page_index,
                 (page_width_pt, page_height_pt),
@@ -187,8 +234,13 @@ pub fn export_pdf_to_pptx(
         slide_width_emu,
         slide_height_emu,
     )?;
-    zip.finish()
+    let buf_writer = zip
+        .finish()
         .map_err(|err| UtilsError::ArchiveWrite(err.to_string()))?;
+    let finished_file = buf_writer
+        .into_inner()
+        .map_err(|err| UtilsError::Io(err.into_error()))?;
+    finished_file.sync_all()?;
     Ok(())
 }
 
@@ -972,53 +1024,84 @@ fn mul_matrix(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
     ]
 }
 
+fn parse_optional_positive_dim(dict: &Dictionary, key: &[u8]) -> Result<Option<u32>, UtilsError> {
+    let Ok(obj) = dict.get(key) else {
+        return Ok(None);
+    };
+    let Some(val) = obj
+        .as_i64()
+        .ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+    else {
+        return Err(UtilsError::ImageDecode(String::from(
+            "PDF image dictionary contains non-positive or invalid dimension",
+        )));
+    };
+    if val > MAX_DECODE_DIMENSION_PX {
+        return Err(UtilsError::ImageEncode(format!(
+            "PDF image dictionary dimension {val} exceeds {MAX_DECODE_DIMENSION_PX}px limit"
+        )));
+    }
+    Ok(Some(val))
+}
+
 fn decode_pdf_image_stream_to_png(
     stream: &Stream,
 ) -> Result<Option<(u32, u32, Vec<u8>)>, UtilsError> {
-    let Some(width) = stream
-        .dict
-        .get(b"Width")
-        .and_then(Object::as_i64)
-        .ok()
-        .and_then(|v| u32::try_from(v).ok())
-    else {
-        return Ok(None);
+    let dict_width = match parse_optional_positive_dim(&stream.dict, b"Width") {
+        Ok(val) => val,
+        Err(UtilsError::ImageDecode(_)) => return Ok(None),
+        Err(err) => return Err(err),
     };
-    let Some(height) = stream
-        .dict
-        .get(b"Height")
-        .and_then(Object::as_i64)
-        .ok()
-        .and_then(|v| u32::try_from(v).ok())
-    else {
-        return Ok(None);
+    let dict_height = match parse_optional_positive_dim(&stream.dict, b"Height") {
+        Ok(val) => val,
+        Err(UtilsError::ImageDecode(_)) => return Ok(None),
+        Err(err) => return Err(err),
     };
-    if width == 0 || height == 0 {
-        return Ok(None);
-    }
 
-    let _ = validate_export_rgba_bytes(width, height)?;
+    if let (Some(w), Some(h)) = (dict_width, dict_height) {
+        let _ = validate_export_rgba_bytes(w, h)?;
+    }
 
     let filters = stream.filters().unwrap_or_default();
     if filters == [b"DCTDecode".as_slice()] {
-        let Ok(reader) = ImageReader::new(Cursor::new(&stream.content)).with_guessed_format()
+        let limits = bounded_decode_limits();
+        let Ok(mut dim_reader) =
+            ImageReader::new(Cursor::new(&stream.content)).with_guessed_format()
         else {
             return Ok(None);
         };
-        let Ok((actual_w, actual_h)) = reader.into_dimensions() else {
+        dim_reader.limits(limits.clone());
+        let Ok((actual_w, actual_h)) = dim_reader.into_dimensions() else {
             return Ok(None);
         };
+        if actual_w == 0 || actual_h == 0 {
+            return Ok(None);
+        }
         let _ = validate_export_rgba_bytes(actual_w, actual_h)?;
 
-        let Ok(img) = image::load_from_memory(&stream.content) else {
+        let Ok(mut reader) = ImageReader::new(Cursor::new(&stream.content)).with_guessed_format()
+        else {
             return Ok(None);
         };
-        let (decoded_w, decoded_h) = (img.width(), img.height());
-        let _ = validate_export_rgba_bytes(decoded_w, decoded_h)?;
+        reader.limits(limits);
+        let Ok(img) = reader.decode() else {
+            return Ok(None);
+        };
         let rgba = img.to_rgba8();
+        let (decoded_w, decoded_h) = rgba.dimensions();
+        if decoded_w == 0 || decoded_h == 0 {
+            return Ok(None);
+        }
+        let _ = validate_export_rgba_bytes(decoded_w, decoded_h)?;
         let png = encode_png_rgba(rgba.as_raw(), decoded_w, decoded_h)?;
         return Ok(Some((decoded_w, decoded_h, png)));
     }
+
+    let (Some(width), Some(height)) = (dict_width, dict_height) else {
+        return Ok(None);
+    };
 
     let bpc = stream
         .dict
@@ -1061,8 +1144,10 @@ fn decode_pdf_image_stream_to_png(
     };
 
     let rgba = dyn_img.to_rgba8();
-    let png = encode_png_rgba(rgba.as_raw(), width, height)?;
-    Ok(Some((width, height, png)))
+    let (decoded_w, decoded_h) = rgba.dimensions();
+    let _ = validate_export_rgba_bytes(decoded_w, decoded_h)?;
+    let png = encode_png_rgba(rgba.as_raw(), decoded_w, decoded_h)?;
+    Ok(Some((decoded_w, decoded_h, png)))
 }
 
 #[expect(
@@ -1357,7 +1442,7 @@ const THEME_XML: &str = "\
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::io::Read;
 
     use kite_core_types::{CacheConfig, TILE_BYTES_RGBA8};
@@ -1539,5 +1624,65 @@ mod tests {
         let _ = fs::remove_file(&out_lossless);
         let _ = fs::remove_file(&out_editable);
         let _ = engine.close_document(doc_id);
+    }
+
+    #[test]
+    fn decode_pdf_image_stream_derives_actual_dims_and_rejects_oversized_dims() {
+        let mut rgb = RgbImage::new(4, 6);
+        for px in rgb.pixels_mut() {
+            *px = image::Rgb([30, 140, 210]);
+        }
+        let mut jpeg_bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 90)
+            .encode(rgb.as_raw(), 4, 6, image::ExtendedColorType::Rgb8)
+            .expect("jpeg encode");
+
+        // PDF dictionary lies (100x100) while actual JPEG is 4x6: must derive (4, 6) from rgba.dimensions().
+        let mismatched_stream = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 100,
+                "Height" => 100,
+                "Filter" => "DCTDecode",
+            },
+            jpeg_bytes.clone(),
+        );
+        let (w, h, png_bytes) = decode_pdf_image_stream_to_png(&mismatched_stream)
+            .expect("decode succeeds")
+            .expect("returns PNG");
+        assert_eq!((w, h), (4, 6));
+        let decoded_png = image::load_from_memory(&png_bytes).expect("valid PNG");
+        assert_eq!((decoded_png.width(), decoded_png.height()), (4, 6));
+
+        // Missing /Width & /Height on DCTDecode still derives (4, 6) from decoded image.
+        let omitted_dict_dims = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Filter" => "DCTDecode",
+            },
+            jpeg_bytes,
+        );
+        let (w2, h2, _) = decode_pdf_image_stream_to_png(&omitted_dict_dims)
+            .expect("decode succeeds")
+            .expect("returns PNG");
+        assert_eq!((w2, h2), (4, 6));
+
+        // Oversized PDF dictionary dimension (> 16_384) fails pre-decode.
+        let oversized_dict = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 16_385,
+                "Height" => 1,
+                "Filter" => "DCTDecode",
+            },
+            Vec::new(),
+        );
+        assert!(matches!(
+            decode_pdf_image_stream_to_png(&oversized_dict),
+            Err(UtilsError::ImageEncode(_))
+        ));
     }
 }

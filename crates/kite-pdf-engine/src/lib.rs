@@ -13,8 +13,9 @@ mod worker;
 
 pub use kite_core_types::{
     CacheConfig, DocId, DocumentMetadata, EngineError, OutlineNode, PageIndex, PageMetrics,
-    PageRectPt, RenderPreset, RenderRequest, TextCharBox, TextSearchHit, TileBitmap, TileKey,
-    TilePriority, MAX_ZOOM_PCT, MIN_ZOOM_PCT, TILE_BYTES_RGBA8, TILE_SIZE_PX,
+    PageRectPt, PdfLinkTarget, PdfPageLink, RenderPreset, RenderRequest, TextCharBox,
+    TextSearchHit, TileBitmap, TileKey, TilePriority, MAX_ZOOM_PCT, MIN_ZOOM_PCT, TILE_BYTES_RGBA8,
+    TILE_SIZE_PX,
 };
 pub use kite_tile_cache::CacheStats;
 pub use worker::{PdfEngine, PdfEngineConfig};

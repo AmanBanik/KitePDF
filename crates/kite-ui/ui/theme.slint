@@ -2,8 +2,6 @@
 // Unified across Linux and Windows without relying on deprecated native styles.
 
 import { Palette } from "std-widgets.slint";
-import "../../../assets/fonts/PatrickHand-Regular.ttf";
-import "../../../assets/fonts/Roboto-Regular.ttf";
 
 export struct UiTab {
     tab-id: int,
@@ -11,6 +9,16 @@ export struct UiTab {
     dirty: bool,
     active: bool,
     page-count: int,
+    pane-badge: string,
+}
+
+export struct UiHighlightRect {
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    // 0 = text selection, 1 = active search hit, 2 = inactive search hit
+    kind: int,
 }
 
 export struct UiOutlineItem {

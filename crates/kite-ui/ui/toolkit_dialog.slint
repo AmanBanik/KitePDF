@@ -147,6 +147,8 @@ export component ToolkitDialog inherits Rectangle {
     callback surgery-execute(string);
 
     callback images-add-files();
+    callback images-move-up(int);
+    callback images-move-down(int);
     callback images-remove(int);
     callback images-clear();
     callback images-execute(int);
@@ -154,6 +156,16 @@ export component ToolkitDialog inherits Rectangle {
     callback export-images-execute(string, int, int);
     callback export-pptx-execute(int, int);
     callback dismiss();
+
+    public function focus-dialog() {
+        key-scope.focus();
+    }
+
+    changed open => {
+        if (root.open) {
+            key-scope.focus();
+        }
+    }
 
     visible: root.open;
     width: 100%;
@@ -165,6 +177,18 @@ export component ToolkitDialog inherits Rectangle {
         width: 100%;
         height: 100%;
     }
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            reject
+        }
 
     VerticalLayout {
         width: 100%;
@@ -595,6 +619,24 @@ export component ToolkitDialog inherits Rectangle {
                                             VerticalLayout {
                                                 alignment: center;
                                                 SmallRowControl {
+                                                    label: "↑";
+                                                    enabled: idx > 0;
+                                                    clicked => { root.images-move-up(idx); }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                SmallRowControl {
+                                                    label: "↓";
+                                                    enabled: idx + 1 < root.image-files.length;
+                                                    clicked => { root.images-move-down(idx); }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                SmallRowControl {
                                                     label: "×";
                                                     danger: true;
                                                     clicked => { root.images-remove(idx); }
@@ -893,5 +935,6 @@ export component ToolkitDialog inherits Rectangle {
                 }
             }
         }
+    }
     }
 }

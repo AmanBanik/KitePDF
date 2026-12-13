@@ -20,8 +20,8 @@ pub use cv::{
     estimate_skew_angle_deg, ScanFilterConfig,
 };
 pub use selection_ocr::{
-    ctc_greedy_decode, preprocess_ocr_patch, OcrConfig, OcrRecognition, SelectionOcrEngine,
-    DEFAULT_IDLE_UNLOAD_SECS,
+    ctc_greedy_decode, preprocess_ocr_patch, segment_text_lines, OcrConfig, OcrRecognition,
+    SelectionOcrEngine, DEFAULT_IDLE_UNLOAD_SECS,
 };
 pub use stroke_snap::{
     normalize_online_stroke, MathSnapEngine, MathSnapResult, SnapCandidate, StrokeSample,

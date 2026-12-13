@@ -1,5 +1,6 @@
 import {
     KiteTheme,
+    UiHighlightRect,
     UiPageCard,
     UiSketchPath,
     UiSketchText,
@@ -30,6 +31,7 @@ export component SplitPane inherits Rectangle {
     in-out property <length> primary-scroll-y: 0px;
     in property <[UiPageCard]> primary-pages;
     in property <[UiTile]> primary-tiles;
+    in property <[UiHighlightRect]> primary-highlights;
     in property <[UiSketchPath]> primary-sketch-paths;
     in property <[UiSketchText]> primary-sketch-texts;
     in property <[UiSketchPath]> primary-live-paths;
@@ -41,6 +43,7 @@ export component SplitPane inherits Rectangle {
     in-out property <length> secondary-scroll-y: 0px;
     in property <[UiPageCard]> secondary-pages;
     in property <[UiTile]> secondary-tiles;
+    in property <[UiHighlightRect]> secondary-highlights;
     in property <[UiSketchPath]> secondary-sketch-paths;
     in property <[UiSketchText]> secondary-sketch-texts;
     in property <[UiSketchPath]> secondary-live-paths;
@@ -49,6 +52,7 @@ export component SplitPane inherits Rectangle {
     callback scroll-changed(int, length);
     callback scroll-x-changed(int, length);
     callback pinch-zoomed(int, float, length, length);
+    callback wheel-zoomed(int, float, length, length);
     callback viewport-resized(int, length, length);
     callback split-ratio-changed(float);
     callback lasso-completed(int, length, length, length, length);
@@ -78,6 +82,7 @@ export component SplitPane inherits Rectangle {
         scroll-y <=> root.primary-scroll-y;
         pages: root.primary-pages;
         tiles: root.primary-tiles;
+        highlights: root.primary-highlights;
         sketch-paths: root.primary-sketch-paths;
         sketch-texts: root.primary-sketch-texts;
         live-sketch-paths: root.primary-live-paths;
@@ -103,6 +108,7 @@ export component SplitPane inherits Rectangle {
         scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
         scroll-x-changed(id, sx) => { root.scroll-x-changed(id, sx); }
         pinch-zoomed(id, s, cx, cy) => { root.pinch-zoomed(id, s, cx, cy); }
+        wheel-zoomed(id, dy, cx, cy) => { root.wheel-zoomed(id, dy, cx, cy); }
         viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
         lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
         pointer-input(id, ev, x, y) => { root.pointer-input(id, ev, x, y); }
@@ -158,6 +164,7 @@ export component SplitPane inherits Rectangle {
         scroll-y <=> root.secondary-scroll-y;
         pages: root.secondary-pages;
         tiles: root.secondary-tiles;
+        highlights: root.secondary-highlights;
         sketch-paths: root.secondary-sketch-paths;
         sketch-texts: root.secondary-sketch-texts;
         live-sketch-paths: root.secondary-live-paths;
@@ -187,6 +194,7 @@ export component SplitPane inherits Rectangle {
         scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
         scroll-x-changed(id, sx) => { root.scroll-x-changed(id, sx); }
         pinch-zoomed(id, s, cx, cy) => { root.pinch-zoomed(id, s, cx, cy); }
+        wheel-zoomed(id, dy, cx, cy) => { root.wheel-zoomed(id, dy, cx, cy); }
         viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
         lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
         pointer-input(id, ev, x, y) => { root.pointer-input(id, ev, x, y); }

@@ -1,5 +1,6 @@
 import {
     KiteTheme,
+    UiHighlightRect,
     UiOutlineItem,
     UiPageCard,
     UiPinSnippet,
@@ -24,6 +25,7 @@ import { PrintDialog } from "print_dialog.slint";
 
 export {
     KiteTheme,
+    UiHighlightRect,
     UiOutlineItem,
     UiPageCard,
     UiPinSnippet,
@@ -52,6 +54,11 @@ export component MainWindow inherits Window {
     in property <[UiOutlineItem]> outline-items;
     in-out property <string> search-query: "";
     in property <[UiSearchHit]> search-hits;
+    in property <int> current-search-hit: 0;
+    in property <bool> can-go-back: false;
+    in property <bool> can-go-forward: false;
+    in property <string> clipboard-text: "";
+    in-out property <string> hover-tip: "";
 
     in property <bool> zen-mode: false;
     in property <bool> split-active: false;
@@ -99,12 +106,13 @@ export component MainWindow inherits Window {
     in property <string> setup-status-message: "";
     // Keyboard shortcuts & gestures modal state
     in-out property <bool> shortcuts-dialog-open: false;
-    // Dirty-tab / exit confirmation prompt state
+    // Dirty-tab, exit, external-link, and crash-recovery confirmation prompt state
     in property <bool> confirm-dialog-open: false;
     in property <string> confirm-title: "Unsaved Changes";
     in property <string> confirm-body: "";
     in property <string> confirm-save-label: "Save";
     in property <string> confirm-discard-label: "Discard";
+    in property <string> confirm-cancel-label: "Cancel";
     // Print options modal state
     in-out property <bool> print-dialog-open: false;
     in property <string> print-doc-title: "";
@@ -158,6 +166,7 @@ export component MainWindow inherits Window {
     in-out property <length> primary-scroll-y: 0px;
     in property <[UiPageCard]> primary-pages;
     in property <[UiTile]> primary-tiles;
+    in property <[UiHighlightRect]> primary-highlights;
     in property <[UiSketchPath]> primary-sketch-paths;
     in property <[UiSketchText]> primary-sketch-texts;
     in property <[UiSketchPath]> primary-live-paths;
@@ -170,6 +179,7 @@ export component MainWindow inherits Window {
     in-out property <length> secondary-scroll-y: 0px;
     in property <[UiPageCard]> secondary-pages;
     in property <[UiTile]> secondary-tiles;
+    in property <[UiHighlightRect]> secondary-highlights;
     in property <[UiSketchPath]> secondary-sketch-paths;
     in property <[UiSketchText]> secondary-sketch-texts;
     in property <[UiSketchPath]> secondary-live-paths;
@@ -184,6 +194,8 @@ export component MainWindow inherits Window {
     callback open-pdf();
     callback open-recent-file(int);
     callback save-pdf();
+    callback save-pdf-as();
+    callback copy-selection();
     callback toggle-split();
     callback toggle-sidebar();
     callback toggle-theme();
@@ -200,6 +212,12 @@ export component MainWindow inherits Window {
     callback select-sidebar-section(int);
     callback jump-to-page(int);
     callback run-search(string);
+    callback prev-search-hit();
+    callback next-search-hit();
+    callback jump-search-hit(int);
+    callback nav-back();
+    callback nav-forward();
+    callback page-scroll-step(int);
 
     callback prev-page();
     callback next-page();
@@ -212,6 +230,7 @@ export component MainWindow inherits Window {
     callback rotate-cw();
     callback set-preset(int);
     callback toggle-lasso();
+    callback cancel-lasso();
     callback toggle-ocr-lasso();
     callback toggle-beautify-lasso();
     callback toggle-auto-beautify();
@@ -219,8 +238,14 @@ export component MainWindow inherits Window {
     callback toggle-page-dark();
     callback math-snap-stroke();
     callback dismiss-ocr-result();
+    callback dismiss-status-banner();
     callback copy-ocr-result();
     callback print-doc();
+
+    public function copy-to-clipboard() {
+        copy-buffer.select-all();
+        copy-buffer.copy();
+    }
 
     // Sketch-Vector & 2-in-1 Stylus callbacks
     callback select-tool(int);
@@ -245,7 +270,9 @@ export component MainWindow inherits Window {
     callback scroll-changed(int, length);
     callback scroll-x-changed(int, length);
     callback pinch-zoomed(int, float, length, length);
+    callback wheel-zoomed(int, float, length, length);
     callback viewport-resized(int, length, length);
+    callback tile-cache-damaged();
     callback confirm-save();
     callback confirm-discard();
     callback confirm-cancel();
@@ -278,6 +305,8 @@ export component MainWindow inherits Window {
     callback toolkit-merge-execute();
     callback toolkit-surgery-execute(string);
     callback toolkit-images-add();
+    callback toolkit-images-move-up(int);
+    callback toolkit-images-move-down(int);
     callback toolkit-images-remove(int);
     callback toolkit-images-clear();
     callback toolkit-images-execute(int);
@@ -317,6 +346,40 @@ export component MainWindow inherits Window {
         }
     }
 
+    changed setup-dialog-open => {
+        if (root.setup-dialog-open) {
+            setup-dialog.focus-dialog();
+        } else {
+            key-handler.focus();
+        }
+    }
+
+    changed toolkit-dialog-open => {
+        if (root.toolkit-dialog-open) {
+            toolkit-dialog.focus-dialog();
+        } else {
+            key-handler.focus();
+        }
+    }
+
+    changed shortcuts-dialog-open => {
+        if (root.shortcuts-dialog-open) {
+            shortcuts-dialog.focus-dialog();
+        } else {
+            key-handler.focus();
+        }
+    }
+
+    // Offscreen clipboard bridge for Ctrl+C selected PDF text
+    copy-buffer := TextInput {
+        x: -1000px;
+        y: -1000px;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        text: root.clipboard-text;
+    }
+
     key-handler := FocusScope {
         width: 100%;
         height: 100%;
@@ -328,6 +391,10 @@ export component MainWindow inherits Window {
         KeyBinding {
             keys: @keys(Control + "s");
             activated => { root.save-pdf(); }
+        }
+        KeyBinding {
+            keys: @keys(Control + Shift + "s");
+            activated => { root.save-pdf-as(); }
         }
         KeyBinding {
             keys: @keys(Control + "z");
@@ -381,6 +448,10 @@ export component MainWindow inherits Window {
             activated => { root.zoom-out(); }
         }
         KeyBinding {
+            keys: @keys(Control + "0");
+            activated => { root.zoom-reset(); }
+        }
+        KeyBinding {
             keys: @keys(Control + Shift + "l");
             activated => { root.open-protect-dialog(); }
         }
@@ -402,12 +473,71 @@ export component MainWindow inherits Window {
                 && !root.text-editor-open
                 && !root.password-dialog-open
                 && !root.toolkit-dialog-open
+                && !root.setup-dialog-open
+                && !root.shortcuts-dialog-open
                 && !root.confirm-dialog-open
                 && !root.print-dialog-open
                 && !(root.sidebar-open && root.sidebar-section == 1 && sidebar.search-has-focus))
             {
                 root.delete-selected-element();
                 return accept;
+            }
+            if (event.modifiers.control && !event.modifiers.alt && (event.text == "c" || event.text == "C")
+                && !root.text-editor-open
+                && !root.password-dialog-open
+                && !root.toolkit-dialog-open
+                && !root.setup-dialog-open
+                && !root.shortcuts-dialog-open
+                && !root.confirm-dialog-open
+                && !root.print-dialog-open
+                && !(root.sidebar-open && root.sidebar-section == 1 && sidebar.search-has-focus))
+            {
+                root.copy-selection();
+                return accept;
+            }
+            if (event.modifiers.alt && !event.modifiers.control && !event.modifiers.meta
+                && !root.password-dialog-open
+                && !root.toolkit-dialog-open
+                && !root.setup-dialog-open
+                && !root.shortcuts-dialog-open
+                && !root.confirm-dialog-open
+                && !root.print-dialog-open)
+            {
+                if (event.text == Key.LeftArrow) {
+                    root.nav-back();
+                    return accept;
+                }
+                if (event.text == Key.RightArrow) {
+                    root.nav-forward();
+                    return accept;
+                }
+            }
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !root.text-editor-open
+                && !root.password-dialog-open
+                && !root.toolkit-dialog-open
+                && !root.setup-dialog-open
+                && !root.shortcuts-dialog-open
+                && !root.confirm-dialog-open
+                && !root.print-dialog-open
+                && !(root.sidebar-open && root.sidebar-section == 1 && sidebar.search-has-focus))
+            {
+                if (event.text == Key.PageUp) {
+                    root.page-scroll-step(0);
+                    return accept;
+                }
+                if (event.text == Key.PageDown) {
+                    root.page-scroll-step(1);
+                    return accept;
+                }
+                if (event.text == Key.Home) {
+                    root.page-scroll-step(2);
+                    return accept;
+                }
+                if (event.text == Key.End) {
+                    root.page-scroll-step(3);
+                    return accept;
+                }
             }
             if (event.text == Key.F1) {
                 root.shortcuts-dialog-open = !root.shortcuts-dialog-open;
@@ -434,12 +564,10 @@ export component MainWindow inherits Window {
                     root.dismiss-toolkit-dialog();
                     return accept;
                 }
-            }
-            if (event.text == Key.Tab && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
-                root.toggle-zen();
-                return accept;
-            }
-            if (event.text == Key.Escape) {
+                if (root.setup-dialog-open) {
+                    root.dismiss-setup-dialog();
+                    return accept;
+                }
                 if (root.radial-open) {
                     root.radial-dismiss();
                     return accept;
@@ -448,8 +576,12 @@ export component MainWindow inherits Window {
                     root.cancel-text-annotation();
                     return accept;
                 }
-                if (root.lasso-active) {
-                    root.toggle-lasso();
+                if (root.lasso-active || root.ocr-lasso-active || root.beautify-lasso-active) {
+                    root.cancel-lasso();
+                    return accept;
+                }
+                if (root.ocr-result-text != "") {
+                    root.dismiss-ocr-result();
                     return accept;
                 }
                 if (root.zen-mode) {
@@ -472,6 +604,7 @@ export component MainWindow inherits Window {
                 dark-mode: KiteTheme.dark-mode;
                 theme-mode: root.theme-mode;
                 accent-idx: root.accent-idx;
+                hover-tip <=> root.hover-tip;
 
                 select-tab(id) => { root.select-tab(id); }
                 close-tab(id) => { root.close-tab(id); }
@@ -495,6 +628,7 @@ export component MainWindow inherits Window {
                     outline-items: root.outline-items;
                     search-query <=> root.search-query;
                     search-hits: root.search-hits;
+                    current-search-hit: root.current-search-hit;
 
                     select-section(sec) => {
                         root.sidebar-section = sec;
@@ -502,6 +636,9 @@ export component MainWindow inherits Window {
                     }
                     jump-to-page(pg) => { root.jump-to-page(pg); }
                     run-search(q) => { root.run-search(q); }
+                    prev-search-hit => { root.prev-search-hit(); }
+                    next-search-hit => { root.next-search-hit(); }
+                    jump-search-hit(idx) => { root.jump-search-hit(idx); }
                     close-sidebar => { root.toggle-sidebar(); }
                 }
 
@@ -531,6 +668,7 @@ export component MainWindow inherits Window {
                         primary-scroll-y <=> root.primary-scroll-y;
                         primary-pages: root.primary-pages;
                         primary-tiles: root.primary-tiles;
+                        primary-highlights: root.primary-highlights;
                         primary-sketch-paths: root.primary-sketch-paths;
                         primary-sketch-texts: root.primary-sketch-texts;
                         primary-live-paths: root.primary-live-paths;
@@ -544,6 +682,7 @@ export component MainWindow inherits Window {
                         secondary-scroll-y <=> root.secondary-scroll-y;
                         secondary-pages: root.secondary-pages;
                         secondary-tiles: root.secondary-tiles;
+                        secondary-highlights: root.secondary-highlights;
                         secondary-sketch-paths: root.secondary-sketch-paths;
                         secondary-sketch-texts: root.secondary-sketch-texts;
                         secondary-live-paths: root.secondary-live-paths;
@@ -553,6 +692,7 @@ export component MainWindow inherits Window {
                         scroll-changed(id, sy) => { root.scroll-changed(id, sy); }
                         scroll-x-changed(id, sx) => { root.scroll-x-changed(id, sx); }
                         pinch-zoomed(id, s, cx, cy) => { root.pinch-zoomed(id, s, cx, cy); }
+                        wheel-zoomed(id, dy, cx, cy) => { root.wheel-zoomed(id, dy, cx, cy); }
                         viewport-resized(id, w, h) => { root.viewport-resized(id, w, h); }
                         split-ratio-changed(r) => { root.split-ratio-changed(r); }
                         lasso-completed(id, x, y, w, h) => { root.lasso-completed(id, x, y, w, h); }
@@ -595,22 +735,77 @@ export component MainWindow inherits Window {
                         dismiss => { root.radial-dismiss(); }
                     }
 
-                    // Subtle status notification pill (e.g. error/save/print/pin feedback)
+                    // Subtle closable word-wrapped status notification pill
                     if (root.status-banner != ""): Rectangle {
                         x: (parent.width - self.width) / 2;
                         y: 12px;
-                        width: banner-txt.preferred-width + 24px;
-                        height: 28px;
+                        width: min(parent.width - 32px, max(160px, banner-row.preferred-width));
+                        min-height: 30px;
                         border-radius: KiteTheme.radius-md;
                         background: KiteTheme.elevated-bg;
                         border-width: 1px;
                         border-color: KiteTheme.hairline-strong;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-color: KiteTheme.paper-shadow;
 
-                        banner-txt := Text {
-                            text: root.status-banner;
-                            color: KiteTheme.text-primary;
+                        banner-row := HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 8px;
+                            alignment: center;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.status-banner;
+                                color: KiteTheme.text-primary;
+                                font-family: KiteTheme.font-sans;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 4px;
+                                background: banner-close-touch.has-hover ? KiteTheme.hover-bg : transparent;
+
+                                Text {
+                                    text: "×";
+                                    color: KiteTheme.text-secondary;
+                                    font-family: KiteTheme.font-sans;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                banner-close-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.dismiss-status-banner(); }
+                                }
+                            }
+                        }
+                    }
+
+                    // Non-clipping hover tooltip pill above floating toolbar
+                    if (root.hover-tip != ""): Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: root.zen-mode ? 16px : max(12px, parent.height - toolbar-float.height - self.height - 22px);
+                        width: min(parent.width - 48px, tip-txt.preferred-width + 20px);
+                        height: 24px;
+                        border-radius: KiteTheme.radius-sm;
+                        background: KiteTheme.elevated-bg;
+                        border-width: 1px;
+                        border-color: KiteTheme.hairline-strong;
+
+                        tip-txt := Text {
+                            text: root.hover-tip;
+                            color: KiteTheme.text-secondary;
                             font-family: KiteTheme.font-sans;
-                            font-size: 11px;
+                            font-size: 10px;
+                            font-weight: 500;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -735,9 +930,15 @@ export component MainWindow inherits Window {
                         sketch-seed: root.sketch-seed;
                         can-undo: root.can-undo;
                         can-redo: root.can-redo;
+                        can-go-back: root.can-go-back;
+                        can-go-forward: root.can-go-forward;
+                        hover-tip <=> root.hover-tip;
 
                         prev-page => { root.prev-page(); }
                         next-page => { root.next-page(); }
+                        jump-to-page(pg) => { root.jump-to-page(pg); }
+                        nav-back => { root.nav-back(); }
+                        nav-forward => { root.nav-forward(); }
                         zoom-out => { root.zoom-out(); }
                         zoom-in => { root.zoom-in(); }
                         zoom-reset => { root.zoom-reset(); }
@@ -797,7 +998,7 @@ export component MainWindow inherits Window {
             dismiss => { root.dismiss-password-dialog(); }
         }
 
-        ToolkitDialog {
+        toolkit-dialog := ToolkitDialog {
             open: root.toolkit-dialog-open;
             active-tab <=> root.toolkit-active-tab;
             has-active-doc: root.page-count > 0;
@@ -823,6 +1024,8 @@ export component MainWindow inherits Window {
             merge-execute => { root.toolkit-merge-execute(); }
             surgery-execute(spec) => { root.toolkit-surgery-execute(spec); }
             images-add-files => { root.toolkit-images-add(); }
+            images-move-up(idx) => { root.toolkit-images-move-up(idx); }
+            images-move-down(idx) => { root.toolkit-images-move-down(idx); }
             images-remove(idx) => { root.toolkit-images-remove(idx); }
             images-clear => { root.toolkit-images-clear(); }
             images-execute(preset) => { root.toolkit-images-execute(preset); }
@@ -835,7 +1038,7 @@ export component MainWindow inherits Window {
             dismiss => { root.dismiss-toolkit-dialog(); }
         }
 
-        SetupPreviewDialog {
+        setup-dialog := SetupPreviewDialog {
             open: root.setup-dialog-open;
             theme-mode: root.theme-mode;
             accent-idx: root.accent-idx;
@@ -847,7 +1050,7 @@ export component MainWindow inherits Window {
             dismiss => { root.dismiss-setup-dialog(); }
         }
 
-        ShortcutsDialog {
+        shortcuts-dialog := ShortcutsDialog {
             open: root.shortcuts-dialog-open;
             dismiss => { root.dismiss-shortcuts-dialog(); }
         }
@@ -873,6 +1076,7 @@ export component MainWindow inherits Window {
             body-text: root.confirm-body;
             save-label: root.confirm-save-label;
             discard-label: root.confirm-discard-label;
+            cancel-label: root.confirm-cancel-label;
 
             save-clicked => { root.confirm-save(); }
             discard-clicked => { root.confirm-discard(); }

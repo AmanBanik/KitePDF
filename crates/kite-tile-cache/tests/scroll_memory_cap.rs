@@ -14,7 +14,8 @@ static ALLOC: dhat::Alloc = dhat::Alloc;
 use kite_core_types::{DEFAULT_CACHE_BUDGET_BYTES, DEFAULT_WINDOW_RADIUS};
 #[cfg(not(miri))]
 use kite_tile_cache::{
-    PageIndex, SlidingWindowTileCache, TileBitmap, TileKey, TILE_BYTES_RGBA8, TILE_SIZE_PX,
+    PageIndex, RenderPreset, SlidingWindowTileCache, TileBitmap, TileKey, TILE_BYTES_RGBA8,
+    TILE_SIZE_PX,
 };
 
 #[cfg(not(miri))]
@@ -58,6 +59,7 @@ fn scroll_workload() {
                         tile_x: tx,
                         tile_y: ty,
                         zoom_pct: 100,
+                        preset: RenderPreset::TypedAcademic,
                     };
                     if cache.peek(&key).is_none() {
                         let inserted = cache.insert(key, full_tile(fill));
@@ -86,6 +88,7 @@ fn scroll_workload() {
                         tile_x: tx,
                         tile_y: ty,
                         zoom_pct: 150,
+                        preset: RenderPreset::TypedAcademic,
                     };
                     let inserted = cache.insert_and_replace_stale_zoom(key, full_tile(zoom_fill));
                     assert!(inserted, "1 MiB zoomed tile must fit in 48 MiB budget");

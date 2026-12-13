@@ -40,6 +40,16 @@ export component ShortcutsDialog inherits Rectangle {
     in property <bool> open: false;
     callback dismiss();
 
+    public function focus-dialog() {
+        key-scope.focus();
+    }
+
+    changed open => {
+        if (root.open) {
+            key-scope.focus();
+        }
+    }
+
     visible: root.open;
     width: 100%;
     height: 100%;
@@ -48,6 +58,18 @@ export component ShortcutsDialog inherits Rectangle {
     TouchArea {
         clicked => { root.dismiss(); }
     }
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(ev) => {
+            if (ev.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            reject
+        }
 
     HorizontalLayout {
         alignment: center;
@@ -104,17 +126,18 @@ export component ShortcutsDialog inherits Rectangle {
                         background: KiteTheme.hairline;
                     }
 
-                    ShortcutRow { keys: "Ctrl + O / S"; desc: "Open PDF / Save portable annotated PDF"; }
-                    ShortcutRow { keys: "Ctrl + P"; desc: "Print document"; }
+                    ShortcutRow { keys: "Ctrl + O / S"; desc: "Open PDF / Save portable PDF in place"; }
+                    ShortcutRow { keys: "Ctrl + Shift + S"; desc: "Save PDF As (choose new file path)"; }
+                    ShortcutRow { keys: "Ctrl + C / P"; desc: "Copy selected text / Print document"; }
                     ShortcutRow { keys: "Ctrl + F / B"; desc: "Find in document / Toggle outline sidebar"; }
+                    ShortcutRow { keys: "Alt + Left / Right"; desc: "Jump back / forward in navigation history"; }
                     ShortcutRow { keys: "Ctrl + \\"; desc: "Toggle split-pane comparison view"; }
                     ShortcutRow { keys: "Ctrl + Z / Y"; desc: "Undo / Redo sketches & Beautify Writing"; }
-                    ShortcutRow { keys: "Ctrl + + / -"; desc: "Zoom in / Zoom out"; }
+                    ShortcutRow { keys: "Ctrl + + / - / 0"; desc: "Zoom in / out / reset (or Ctrl+Scroll)"; }
                     ShortcutRow { keys: "Ctrl + M"; desc: "Beautify selected or current-page ink"; }
                     ShortcutRow { keys: "Ctrl + Shift + O"; desc: "On-demand Selection OCR lasso"; }
-                    ShortcutRow { keys: "Ctrl + Shift + L"; desc: "AES-256 PDF Lock / Passcode dialog"; }
-                    ShortcutRow { keys: "Ctrl + Shift + T"; desc: "Offline Document Toolkit (Merge/Split/PPTX)"; }
-                    ShortcutRow { keys: "Right-Click / Pen"; desc: "Radial tool wheel + Beautify & Auto-Ink"; }
+                    ShortcutRow { keys: "Ctrl + Shift + L / T"; desc: "AES-256 Lock / Offline Document Toolkit"; }
+                    ShortcutRow { keys: "Right-Click / DblClick"; desc: "Radial tool wheel / Edit Text or Callout"; }
                     ShortcutRow { keys: "F11 / F1 / Esc"; desc: "Zen mode / Shortcuts help / Dismiss overlay"; }
 
                     HorizontalLayout {
@@ -146,5 +169,6 @@ export component ShortcutsDialog inherits Rectangle {
                 }
             }
         }
+    }
     }
 }

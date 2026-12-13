@@ -1,6 +1,8 @@
 //! Damage-driven page layout calculation, visible `512x512` tile composition,
 //! and high-DPI Exam-Mode Pin Snippet bitmap capture.
 
+use std::collections::{HashMap, VecDeque};
+
 use image::RgbaImage;
 use kite_core_types::{
     DocId, EngineError, PageIndex, PageMetrics, PageRectPt, ReadingMode, RenderPreset,
@@ -269,8 +271,115 @@ pub fn compose_visible_tiles(
     )
 }
 
+/// Default maximum number of rotated and CV-filtered Slint [`Image`] handles cached in memory.
+pub const DEFAULT_TILE_IMAGE_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ProcessedTileKey {
+    tile: TileKey,
+    rotation_steps_cw: u8,
+    filters: TileFilterOptions,
+}
+
+/// Bounded FIFO cache for rotated and CV-filtered Slint [`Image`] tile textures.
+///
+/// Prevents per-frame recomputation of `deskew_image`, `enhance_scanned_page`,
+/// `diagram_preserving_dark_mode`, and CPU pixel rotation across steady pan/scroll ticks.
+#[derive(Debug)]
+pub struct TileImageCache {
+    max_entries: usize,
+    entries: HashMap<ProcessedTileKey, Image>,
+    fifo: VecDeque<ProcessedTileKey>,
+}
+
+impl Default for TileImageCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_TILE_IMAGE_CACHE_ENTRIES)
+    }
+}
+
+impl TileImageCache {
+    /// Constructs a bounded [`TileImageCache`] retaining up to `max_entries` Slint images.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            fifo: VecDeque::new(),
+        }
+    }
+
+    /// Returns the number of cached processed tile images.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no processed tile images are cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Evicts cached images for `doc_id` outside `[min_visible - radius, max_visible + radius]`.
+    pub fn evict_outside_window(
+        &mut self,
+        doc_id: DocId,
+        min_visible: PageIndex,
+        max_visible: PageIndex,
+        radius: u32,
+    ) {
+        let low = min_visible.saturating_sub(radius);
+        let high = max_visible.saturating_add(radius);
+        let entries = &mut self.entries;
+        self.fifo.retain(|k| {
+            let keep =
+                k.tile.doc_id != doc_id || (k.tile.page_index >= low && k.tile.page_index <= high);
+            if !keep {
+                entries.remove(k);
+            }
+            keep
+        });
+    }
+
+    /// Removes all cached images associated with `doc_id`.
+    pub fn remove_doc(&mut self, doc_id: DocId) {
+        let entries = &mut self.entries;
+        self.fifo.retain(|k| {
+            let keep = k.tile.doc_id != doc_id;
+            if !keep {
+                entries.remove(k);
+            }
+            keep
+        });
+    }
+
+    /// Clears all cached processed tile images.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.fifo.clear();
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: ProcessedTileKey,
+        build: impl FnOnce() -> Image,
+    ) -> Image {
+        if let Some(existing) = self.entries.get(&key) {
+            return existing.clone();
+        }
+        let image = build();
+        while self.fifo.len() >= self.max_entries {
+            let Some(oldest) = self.fifo.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, image.clone());
+        self.fifo.push_back(key);
+        image
+    }
+}
+
 /// Optional pure-Rust classical CV filters applied per visible tile during composition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TileFilterOptions {
     /// Gamma contrast + neutral background whitening for faint/dingy scanned notes.
     pub scan_clean: bool,
@@ -356,17 +465,167 @@ struct TileCullRect {
     bottom: f32,
 }
 
-fn compose_layout_tiles(
-    engine: &PdfEngine,
+fn image_for_tile(
+    bitmap: &TileBitmap,
+    key: TileKey,
+    rot: u8,
+    filters: TileFilterOptions,
+    mut image_cache: Option<&mut TileImageCache>,
+) -> Image {
+    if let Some(ref mut cache) = image_cache {
+        let processed_key = ProcessedTileKey {
+            tile: key,
+            rotation_steps_cw: rot,
+            filters,
+        };
+        cache.get_or_insert_with(processed_key, || {
+            bitmap_to_filtered_rotated_slint_image(bitmap, rot, filters)
+        })
+    } else {
+        bitmap_to_filtered_rotated_slint_image(bitmap, rot, filters)
+    }
+}
+
+struct PageComposeCtx<'a> {
+    engine: &'a PdfEngine,
     doc_id: DocId,
-    layout: &PageLayoutRect,
+    layout: &'a PageLayoutRect,
     cull: TileCullRect,
     config: TileComposeConfig,
+}
+
+struct MissedTileSpec {
+    key: TileKey,
+    x_px: f32,
+    y_px: f32,
+    width_px: u32,
+    height_px: u32,
+}
+
+fn push_stale_fallback_tiles(
+    ctx: &PageComposeCtx<'_>,
+    raw_page_px: (u32, u32),
+    image_cache: &mut Option<&mut TileImageCache>,
+    tiles: &mut Vec<ComposedTile>,
+) -> Result<bool, UiError> {
+    let (raw_px_w, raw_px_h) = raw_page_px;
+    let rot = ctx.config.rotation_steps_cw % 4;
+    let stale = ctx.engine.get_stale_fallback_tiles(
+        ctx.doc_id,
+        ctx.layout.page_index,
+        ctx.config.zoom_pct,
+        ctx.config.preset,
+    )?;
+    if stale.is_empty() {
+        return Ok(false);
+    }
+
+    let mut emitted_any = false;
+    for (stale_key, stale_bmp) in stale {
+        let zoom_ratio = f32::from(ctx.config.zoom_pct) / f32::from(stale_key.zoom_pct.max(1));
+        if !zoom_ratio.is_finite() || zoom_ratio <= 0.0 {
+            continue;
+        }
+        let stale_raw_w = positive_rounded_u32(u32_to_f32_px(raw_px_w) / zoom_ratio);
+        let stale_raw_h = positive_rounded_u32(u32_to_f32_px(raw_px_h) / zoom_ratio);
+        let stale_raw_x = u32::from(stale_key.tile_x).saturating_mul(TILE_SIZE_PX);
+        let stale_raw_y = u32::from(stale_key.tile_y).saturating_mul(TILE_SIZE_PX);
+        let (stale_disp_x, stale_disp_y, stale_disp_w, stale_disp_h) = rotated_subrect(
+            stale_raw_x,
+            stale_raw_y,
+            stale_bmp.width(),
+            stale_bmp.height(),
+            stale_raw_w,
+            stale_raw_h,
+            rot,
+        );
+
+        let disp_total_w = if rot % 2 == 1 {
+            u32_to_f32_px(stale_raw_h)
+        } else {
+            u32_to_f32_px(stale_raw_w)
+        };
+        let disp_total_h = if rot % 2 == 1 {
+            u32_to_f32_px(stale_raw_w)
+        } else {
+            u32_to_f32_px(stale_raw_h)
+        };
+        let scale_x = ctx.layout.width_px / disp_total_w.max(1.0);
+        let scale_y = ctx.layout.height_px / disp_total_h.max(1.0);
+
+        let screen_left = ctx.layout.x_px + u32_to_f32_px(stale_disp_x) * scale_x;
+        let screen_top = ctx.layout.y_px + u32_to_f32_px(stale_disp_y) * scale_y;
+        let width_px = u32_to_f32_px(stale_disp_w) * scale_x;
+        let height_px = u32_to_f32_px(stale_disp_h) * scale_y;
+        if screen_top + height_px <= ctx.cull.top
+            || screen_top >= ctx.cull.bottom
+            || screen_left + width_px <= ctx.cull.left
+            || screen_left >= ctx.cull.right
+        {
+            continue;
+        }
+
+        let image = image_for_tile(
+            &stale_bmp,
+            stale_key,
+            rot,
+            ctx.config.filters,
+            image_cache.as_deref_mut(),
+        );
+        tiles.push(ComposedTile {
+            key: stale_key,
+            x_px: screen_left,
+            y_px: screen_top,
+            width_px,
+            height_px,
+            image,
+        });
+        emitted_any = true;
+    }
+
+    Ok(emitted_any)
+}
+
+fn render_missed_tiles_sync(
+    ctx: &PageComposeCtx<'_>,
+    missed: Vec<MissedTileSpec>,
+    image_cache: &mut Option<&mut TileImageCache>,
     tiles: &mut Vec<ComposedTile>,
 ) -> Result<(), UiError> {
-    let rot = config.rotation_steps_cw % 4;
-    let disp_px_w = positive_rounded_u32(layout.width_px);
-    let disp_px_h = positive_rounded_u32(layout.height_px);
+    let rot = ctx.config.rotation_steps_cw % 4;
+    for spec in missed {
+        let bitmap = ctx.engine.get_or_render_tile(RenderRequest {
+            key: spec.key,
+            priority: TilePriority::Visible,
+            preset: ctx.config.preset,
+        })?;
+        let image = image_for_tile(
+            &bitmap,
+            spec.key,
+            rot,
+            ctx.config.filters,
+            image_cache.as_deref_mut(),
+        );
+        tiles.push(ComposedTile {
+            key: spec.key,
+            x_px: spec.x_px,
+            y_px: spec.y_px,
+            width_px: u32_to_f32_px(spec.width_px),
+            height_px: u32_to_f32_px(spec.height_px),
+            image,
+        });
+    }
+    Ok(())
+}
+
+fn compose_layout_tiles(
+    ctx: &PageComposeCtx<'_>,
+    mut image_cache: Option<&mut TileImageCache>,
+    tiles: &mut Vec<ComposedTile>,
+) -> Result<(), UiError> {
+    let rot = ctx.config.rotation_steps_cw % 4;
+    let disp_px_w = positive_rounded_u32(ctx.layout.width_px);
+    let disp_px_h = positive_rounded_u32(ctx.layout.height_px);
     let (raw_px_w, raw_px_h) = if rot % 2 == 1 {
         (disp_px_h, disp_px_w)
     } else {
@@ -375,6 +634,8 @@ fn compose_layout_tiles(
 
     let cols = raw_px_w.div_ceil(TILE_SIZE_PX);
     let rows = raw_px_h.div_ceil(TILE_SIZE_PX);
+    let mut cached_hits: Vec<ComposedTile> = Vec::new();
+    let mut missed_tiles: Vec<MissedTileSpec> = Vec::new();
 
     for row in 0..rows {
         let Ok(row_u16) = u16::try_from(row) else {
@@ -392,43 +653,83 @@ fn compose_layout_tiles(
             let (disp_x, disp_y, disp_w, disp_h) =
                 rotated_subrect(raw_x, raw_y, raw_w, raw_h, raw_px_w, raw_px_h, rot);
 
-            let tile_screen_left = layout.x_px + u32_to_f32_px(disp_x);
+            let tile_screen_left = ctx.layout.x_px + u32_to_f32_px(disp_x);
             let tile_screen_right = tile_screen_left + u32_to_f32_px(disp_w);
-            let tile_screen_top = layout.y_px + u32_to_f32_px(disp_y);
+            let tile_screen_top = ctx.layout.y_px + u32_to_f32_px(disp_y);
             let tile_screen_bottom = tile_screen_top + u32_to_f32_px(disp_h);
-            if tile_screen_bottom <= cull.top
-                || tile_screen_top >= cull.bottom
-                || tile_screen_right <= cull.left
-                || tile_screen_left >= cull.right
+            if tile_screen_bottom <= ctx.cull.top
+                || tile_screen_top >= ctx.cull.bottom
+                || tile_screen_right <= ctx.cull.left
+                || tile_screen_left >= ctx.cull.right
             {
                 continue;
             }
 
             let key = TileKey {
-                doc_id,
-                page_index: layout.page_index,
+                doc_id: ctx.doc_id,
+                page_index: ctx.layout.page_index,
                 tile_x: col_u16,
                 tile_y: row_u16,
-                zoom_pct: config.zoom_pct,
+                zoom_pct: ctx.config.zoom_pct,
+                preset: ctx.config.preset,
             };
-            let bitmap = engine.get_or_render_tile(RenderRequest {
-                key,
-                priority: TilePriority::Visible,
-                preset: config.preset,
-            })?;
 
-            let image = bitmap_to_filtered_rotated_slint_image(&bitmap, rot, config.filters);
-            tiles.push(ComposedTile {
-                key,
-                x_px: tile_screen_left,
-                y_px: tile_screen_top,
-                width_px: u32_to_f32_px(disp_w),
-                height_px: u32_to_f32_px(disp_h),
-                image,
-            });
+            if let Some(bitmap) = ctx.engine.try_get_cached_tile(&key)? {
+                let image = image_for_tile(
+                    &bitmap,
+                    key,
+                    rot,
+                    ctx.config.filters,
+                    image_cache.as_deref_mut(),
+                );
+                cached_hits.push(ComposedTile {
+                    key,
+                    x_px: tile_screen_left,
+                    y_px: tile_screen_top,
+                    width_px: u32_to_f32_px(disp_w),
+                    height_px: u32_to_f32_px(disp_h),
+                    image,
+                });
+            } else {
+                missed_tiles.push(MissedTileSpec {
+                    key,
+                    x_px: tile_screen_left,
+                    y_px: tile_screen_top,
+                    width_px: disp_w,
+                    height_px: disp_h,
+                });
+            }
         }
     }
+
+    if !missed_tiles.is_empty()
+        && !push_stale_fallback_tiles(ctx, (raw_px_w, raw_px_h), &mut image_cache, tiles)?
+    {
+        render_missed_tiles_sync(ctx, missed_tiles, &mut image_cache, tiles)?;
+    }
+
+    tiles.extend(cached_hits);
     Ok(())
+}
+
+/// Composes visible `512x512` PDF tiles intersecting the 2D `viewport` window,
+/// culling off-screen pages and off-screen tile columns/rows before rasterization.
+///
+/// Reuses filtered/rotated Slint [`Image`] handles from `image_cache` on repeat frames,
+/// renders scaled stale-zoom fallback tiles during active zoom without blocking, and triggers
+/// non-blocking `viewport ± 2` background prefetching.
+///
+/// # Errors
+/// Returns [`UiError::Engine`] if `PDFium` fails to rasterize a visible tile or `doc_id` is invalid.
+pub fn compose_visible_tiles_in_viewport_cached(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    layouts: &[PageLayoutRect],
+    viewport: ViewportWindow,
+    config: TileComposeConfig,
+    image_cache: &mut TileImageCache,
+) -> Result<Vec<ComposedTile>, UiError> {
+    compose_visible_tiles_inner(engine, doc_id, layouts, viewport, config, Some(image_cache))
 }
 
 /// Composes visible `512x512` PDF tiles intersecting the 2D `viewport` window,
@@ -445,6 +746,17 @@ pub fn compose_visible_tiles_in_viewport(
     layouts: &[PageLayoutRect],
     viewport: ViewportWindow,
     config: TileComposeConfig,
+) -> Result<Vec<ComposedTile>, UiError> {
+    compose_visible_tiles_inner(engine, doc_id, layouts, viewport, config, None)
+}
+
+fn compose_visible_tiles_inner(
+    engine: &PdfEngine,
+    doc_id: DocId,
+    layouts: &[PageLayoutRect],
+    viewport: ViewportWindow,
+    config: TileComposeConfig,
+    mut image_cache: Option<&mut TileImageCache>,
 ) -> Result<Vec<ComposedTile>, UiError> {
     if layouts.is_empty()
         || !viewport.width_px.is_finite()
@@ -495,12 +807,25 @@ pub fn compose_visible_tiles_in_viewport(
 
         min_vis = Some(min_vis.map_or(layout.page_index, |m| m.min(layout.page_index)));
         max_vis = Some(max_vis.map_or(layout.page_index, |m| m.max(layout.page_index)));
-        compose_layout_tiles(engine, doc_id, layout, cull, config, &mut tiles)?;
+        compose_layout_tiles(
+            &PageComposeCtx {
+                engine,
+                doc_id,
+                layout,
+                cull,
+                config,
+            },
+            image_cache.as_deref_mut(),
+            &mut tiles,
+        )?;
     }
 
     if let (Some(min_p), Some(max_p)) = (min_vis, max_vis) {
         let _ = engine.evict_outside_window(doc_id, min_p, max_p);
-        let _ = engine.prefetch_window(doc_id, min_p, max_p, config.zoom_pct, config.preset);
+        if let Some(cache) = image_cache {
+            cache.evict_outside_window(doc_id, min_p, max_p, 2);
+        }
+        let _ = engine.prefetch_window_async(doc_id, min_p, max_p, config.zoom_pct, config.preset);
     }
 
     Ok(tiles)
@@ -567,12 +892,13 @@ pub fn capture_region_rgba_with_options(
                     tile_x: col_u16,
                     tile_y: row_u16,
                     zoom_pct: PIN_CAPTURE_ZOOM_PCT,
+                    preset,
                 },
                 priority: TilePriority::Visible,
                 preset,
             };
 
-            let bitmap = match engine.get_or_render_tile(req) {
+            let bitmap = match engine.render_tile_uncached(req) {
                 Ok(bmp) => bmp,
                 Err(EngineError::InvalidBitmapDimensions { .. }) => continue,
                 Err(err) => return Err(UiError::Engine(err)),
@@ -724,6 +1050,9 @@ fn bitmap_to_filtered_rotated_slint_image(
     };
 
     if filters.scan_clean {
+        if let Ok(deskewed) = deskew_image(&img, 10.0) {
+            img = deskewed;
+        }
         if let Ok(cleaned) = enhance_scanned_page(&img, 1.25, 228) {
             img = cleaned;
         }
@@ -1063,6 +1392,196 @@ mod tests {
         assert!(
             offscreen_tiles.is_empty(),
             "offscreen horizontal scroll culls entire page"
+        );
+    }
+
+    #[test]
+    fn tile_image_cache_caches_filtered_deskewed_and_rotated_images() {
+        use kite_pdf_engine::PdfEngineConfig;
+
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let (doc_id, _meta, pages) = engine
+            .open_bytes(build_single_page_pdf(600, 800), None)
+            .expect("open synthetic pdf");
+        let (layouts, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 100, 1, 900.0);
+        let vp = ViewportWindow {
+            scroll_x_px: 0.0,
+            scroll_y_px: 0.0,
+            width_px: 900.0,
+            height_px: 700.0,
+        };
+        let cfg = TileComposeConfig {
+            zoom_pct: 100,
+            preset: RenderPreset::ScannedNotes,
+            rotation_steps_cw: 1,
+            filters: TileFilterOptions {
+                scan_clean: true,
+                page_dark_mode: true,
+            },
+        };
+        let mut cache = TileImageCache::new(8);
+
+        let first = compose_visible_tiles_in_viewport_cached(
+            &engine, doc_id, &layouts, vp, cfg, &mut cache,
+        )
+        .expect("compose cached filtered tiles");
+        assert!(!first.is_empty(), "filtered composition yields tiles");
+        let cached_after_first = cache.len();
+        assert_eq!(cached_after_first, first.len());
+
+        let second = compose_visible_tiles_in_viewport_cached(
+            &engine, doc_id, &layouts, vp, cfg, &mut cache,
+        )
+        .expect("compose cached hit pass");
+        assert_eq!(second.len(), first.len());
+        assert_eq!(
+            cache.len(),
+            cached_after_first,
+            "second pass hits TileImageCache cleanly without duplicate insertions"
+        );
+    }
+
+    #[test]
+    fn uncached_pin_capture_preserves_100_pct_viewport_cache() {
+        use kite_pdf_engine::PdfEngineConfig;
+
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let (doc_id, _meta, pages) = engine
+            .open_bytes(build_single_page_pdf(600, 800), None)
+            .expect("open synthetic pdf");
+        let vp = ViewportWindow {
+            scroll_x_px: 0.0,
+            scroll_y_px: 0.0,
+            width_px: 900.0,
+            height_px: 900.0,
+        };
+        let mut img_cache = TileImageCache::default();
+        let (layouts_100, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 100, 0, 900.0);
+        let cfg_100 = TileComposeConfig {
+            zoom_pct: 100,
+            preset: RenderPreset::TypedAcademic,
+            rotation_steps_cw: 0,
+            filters: TileFilterOptions::default(),
+        };
+        let tiles_100 = compose_visible_tiles_in_viewport_cached(
+            &engine,
+            doc_id,
+            &layouts_100,
+            vp,
+            cfg_100,
+            &mut img_cache,
+        )
+        .expect("compose initial 100% tiles");
+        assert!(!tiles_100.is_empty());
+
+        let _ = capture_region_rgba_with_options(
+            &engine,
+            doc_id,
+            0,
+            PageRectPt {
+                left: 20.0,
+                top: 20.0,
+                right: 180.0,
+                bottom: 180.0,
+            },
+            RenderPreset::TypedAcademic,
+            0,
+            TileFilterOptions::default(),
+        )
+        .expect("uncached 250% capture succeeds");
+
+        for tile in &tiles_100 {
+            assert!(
+                engine
+                    .try_get_cached_tile(&tile.key)
+                    .expect("cache lock")
+                    .is_some(),
+                "uncached 250% capture must preserve 100% viewport tile {:?}",
+                tile.key
+            );
+        }
+    }
+
+    #[test]
+    fn active_zoom_serves_stale_fallback_and_fires_async_damage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use kite_pdf_engine::PdfEngineConfig;
+
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let (doc_id, _meta, pages) = engine
+            .open_bytes(build_single_page_pdf(600, 800), None)
+            .expect("open synthetic pdf");
+
+        let damage_hits = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&damage_hits);
+        engine.set_damage_callback(Some(Arc::new(move || {
+            counter_clone.fetch_add(1, Ordering::Relaxed);
+        })));
+
+        let vp = ViewportWindow {
+            scroll_x_px: 0.0,
+            scroll_y_px: 0.0,
+            width_px: 900.0,
+            height_px: 900.0,
+        };
+        let mut img_cache = TileImageCache::default();
+
+        let (layouts_100, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 100, 0, 900.0);
+        let cfg_100 = TileComposeConfig {
+            zoom_pct: 100,
+            preset: RenderPreset::TypedAcademic,
+            rotation_steps_cw: 0,
+            filters: TileFilterOptions::default(),
+        };
+        let tiles_100 = compose_visible_tiles_in_viewport_cached(
+            &engine,
+            doc_id,
+            &layouts_100,
+            vp,
+            cfg_100,
+            &mut img_cache,
+        )
+        .expect("compose initial 100% tiles");
+
+        let (layouts_150, _) = compute_page_layouts(&pages, ReadingMode::Continuous, 150, 0, 900.0);
+        let cfg_150 = TileComposeConfig {
+            zoom_pct: 150,
+            preset: RenderPreset::TypedAcademic,
+            rotation_steps_cw: 0,
+            filters: TileFilterOptions::default(),
+        };
+        let fallback_pass = compose_visible_tiles_in_viewport_cached(
+            &engine,
+            doc_id,
+            &layouts_150,
+            vp,
+            cfg_150,
+            &mut img_cache,
+        )
+        .expect("active zoom returns fallback tiles");
+        assert_eq!(fallback_pass.len(), tiles_100.len());
+        assert!(fallback_pass.iter().all(|t| t.key.zoom_pct == 100));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && damage_hits.load(Ordering::Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let crisp_pass = compose_visible_tiles_in_viewport_cached(
+            &engine,
+            doc_id,
+            &layouts_150,
+            vp,
+            cfg_150,
+            &mut img_cache,
+        )
+        .expect("recompose crisp 150% tiles");
+        assert!(
+            crisp_pass.iter().all(|t| t.key.zoom_pct == 150),
+            "after async damage wakeup, crisp 150% tiles replace fallback"
         );
     }
 }

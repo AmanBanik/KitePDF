@@ -17,7 +17,12 @@ MODELS_DIR = ML_LAB_DIR.parent / "assets" / "models"
 if str(ML_LAB_DIR) not in sys.path:
     sys.path.insert(0, str(ML_LAB_DIR))
 
-from fetch_ocr_model import FIXTURE_DICT, build_ocr_fixture  # noqa: E402
+from fetch_ocr_model import (  # noqa: E402
+    FIXTURE_DICT,
+    PPOCR_V4_EN_DICT,
+    build_ocr_fixture,
+    write_ppocr_en_dict,
+)
 from stroke_features import (  # noqa: E402
     NUM_CHANNELS,
     SEQUENCE_LEN,
@@ -123,3 +128,14 @@ def test_ocr_fixture_contract_runs_across_widths(exported_models: Path) -> None:
         assert logits.shape[0] == 1
         assert logits.shape[2] == len(dict_lines) + 1
         assert logits.shape[1] >= 1
+
+
+def test_ppocr_v4_dictionary_matches_97_class_contract(tmp_path: Path) -> None:
+    dict_path = write_ppocr_en_dict(tmp_path)
+    lines = [line for line in dict_path.read_text(encoding="utf-8").splitlines() if line != ""]
+    assert len(PPOCR_V4_EN_DICT) == 96
+    assert len(lines) == 96
+    # Index 0 in PP-OCRv4 logits is CTC blank, leaving 96 entries for [1, T, 97] logits.
+    assert len(lines) + 1 == 97
+    assert lines[-2:] == [" ", " "]
+    assert len(set(lines[:-1])) == 95

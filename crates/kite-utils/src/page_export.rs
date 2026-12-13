@@ -1,7 +1,10 @@
 //! Bounded-memory single-page tiled rendering and export to `PNG`, `WebP`, and `JPEG`.
 
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::imageops::FilterType;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
@@ -19,6 +22,8 @@ const DPI_AT_MAX_ZOOM: f64 = 432.0;
 
 /// Maximum RGBA8 pixel buffer size (`256 MiB`, or `64M` pixels) permitted per exported page or image.
 pub const MAX_EXPORT_RGBA_BYTES: usize = 256 * 1024 * 1024;
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Target raster image format for [`export_pages_as_images`].
 #[non_exhaustive]
@@ -48,7 +53,7 @@ pub struct ExportPagesOptions {
 /// Renders a single PDF page at `dpi` (`72..=600`) into an RGBA8 pixel buffer.
 ///
 /// Subdivides pages larger than `512x512` pixels into tiles through
-/// [`PdfEngine::get_or_render_tile`] and stitches only the requested single page in RAM.
+/// [`PdfEngine::render_tile_uncached`] and stitches only the requested single page in RAM.
 /// For resolutions above `432 DPI` (which corresponds to `600%` [`MAX_ZOOM_PCT`]),
 /// renders at `600%` and upscales with `Lanczos3` to the exact `dpi` pixel dimensions.
 ///
@@ -259,17 +264,69 @@ pub fn export_pages_as_images(
         ExportImageFormat::Jpeg => "jpg",
     };
 
+    let mut seen_pages = HashSet::with_capacity(opts.pages.len());
     let mut written = Vec::with_capacity(opts.pages.len());
     for &page_index in &opts.pages {
+        if !seen_pages.insert(page_index) {
+            continue;
+        }
         let (width, height, rgba) = render_page_at_dpi_rgba(engine, doc_id, page_index, opts.dpi)?;
         let encoded = encode_rgba_buffer(&rgba, width, height, opts.format, opts.jpeg_quality)?;
         let filename = format!("page_{}.{ext}", page_index.saturating_add(1));
         let path = out_dir.join(filename);
-        fs::write(&path, &encoded)?;
+        write_bytes_atomically(out_dir, &path, &encoded, "kitepdf-page")?;
         written.push(path);
     }
 
     Ok(written)
+}
+
+pub(crate) fn create_exclusive_temp_file(
+    dir: &Path,
+    prefix: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{prefix}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file",
+    ))
+}
+
+fn write_bytes_atomically(
+    dir: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+    prefix: &str,
+) -> std::io::Result<()> {
+    let (tmp_path, mut file) = create_exclusive_temp_file(dir, prefix)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(crate) fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, UtilsError> {
@@ -345,11 +402,12 @@ fn fetch_tile(
             tile_x,
             tile_y,
             zoom_pct,
+            preset: RenderPreset::PresentationGraphics,
         },
         priority: TilePriority::Visible,
         preset: RenderPreset::PresentationGraphics,
     };
-    engine.get_or_render_tile(req).map_err(UtilsError::from)
+    engine.render_tile_uncached(req).map_err(UtilsError::from)
 }
 
 fn blit_tile(
@@ -587,5 +645,49 @@ mod tests {
             validate_export_rgba_bytes(u32::MAX, 2),
             Err(UtilsError::ImageEncode(_))
         ));
+    }
+
+    #[test]
+    fn export_pages_deduplicates_preserving_first_seen_order_and_leaves_no_temp_files() {
+        let engine = new_test_engine();
+        let (doc_id, _meta, _metrics) = engine
+            .open_bytes(build_two_page_pdf(), None)
+            .expect("open PDF");
+
+        let out_dir =
+            std::env::temp_dir().join(format!("kitepdf-export-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_dir);
+
+        let paths = export_pages_as_images(
+            &engine,
+            doc_id,
+            &ExportPagesOptions {
+                pages: vec![1, 0, 1, 0, 1],
+                dpi: 72,
+                format: ExportImageFormat::Png,
+                jpeg_quality: 85,
+            },
+            &out_dir,
+        )
+        .expect("export deduplicated pages");
+
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            paths[0].file_name().and_then(|n| n.to_str()),
+            Some("page_2.png")
+        );
+        assert_eq!(
+            paths[1].file_name().and_then(|n| n.to_str()),
+            Some("page_1.png")
+        );
+
+        let entries: Vec<_> = fs::read_dir(&out_dir)
+            .expect("read out_dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 2);
+
+        let _ = fs::remove_dir_all(&out_dir);
+        let _ = engine.close_document(doc_id);
     }
 }

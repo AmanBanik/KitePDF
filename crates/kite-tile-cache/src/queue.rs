@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use kite_core_types::{DocId, PageIndex, RenderRequest, TileKey, TilePriority};
+use kite_core_types::{DocId, PageIndex, RenderPreset, RenderRequest, TileKey, TilePriority};
 
 /// Deduplicating priority queue for [`RenderRequest`] work items.
 ///
@@ -125,6 +125,21 @@ impl TilePriorityQueue {
         })
     }
 
+    /// Cancels all queued requests for `doc_id` whose `zoom_pct` or `preset` differs from
+    /// `(keep_zoom_pct, keep_preset)`.
+    ///
+    /// Returns the number of cancelled requests.
+    pub fn cancel_stale_scale_for_doc(
+        &mut self,
+        doc_id: DocId,
+        keep_zoom_pct: u16,
+        keep_preset: RenderPreset,
+    ) -> usize {
+        self.cancel_where(|key| {
+            key.doc_id == doc_id && (key.zoom_pct != keep_zoom_pct || key.preset != keep_preset)
+        })
+    }
+
     /// Cancels all queued requests belonging to `doc_id`.
     ///
     /// Returns the number of cancelled requests.
@@ -175,6 +190,7 @@ mod tests {
                 tile_x,
                 tile_y: 0,
                 zoom_pct: 100,
+                preset,
             },
             priority,
             preset,
@@ -258,6 +274,7 @@ mod tests {
             tile_x: 0,
             tile_y: 0,
             zoom_pct: 100,
+            preset: RenderPreset::TypedAcademic,
         };
         let key_b = TileKey {
             doc_id: 1,
@@ -265,6 +282,7 @@ mod tests {
             tile_x: 1,
             tile_y: 0,
             zoom_pct: 100,
+            preset: RenderPreset::TypedAcademic,
         };
 
         // Queue key_a as PrefetchOuter, then key_b as PrefetchNear
@@ -376,6 +394,7 @@ mod tests {
                 tile_x: 0,
                 tile_y: 0,
                 zoom_pct: 100,
+                preset: RenderPreset::TypedAcademic,
             };
             assert!(
                 !queue.contains(&key),
@@ -393,6 +412,80 @@ mod tests {
 
         queue.clear();
         assert!(queue.is_empty(), "clear must empty the queue");
+    }
+
+    #[test]
+    fn cancels_stale_scale_and_separates_presets_in_queue() {
+        let mut queue = TilePriorityQueue::new();
+
+        let doc1_100_typed = RenderRequest {
+            key: TileKey {
+                doc_id: 1,
+                page_index: 0,
+                tile_x: 0,
+                tile_y: 0,
+                zoom_pct: 100,
+                preset: RenderPreset::TypedAcademic,
+            },
+            priority: TilePriority::Visible,
+            preset: RenderPreset::TypedAcademic,
+        };
+        let doc1_100_slides = RenderRequest {
+            key: TileKey {
+                doc_id: 1,
+                page_index: 0,
+                tile_x: 0,
+                tile_y: 0,
+                zoom_pct: 100,
+                preset: RenderPreset::PresentationGraphics,
+            },
+            priority: TilePriority::Visible,
+            preset: RenderPreset::PresentationGraphics,
+        };
+        let doc1_150_slides = RenderRequest {
+            key: TileKey {
+                doc_id: 1,
+                page_index: 0,
+                tile_x: 0,
+                tile_y: 0,
+                zoom_pct: 150,
+                preset: RenderPreset::PresentationGraphics,
+            },
+            priority: TilePriority::Visible,
+            preset: RenderPreset::PresentationGraphics,
+        };
+        let doc2_100_typed = RenderRequest {
+            key: TileKey {
+                doc_id: 2,
+                page_index: 0,
+                tile_x: 0,
+                tile_y: 0,
+                zoom_pct: 100,
+                preset: RenderPreset::TypedAcademic,
+            },
+            priority: TilePriority::Visible,
+            preset: RenderPreset::TypedAcademic,
+        };
+
+        queue.push(doc1_100_typed);
+        queue.push(doc1_100_slides);
+        queue.push(doc1_150_slides);
+        queue.push(doc2_100_typed);
+        assert_eq!(
+            queue.len(),
+            4,
+            "distinct presets and zooms must not collide"
+        );
+
+        let cancelled =
+            queue.cancel_stale_scale_for_doc(1, 150, RenderPreset::PresentationGraphics);
+        assert_eq!(
+            cancelled, 2,
+            "should cancel doc1 100% typed and 100% slides requests"
+        );
+        assert_eq!(queue.len(), 2);
+        assert!(queue.contains(&doc1_150_slides.key));
+        assert!(queue.contains(&doc2_100_typed.key));
     }
 
     #[test]

@@ -2,6 +2,8 @@ import { KiteTheme, UiTab } from "theme.slint";
 
 component ChromeIconButton inherits Rectangle {
     in property <string> label;
+    in property <string> tooltip: "";
+    in-out property <string> hover-tip: "";
     in property <bool> active: false;
     in property <color> active-color: KiteTheme.accent;
     in property <length> min-w: 30px;
@@ -33,6 +35,13 @@ component ChromeIconButton inherits Rectangle {
 
     touch := TouchArea {
         mouse-cursor: pointer;
+        changed has-hover => {
+            if (self.has-hover && root.tooltip != "") {
+                root.hover-tip = root.tooltip;
+            } else if (!self.has-hover && root.hover-tip == root.tooltip) {
+                root.hover-tip = "";
+            }
+        }
         clicked => { root.clicked(); }
     }
 }
@@ -44,6 +53,7 @@ export component TabBar inherits Rectangle {
     in property <bool> dark-mode: true;
     in property <int> theme-mode: 0;
     in property <int> accent-idx: 0;
+    in-out property <string> hover-tip: "";
 
     callback select-tab(int);
     callback close-tab(int);
@@ -70,6 +80,8 @@ export component TabBar inherits Rectangle {
             alignment: center;
             ChromeIconButton {
                 label: "Sidebar";
+                tooltip: "Toggle Outline & Search Sidebar (Ctrl+B)";
+                hover-tip <=> root.hover-tip;
                 active: root.sidebar-open;
                 clicked => { root.toggle-sidebar(); }
             }
@@ -124,15 +136,32 @@ export component TabBar inherits Rectangle {
         }
 
         // Scrollable / flexible pill tab strip
-        Rectangle {
+        tab-scroll-clip := Rectangle {
             horizontal-stretch: 1;
             clip: true;
 
-            Flickable {
+            tab-scroll := Flickable {
                 width: 100%;
                 height: 100%;
-                interactive: false;
+                interactive: true;
                 content-width: strip-row.preferred-width;
+
+                TouchArea {
+                    width: parent.width;
+                    height: parent.height;
+                    scroll-event(ev) => {
+                        let d = ev.delta-x != 0px ? ev.delta-x : ev.delta-y;
+                        if (d != 0px && strip-row.preferred-width > tab-scroll-clip.width) {
+                            tab-scroll.content-x = clamp(
+                                tab-scroll.content-x + d,
+                                min(0px, tab-scroll-clip.width - strip-row.preferred-width),
+                                0px
+                            );
+                            return accept;
+                        }
+                        reject
+                    }
+                }
 
                 strip-row := HorizontalLayout {
                     height: 100%;
@@ -210,6 +239,32 @@ export component TabBar inherits Rectangle {
                                 vertical-alignment: center;
                             }
 
+                            if (tab.pane-badge != ""): VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 16px;
+                                    min-width: 22px;
+                                    border-radius: 4px;
+                                    background: KiteTheme.accent-soft;
+                                    border-width: 1px;
+                                    border-color: KiteTheme.accent;
+
+                                    HorizontalLayout {
+                                        padding-left: 4px;
+                                        padding-right: 4px;
+                                        alignment: center;
+                                        Text {
+                                            text: tab.pane-badge;
+                                            color: KiteTheme.accent;
+                                            font-family: KiteTheme.font-mono;
+                                            font-size: 9px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
                             VerticalLayout {
                                 alignment: center;
                                 close-btn := Rectangle {
@@ -266,6 +321,8 @@ export component TabBar inherits Rectangle {
             alignment: center;
             ChromeIconButton {
                 label: "Split";
+                tooltip: "Toggle Split Pane View (Ctrl+\\)";
+                hover-tip <=> root.hover-tip;
                 active: root.split-active;
                 clicked => { root.toggle-split(); }
             }
@@ -291,6 +348,13 @@ export component TabBar inherits Rectangle {
 
                 accent-touch := TouchArea {
                     mouse-cursor: pointer;
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            root.hover-tip = "Cycle Adaptive Accent Palette";
+                        } else if (root.hover-tip == "Cycle Adaptive Accent Palette") {
+                            root.hover-tip = "";
+                        }
+                    }
                     clicked => { root.cycle-accent(); }
                 }
             }
@@ -301,6 +365,8 @@ export component TabBar inherits Rectangle {
             alignment: center;
             ChromeIconButton {
                 label: "Themes";
+                tooltip: "Appearance, Palettes & Setup Preview";
+                hover-tip <=> root.hover-tip;
                 min-w: 54px;
                 clicked => { root.open-setup-dialog(); }
             }
@@ -311,6 +377,8 @@ export component TabBar inherits Rectangle {
             alignment: center;
             ChromeIconButton {
                 label: "?";
+                tooltip: "Keyboard Shortcuts & Gestures (F1)";
+                hover-tip <=> root.hover-tip;
                 min-w: 28px;
                 clicked => { root.open-shortcuts-dialog(); }
             }
@@ -321,6 +389,8 @@ export component TabBar inherits Rectangle {
             alignment: center;
             ChromeIconButton {
                 label: root.theme-mode == 0 ? "Auto" : (root.theme-mode == 1 ? "Light" : "Dark");
+                tooltip: "Cycle Theme Mode (System / Light / Dark)";
+                hover-tip <=> root.hover-tip;
                 active: root.theme-mode != 0;
                 min-w: 44px;
                 clicked => { root.toggle-theme(); }

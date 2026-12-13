@@ -6,11 +6,14 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use kite_core_types::{
-    EngineError, OutlineNode, PageIndex, PageRectPt, PinSnippetSpec, Point2D, ReadingMode,
-    RenderPreset, Rgba8, TextSearchHit, ZoomMode, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
+    DocId, EngineError, OutlineNode, PageIndex, PageRectPt, PdfLinkTarget, PdfPageLink,
+    PinSnippetSpec, Point2D, ReadingMode, RenderPreset, Rgba8, TextCharBox, TextSearchHit,
+    ZoomMode, MAX_ZOOM_PCT, MIN_ZOOM_PCT,
 };
 use kite_crypto::{validate_and_wrap, CryptoError, EncryptOptions, PdfPermissions, ProtectionMode};
 use kite_pdf_engine::{PdfEngine, PdfEngineConfig};
@@ -52,16 +55,17 @@ mod slint_generated {
 }
 
 pub use slint_generated::{
-    KiteTheme, MainWindow, UiOutlineItem, UiPageCard, UiPinSnippet, UiSearchHit, UiSketchPath,
-    UiSketchText, UiTab, UiTile,
+    KiteTheme, MainWindow, UiHighlightRect, UiOutlineItem, UiPageCard, UiPinSnippet, UiSearchHit,
+    UiSketchPath, UiSketchText, UiTab, UiTile,
 };
 
 use crate::compositor::{
     capture_pin_snippet_with_options, capture_region_rgba_with_options,
-    compose_visible_tiles_in_viewport, compute_page_layouts, compute_page_layouts_for_view,
-    max_content_width_px, PageLayoutRect, TileComposeConfig, TileFilterOptions, ViewportWindow,
+    compose_visible_tiles_in_viewport_cached, compute_page_layouts, compute_page_layouts_for_view,
+    max_content_width_px, PageLayoutRect, TileComposeConfig, TileFilterOptions, TileImageCache,
+    ViewportWindow,
 };
-use crate::dialogs::{pick_open_pdfs, pick_save_pdf};
+use crate::dialogs::{pick_open_pdfs, pick_save_pdf, sanitize_dialog_filename};
 use crate::gpu::{
     low_power_wgpu_settings, probe_low_power_adapters, select_low_power_backend, DamageScheduler,
 };
@@ -69,7 +73,8 @@ use crate::ml_bridge::MlBridge;
 use crate::os_integration::{CliArgs, OsIntegrationError};
 use crate::print::{print_document, PrintError, PrintRequest};
 use crate::sketch_bridge::{
-    build_pane_sketch_overlays_2d, build_shape_element, save_tab_annotations_to_path,
+    build_pane_sketch_overlays_2d, build_shape_element, collect_text_selection_in_drag,
+    hit_test_editable_text, page_pt_to_viewport_px_2d, save_tab_annotations_to_path,
     viewport_px_to_page_pt_2d, LiveSketchPreview,
 };
 use crate::stylus::{
@@ -84,8 +89,8 @@ use crate::toolkit_bridge::{
     PdfTabSource,
 };
 use crate::workspace::{
-    load_session, save_session, PaneId, PinSnippetItem, RedactedSecret, TabDocument, TabId,
-    ThemePreference, WorkspaceState,
+    compute_cursor_zoom_scroll, load_session, save_session, NavJumpEntry, PaneId, PinSnippetItem,
+    RedactedSecret, SessionSnapshot, TabDocument, TabId, ThemePreference, WorkspaceState,
 };
 
 /// Typed errors produced by `KitePDF`'s UI, compositor, GPU setup, and OS integration layers.
@@ -233,12 +238,33 @@ struct PendingTextAnnotation {
     anchor_pt: Point2D,
     viewport_x_px: f32,
     viewport_y_px: f32,
+    edit_element_id: Option<kite_sketch::ElementId>,
+    callout_end_pt: Option<Point2D>,
+    initial_text: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BrowseClickState {
+    pane: PaneId,
+    doc_id: DocId,
+    page_index: PageIndex,
+    start_pt: Point2D,
+    start_px: Point2D,
+    moved_px: f32,
+    selecting_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingCloseTarget {
     Tab(TabId),
     WindowQuit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingConfirmAction {
+    Close(PendingCloseTarget),
+    ExternalLink(String),
+    RecoverSession(SessionSnapshot),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -314,6 +340,18 @@ struct AppController {
     pane_content_heights: [f32; 2],
     pin_images: HashMap<u64, Image>,
     search_hits: Vec<TextSearchHit>,
+    search_doc_id: Option<DocId>,
+    current_search_hit: usize,
+    sidebar_section: i32,
+    page_links_cache: HashMap<(DocId, PageIndex), Vec<PdfPageLink>>,
+    page_text_cache: HashMap<(DocId, PageIndex), Vec<TextCharBox>>,
+    browse_click: Option<BrowseClickState>,
+    last_left_down: Option<(Instant, PaneId, Point2D)>,
+    selected_text: String,
+    selected_text_doc: Option<(DocId, PageIndex)>,
+    selected_text_rects: Vec<PageRectPt>,
+    pending_text_needs_prefill: bool,
+    last_text_editor_open: bool,
     lasso_mode: LassoMode,
     ml: MlBridge,
     ocr_idle_timer: Option<slint::Timer>,
@@ -340,6 +378,8 @@ struct AppController {
     start_instant: Instant,
     status_banner: String,
     damage: DamageScheduler,
+    tile_image_cache: TileImageCache,
+    tile_damage_pending: Arc<AtomicBool>,
     session_path: Option<PathBuf>,
     password_dialog_open: bool,
     password_prompt_kind: PasswordPromptKind,
@@ -354,7 +394,9 @@ struct AppController {
     setup_dialog_open: bool,
     setup_status_message: String,
     shortcuts_dialog_open: bool,
-    pending_close: Option<PendingCloseTarget>,
+    pending_confirm: Option<PendingConfirmAction>,
+    last_session_checkpoint_at: Instant,
+    last_session_digest: u64,
     print_dialog_open: bool,
     print_range_mode: i32,
     print_range_text: String,
@@ -376,6 +418,18 @@ impl AppController {
             pane_content_heights: [0.0, 0.0],
             pin_images: HashMap::new(),
             search_hits: Vec::new(),
+            search_doc_id: None,
+            current_search_hit: 0,
+            sidebar_section: 0,
+            page_links_cache: HashMap::new(),
+            page_text_cache: HashMap::new(),
+            browse_click: None,
+            last_left_down: None,
+            selected_text: String::new(),
+            selected_text_doc: None,
+            selected_text_rects: Vec::new(),
+            pending_text_needs_prefill: false,
+            last_text_editor_open: false,
             lasso_mode: LassoMode::None,
             ml: MlBridge::new(),
             ocr_idle_timer: None,
@@ -402,7 +456,13 @@ impl AppController {
             start_instant: Instant::now(),
             status_banner: String::new(),
             damage: DamageScheduler::new(),
-            session_path: default_session_path(),
+            tile_image_cache: TileImageCache::default(),
+            tile_damage_pending: Arc::new(AtomicBool::new(false)),
+            session_path: if cfg!(test) {
+                None
+            } else {
+                default_session_path()
+            },
             password_dialog_open: false,
             password_prompt_kind: PasswordPromptKind::Protect,
             password_doc_title: String::new(),
@@ -416,7 +476,9 @@ impl AppController {
             setup_dialog_open: false,
             setup_status_message: String::new(),
             shortcuts_dialog_open: false,
-            pending_close: None,
+            pending_confirm: None,
+            last_session_checkpoint_at: Instant::now(),
+            last_session_digest: 0,
             print_dialog_open: false,
             print_range_mode: 0,
             print_range_text: String::new(),
@@ -507,7 +569,10 @@ impl AppController {
             tab.unlocked_permissions = mount.unlocked_permissions;
         }
         self.search_hits.clear();
+        self.search_doc_id = None;
+        self.current_search_hit = 0;
         self.status_banner.clear();
+        self.checkpoint_active_session();
         tab_id
     }
 
@@ -576,11 +641,8 @@ impl AppController {
             t.pages = new_pages;
             t.outline = new_outline;
             t.path = Some(output_path.to_path_buf());
-            if output_path != t.path.as_deref().unwrap_or(output_path) {
-                t.title = output_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map_or_else(|| t.title.clone(), ToOwned::to_owned);
+            if let Some(name) = output_path.file_name().and_then(|n| n.to_str()) {
+                name.clone_into(&mut t.title);
             }
             if t.was_encrypted {
                 t.source_bytes = Some(plaintext_bytes);
@@ -590,6 +652,8 @@ impl AppController {
 
         if old_doc_id != new_doc_id && !self.workspace.tabs.iter().any(|t| t.doc_id == old_doc_id) {
             let _ = self.engine.close_document(old_doc_id);
+            self.tile_image_cache.remove_doc(old_doc_id);
+            self.clear_doc_caches(old_doc_id);
         }
 
         let label = output_path
@@ -613,7 +677,8 @@ impl AppController {
             .is_some_and(|t| t.dirty);
         if is_dirty {
             self.workspace.select_tab(tab_id);
-            self.pending_close = Some(PendingCloseTarget::Tab(tab_id));
+            self.pending_confirm =
+                Some(PendingConfirmAction::Close(PendingCloseTarget::Tab(tab_id)));
         } else {
             self.close_tab_by_id(tab_id);
             self.stylus.clear_selection();
@@ -624,17 +689,49 @@ impl AppController {
     fn request_close_window(&mut self) -> bool {
         if let Some(dirty_id) = self.workspace.active_or_any_dirty_tab().map(|t| t.tab_id) {
             self.workspace.select_tab(dirty_id);
-            self.pending_close = Some(PendingCloseTarget::WindowQuit);
+            self.pending_confirm =
+                Some(PendingConfirmAction::Close(PendingCloseTarget::WindowQuit));
             false
         } else {
             true
         }
     }
 
-    fn confirm_close_save_with(&mut self, pick_path: impl FnOnce(&str) -> Option<PathBuf>) -> bool {
-        let Some(target) = self.pending_close else {
+    fn confirm_accept_with(&mut self, pick_path: impl FnOnce(&str) -> Option<PathBuf>) -> bool {
+        let Some(action) = self.pending_confirm.clone() else {
             return false;
         };
+        match action {
+            PendingConfirmAction::ExternalLink(uri) => {
+                self.pending_confirm = None;
+                match sanitize_and_open_external_uri(&uri) {
+                    Ok(()) => self.status_banner = format!("Opened link: {uri}"),
+                    Err(err) => {
+                        self.status_banner = format!("Blocked/failed external link: {err}");
+                    }
+                }
+                false
+            }
+            PendingConfirmAction::RecoverSession(snapshot) => {
+                self.pending_confirm = None;
+                let restored = self.restore_tabs_from_snapshot(&snapshot);
+                self.checkpoint_active_session();
+                self.status_banner = if restored > 0 {
+                    format!("Restored {restored} document(s) from previous session")
+                } else {
+                    String::from("No readable tabs remained in the previous session")
+                };
+                false
+            }
+            PendingConfirmAction::Close(target) => self.confirm_close_save_with(target, pick_path),
+        }
+    }
+
+    fn confirm_close_save_with(
+        &mut self,
+        target: PendingCloseTarget,
+        pick_path: impl FnOnce(&str) -> Option<PathBuf>,
+    ) -> bool {
         let target_tab_id = match target {
             PendingCloseTarget::Tab(id) => Some(id),
             PendingCloseTarget::WindowQuit => {
@@ -642,26 +739,27 @@ impl AppController {
             }
         };
         let Some(tab_id) = target_tab_id else {
-            self.pending_close = None;
+            self.pending_confirm = None;
             return matches!(target, PendingCloseTarget::WindowQuit);
         };
-        let Some(default_name) = self
-            .workspace
-            .tabs
-            .iter()
-            .find(|t| t.tab_id == tab_id)
-            .map(|t| {
-                t.path
-                    .as_deref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(t.title.as_str())
-                    .to_owned()
-            })
+        let Some(raw_default_name) =
+            self.workspace
+                .tabs
+                .iter()
+                .find(|t| t.tab_id == tab_id)
+                .map(|t| {
+                    t.path
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(t.title.as_str())
+                        .to_owned()
+                })
         else {
-            self.pending_close = None;
+            self.pending_confirm = None;
             return false;
         };
+        let default_name = sanitize_dialog_filename(&raw_default_name, "document", "pdf");
         let existing_path = self
             .workspace
             .tabs
@@ -676,7 +774,7 @@ impl AppController {
                 self.status_banner = msg;
                 match target {
                     PendingCloseTarget::Tab(id) => {
-                        self.pending_close = None;
+                        self.pending_confirm = None;
                         self.close_tab_by_id(id);
                         self.stylus.clear_selection();
                         false
@@ -688,7 +786,7 @@ impl AppController {
                             self.workspace.select_tab(next_dirty);
                             false
                         } else {
-                            self.pending_close = None;
+                            self.pending_confirm = None;
                             true
                         }
                     }
@@ -701,22 +799,33 @@ impl AppController {
         }
     }
 
-    fn confirm_close_discard(&mut self) -> bool {
-        let Some(target) = self.pending_close.take() else {
+    fn confirm_discard(&mut self) -> bool {
+        let Some(action) = self.pending_confirm.take() else {
             return false;
         };
-        match target {
-            PendingCloseTarget::Tab(id) => {
+        match action {
+            PendingConfirmAction::Close(PendingCloseTarget::Tab(id)) => {
                 self.close_tab_by_id(id);
                 self.stylus.clear_selection();
                 false
             }
-            PendingCloseTarget::WindowQuit => true,
+            PendingConfirmAction::Close(PendingCloseTarget::WindowQuit) => true,
+            PendingConfirmAction::ExternalLink(_) => false,
+            PendingConfirmAction::RecoverSession(_) => {
+                self.checkpoint_active_session();
+                self.status_banner = String::from("Started fresh session");
+                false
+            }
         }
     }
 
-    fn confirm_close_cancel(&mut self) {
-        self.pending_close = None;
+    fn confirm_cancel(&mut self) {
+        if matches!(
+            self.pending_confirm.take(),
+            Some(PendingConfirmAction::RecoverSession(_))
+        ) {
+            self.checkpoint_active_session();
+        }
     }
 
     fn handle_pinch_zoom(
@@ -802,6 +911,8 @@ impl AppController {
             let still_used = self.workspace.tabs.iter().any(|t| t.doc_id == doc_id);
             if !still_used {
                 let _ = self.engine.close_document(doc_id);
+                self.tile_image_cache.remove_doc(doc_id);
+                self.clear_doc_caches(doc_id);
                 let removed_ids: Vec<u64> = self
                     .workspace
                     .pins
@@ -816,6 +927,152 @@ impl AppController {
             }
         }
         self.search_hits.clear();
+        self.search_doc_id = None;
+        self.current_search_hit = 0;
+        self.checkpoint_active_session();
+    }
+
+    fn clear_doc_caches(&mut self, doc_id: DocId) {
+        self.page_links_cache.retain(|&(d, _), _| d != doc_id);
+        self.page_text_cache.retain(|&(d, _), _| d != doc_id);
+        if self.selected_text_doc.is_some_and(|(d, _)| d == doc_id) {
+            self.selected_text.clear();
+            self.selected_text_doc = None;
+            self.selected_text_rects.clear();
+        }
+        if self.search_doc_id == Some(doc_id) {
+            self.search_hits.clear();
+            self.search_doc_id = None;
+            self.current_search_hit = 0;
+        }
+    }
+
+    fn full_canvas_bounds(&self) -> (f32, f32) {
+        let p0 = self.pane_viewports[0];
+        if !self.workspace.split.enabled {
+            return p0;
+        }
+        let p1 = self.pane_viewports[1];
+        match self.workspace.split.orientation {
+            kite_core_types::SplitOrientation::Horizontal => (p0.0 + 5.0 + p1.0, p0.1.max(p1.1)),
+            kite_core_types::SplitOrientation::Vertical | _ => (p0.0.max(p1.0), p0.1 + 5.0 + p1.1),
+        }
+    }
+
+    fn ensure_page_text(&mut self, doc_id: DocId, page_index: PageIndex) -> &[TextCharBox] {
+        if !self.page_text_cache.contains_key(&(doc_id, page_index)) {
+            if self.page_text_cache.len() >= 32 {
+                self.page_text_cache.clear();
+            }
+            let chars = self
+                .engine
+                .extract_page_text(doc_id, page_index)
+                .unwrap_or_default();
+            self.page_text_cache.insert((doc_id, page_index), chars);
+        }
+        self.page_text_cache
+            .get(&(doc_id, page_index))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn ensure_page_links(&mut self, doc_id: DocId, page_index: PageIndex) -> &[PdfPageLink] {
+        if !self.page_links_cache.contains_key(&(doc_id, page_index)) {
+            if self.page_links_cache.len() >= 64 {
+                self.page_links_cache.clear();
+            }
+            let links = self
+                .engine
+                .extract_page_links(doc_id, page_index)
+                .unwrap_or_default();
+            self.page_links_cache.insert((doc_id, page_index), links);
+        }
+        self.page_links_cache
+            .get(&(doc_id, page_index))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn session_digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |acc: &mut u64, v: u64| {
+            *acc ^= v;
+            *acc = acc.wrapping_mul(0x0100_0000_01b3);
+        };
+        mix(&mut h, self.workspace.tabs.len() as u64);
+        mix(&mut h, self.workspace.active_tab.unwrap_or(0));
+        for tab in &self.workspace.tabs {
+            mix(&mut h, tab.tab_id);
+            mix(&mut h, u64::from(tab.current_page));
+            mix(&mut h, u64::from(tab.effective_zoom_pct));
+        }
+        h
+    }
+
+    fn checkpoint_active_session(&mut self) {
+        let Some(ref path) = self.session_path else {
+            return;
+        };
+        self.last_session_digest = self.session_digest();
+        self.last_session_checkpoint_at = Instant::now();
+        if let Err(err) = save_session(path, &self.workspace.to_active_snapshot()) {
+            warn!(path = %path.display(), error = %err, "failed to save active session checkpoint");
+        }
+    }
+
+    fn checkpoint_active_session_if_needed(&mut self) {
+        if self.session_path.is_none() || self.pending_confirm.is_some() {
+            return;
+        }
+        let digest = self.session_digest();
+        if digest != self.last_session_digest
+            && self.last_session_checkpoint_at.elapsed() >= std::time::Duration::from_secs(2)
+        {
+            self.checkpoint_active_session();
+        }
+    }
+
+    fn restore_tabs_from_snapshot(&mut self, snapshot: &SessionSnapshot) -> usize {
+        let saved_tabs = snapshot.effective_tabs();
+        let mut restored_tabs = Vec::new();
+        for entry in &saved_tabs {
+            match self.open_pdf_path(&entry.path) {
+                Ok(Some(tab_id)) => {
+                    restored_tabs.push(tab_id);
+                    if let Some(tab) = self.workspace.tabs.iter_mut().find(|t| t.tab_id == tab_id) {
+                        let clamped_page = entry.page_index.min(tab.page_count.saturating_sub(1));
+                        let clamped_zoom = entry.zoom_pct.clamp(MIN_ZOOM_PCT, MAX_ZOOM_PCT);
+                        tab.current_page = clamped_page;
+                        tab.effective_zoom_pct = clamped_zoom;
+                        tab.zoom = ZoomMode::CustomPct(clamped_zoom);
+                        let (layouts, _) = compute_page_layouts_for_view(
+                            &tab.pages,
+                            tab.reading_mode,
+                            tab.effective_zoom_pct,
+                            tab.rotation_steps_cw,
+                            self.pane_viewports[0].0,
+                            self.pane_viewports[0].1,
+                            clamped_page,
+                        );
+                        if let Some(sy) = layouts
+                            .iter()
+                            .find(|r| r.page_index == clamped_page)
+                            .map(|r| (r.y_px - compositor::PAGE_GAP_PX).max(0.0))
+                        {
+                            tab.scroll_y_px = sy;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    warn!(path = %entry.path.display(), "skipped encrypted tab during session restore");
+                }
+                Err(err) => {
+                    warn!(path = %entry.path.display(), error = %err, "failed to restore session tab");
+                }
+            }
+        }
+        if let Some(&active_id) = restored_tabs.get(snapshot.active_index) {
+            self.workspace.select_tab(active_id);
+        }
+        restored_tabs.len()
     }
 
     fn restore_session_if_present(&mut self) {
@@ -823,6 +1080,7 @@ impl AppController {
             return;
         };
         let Ok(snapshot) = load_session(session_path) else {
+            self.checkpoint_active_session();
             return;
         };
         self.workspace.theme_preference = snapshot.theme_mode.unwrap_or({
@@ -838,20 +1096,16 @@ impl AppController {
         self.workspace
             .recent_files
             .clone_from(&snapshot.recent_files);
-        let mut restored_tabs = Vec::new();
-        for path in &snapshot.open_paths {
-            match self.open_pdf_path(path) {
-                Ok(Some(tab_id)) => restored_tabs.push(tab_id),
-                Ok(None) => {
-                    warn!(path = %path.display(), "skipped encrypted tab during session restore");
-                }
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "failed to restore session tab");
-                }
-            }
+
+        if snapshot.effective_tabs().is_empty() {
+            self.checkpoint_active_session();
+            return;
         }
-        if let Some(&active_id) = restored_tabs.get(snapshot.active_index) {
-            self.workspace.select_tab(active_id);
+        if snapshot.unclean_exit {
+            self.pending_confirm = Some(PendingConfirmAction::RecoverSession(snapshot));
+        } else {
+            let _ = self.restore_tabs_from_snapshot(&snapshot);
+            self.checkpoint_active_session();
         }
     }
 
@@ -874,6 +1128,7 @@ struct ComposedPaneData {
     scroll_y: f32,
     pages: Vec<UiPageCard>,
     tiles: Vec<UiTile>,
+    highlights: Vec<UiHighlightRect>,
     sketch_paths: Vec<UiSketchPath>,
     sketch_texts: Vec<UiSketchText>,
     live_paths: Vec<UiSketchPath>,
@@ -996,7 +1251,7 @@ impl AppController {
             height_px: vp_h,
         };
         let pages = Self::visible_page_cards(&layouts, viewport);
-        let composed = compose_visible_tiles_in_viewport(
+        let composed = compose_visible_tiles_in_viewport_cached(
             &self.engine,
             tab.doc_id,
             &layouts,
@@ -1010,6 +1265,7 @@ impl AppController {
                     page_dark_mode: tab.page_dark_mode,
                 },
             },
+            &mut self.tile_image_cache,
         )
         .unwrap_or_else(|err| {
             warn!(error = %err, "tile composition error");
@@ -1029,6 +1285,7 @@ impl AppController {
 
         let (sketch_paths, sketch_texts, live_paths) =
             self.compose_pane_overlays(pane, &tab, &layouts, viewport);
+        let highlights = self.compose_pane_highlights(&tab, &layouts);
 
         self.pane_layouts[pane_idx] = layouts;
         self.pane_content_widths[pane_idx] = total_w;
@@ -1041,6 +1298,7 @@ impl AppController {
             scroll_y: clamped_scroll,
             pages,
             tiles,
+            highlights,
             sketch_paths,
             sketch_texts,
             live_paths,
@@ -1048,25 +1306,112 @@ impl AppController {
         }
     }
 
+    fn compose_pane_highlights(
+        &self,
+        tab: &TabDocument,
+        layouts: &[PageLayoutRect],
+    ) -> Vec<UiHighlightRect> {
+        let mut out = Vec::new();
+        if self.search_doc_id == Some(tab.doc_id) {
+            for (hit_idx, hit) in self.search_hits.iter().enumerate() {
+                let Some(layout) = layouts.iter().find(|r| r.page_index == hit.page_index) else {
+                    continue;
+                };
+                let kind = if hit_idx == self.current_search_hit {
+                    1
+                } else {
+                    2
+                };
+                for rect in &hit.rects_pt {
+                    out.push(convert_page_rect_to_highlight(
+                        layout,
+                        tab.rotation_steps_cw,
+                        *rect,
+                        kind,
+                    ));
+                }
+            }
+        }
+        if let Some((sel_doc, sel_pg)) = self.selected_text_doc {
+            if sel_doc == tab.doc_id {
+                if let Some(layout) = layouts.iter().find(|r| r.page_index == sel_pg) {
+                    for rect in &self.selected_text_rects {
+                        out.push(convert_page_rect_to_highlight(
+                            layout,
+                            tab.rotation_steps_cw,
+                            *rect,
+                            0,
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn sync_ui(&mut self, window: &MainWindow) {
+        self.tile_damage_pending.store(false, Ordering::Release);
+        self.sync_tab_bar_and_tools(window);
+
+        let primary = self.sync_pane_and_compose(PaneId::Primary);
+        window.set_primary_has_doc(primary.has_doc);
+        window.set_primary_content_width(primary.content_width);
+        window.set_primary_content_height(primary.content_height);
+        window.set_primary_scroll_x(primary.scroll_x);
+        window.set_primary_scroll_y(primary.scroll_y);
+        window.set_primary_pages(ModelRc::from(Rc::new(VecModel::from(primary.pages))));
+        window.set_primary_tiles(ModelRc::from(Rc::new(VecModel::from(primary.tiles))));
+        window.set_primary_highlights(ModelRc::from(Rc::new(VecModel::from(primary.highlights))));
+        window
+            .set_primary_sketch_paths(ModelRc::from(Rc::new(VecModel::from(primary.sketch_paths))));
+        window
+            .set_primary_sketch_texts(ModelRc::from(Rc::new(VecModel::from(primary.sketch_texts))));
+        window.set_primary_live_paths(ModelRc::from(Rc::new(VecModel::from(primary.live_paths))));
+        window.set_primary_page_dark(primary.page_dark_mode);
+        self.sync_secondary_pane_ui(window);
+        self.sync_active_tab_panel(window);
+        self.sync_modal_dialogs(window);
+        self.checkpoint_active_session_if_needed();
+        let weak = window.as_weak();
+        self.damage.mark_damaged(move || {
+            if let Some(win) = weak.upgrade() {
+                win.window().request_redraw();
+            }
+        });
+    }
+
+    fn sync_tab_bar_and_tools(&mut self, window: &MainWindow) {
+        let split_enabled = self.workspace.split.enabled;
         let tabs: Vec<UiTab> = self
             .workspace
             .tabs
             .iter()
-            .map(|t| UiTab {
-                tab_id: u64_to_i32_saturating(t.tab_id),
-                title: SharedString::from(t.title.as_str()),
-                dirty: t.dirty,
-                active: self.workspace.active_tab == Some(t.tab_id),
-                page_count: u32_to_i32_saturating(t.page_count),
+            .map(|t| {
+                let is_p1 = self.workspace.split.primary_tab == Some(t.tab_id);
+                let is_p2 = split_enabled && self.workspace.split.secondary_tab == Some(t.tab_id);
+                let badge = match (is_p1, is_p2) {
+                    (true, true) => "P1·2",
+                    (true, false) if split_enabled => "P1",
+                    (false, true) => "P2",
+                    _ => "",
+                };
+                UiTab {
+                    tab_id: u64_to_i32_saturating(t.tab_id),
+                    title: SharedString::from(t.title.as_str()),
+                    dirty: t.dirty,
+                    active: self.workspace.active_tab == Some(t.tab_id),
+                    page_count: u32_to_i32_saturating(t.page_count),
+                    pane_badge: SharedString::from(badge),
+                }
             })
             .collect();
         window.set_tabs(ModelRc::from(Rc::new(VecModel::from(tabs))));
         window.set_theme_mode(self.workspace.theme_preference.to_index());
         window.set_accent_idx(self.workspace.accent_preset.to_index());
         window.set_sidebar_open(self.workspace.sidebar_open);
+        window.set_sidebar_section(self.sidebar_section);
         window.set_zen_mode(self.workspace.zen_mode);
-        window.set_split_active(self.workspace.split.enabled);
+        window.set_split_active(split_enabled);
         window.set_split_orientation(match self.workspace.split.orientation {
             kite_core_types::SplitOrientation::Horizontal => 0,
             kite_core_types::SplitOrientation::Vertical | _ => 1,
@@ -1099,36 +1444,21 @@ impl AppController {
         window.set_radial_center_y(ry);
         window.set_radial_active_tool(self.stylus.radial_menu.active_tool.to_index());
         if let Some(ref pending) = self.pending_text {
+            if self.pending_text_needs_prefill {
+                window.set_text_editor_value(SharedString::from(pending.initial_text.as_str()));
+                self.pending_text_needs_prefill = false;
+            }
             window.set_text_editor_open(true);
             window.set_text_editor_x(pending.viewport_x_px);
             window.set_text_editor_y(pending.viewport_y_px);
+            self.last_text_editor_open = true;
         } else {
+            if self.last_text_editor_open {
+                window.set_text_editor_value(SharedString::new());
+                self.last_text_editor_open = false;
+            }
             window.set_text_editor_open(false);
         }
-
-        let primary = self.sync_pane_and_compose(PaneId::Primary);
-        window.set_primary_has_doc(primary.has_doc);
-        window.set_primary_content_width(primary.content_width);
-        window.set_primary_content_height(primary.content_height);
-        window.set_primary_scroll_x(primary.scroll_x);
-        window.set_primary_scroll_y(primary.scroll_y);
-        window.set_primary_pages(ModelRc::from(Rc::new(VecModel::from(primary.pages))));
-        window.set_primary_tiles(ModelRc::from(Rc::new(VecModel::from(primary.tiles))));
-        window
-            .set_primary_sketch_paths(ModelRc::from(Rc::new(VecModel::from(primary.sketch_paths))));
-        window
-            .set_primary_sketch_texts(ModelRc::from(Rc::new(VecModel::from(primary.sketch_texts))));
-        window.set_primary_live_paths(ModelRc::from(Rc::new(VecModel::from(primary.live_paths))));
-        window.set_primary_page_dark(primary.page_dark_mode);
-        self.sync_secondary_pane_ui(window);
-        self.sync_active_tab_panel(window);
-        self.sync_modal_dialogs(window);
-        let weak = window.as_weak();
-        self.damage.mark_damaged(move || {
-            if let Some(win) = weak.upgrade() {
-                win.window().request_redraw();
-            }
-        });
     }
 
     fn sync_secondary_pane_ui(&mut self, window: &MainWindow) {
@@ -1141,6 +1471,9 @@ impl AppController {
             window.set_secondary_scroll_y(secondary.scroll_y);
             window.set_secondary_pages(ModelRc::from(Rc::new(VecModel::from(secondary.pages))));
             window.set_secondary_tiles(ModelRc::from(Rc::new(VecModel::from(secondary.tiles))));
+            window.set_secondary_highlights(ModelRc::from(Rc::new(VecModel::from(
+                secondary.highlights,
+            ))));
             window.set_secondary_sketch_paths(ModelRc::from(Rc::new(VecModel::from(
                 secondary.sketch_paths,
             ))));
@@ -1159,6 +1492,7 @@ impl AppController {
             window.set_secondary_scroll_y(0.0);
             window.set_secondary_pages(ModelRc::from(Rc::new(VecModel::default())));
             window.set_secondary_tiles(ModelRc::from(Rc::new(VecModel::default())));
+            window.set_secondary_highlights(ModelRc::from(Rc::new(VecModel::default())));
             window.set_secondary_sketch_paths(ModelRc::from(Rc::new(VecModel::default())));
             window.set_secondary_sketch_texts(ModelRc::from(Rc::new(VecModel::default())));
             window.set_secondary_live_paths(ModelRc::from(Rc::new(VecModel::default())));
@@ -1207,6 +1541,8 @@ impl AppController {
                 RenderPreset::PresentationGraphics => 1,
                 RenderPreset::ScannedNotes | _ => 2,
             });
+            window.set_can_go_back(self.workspace.can_go_back(active.tab_id));
+            window.set_can_go_forward(self.workspace.can_go_forward(active.tab_id));
 
             let mut flat_outline = Vec::new();
             flatten_outline(&active.outline, 0, &mut flat_outline);
@@ -1218,6 +1554,8 @@ impl AppController {
             window.set_zoom_label(SharedString::from("100%"));
             window.set_can_undo(false);
             window.set_can_redo(false);
+            window.set_can_go_back(false);
+            window.set_can_go_forward(false);
             window.set_scan_clean(false);
             window.set_page_dark_mode(false);
             window.set_can_math_snap(false);
@@ -1232,6 +1570,7 @@ impl AppController {
                 snippet: SharedString::from(h.snippet.as_str()),
             })
             .collect();
+        window.set_current_search_hit(usize_to_i32_saturating(self.current_search_hit));
         window.set_search_hits(ModelRc::from(Rc::new(VecModel::from(ui_hits))));
 
         let ui_pins: Vec<UiPinSnippet> = self
@@ -1309,13 +1648,25 @@ impl AppController {
             window.set_print_page_count(0);
         }
 
-        match self.pending_close {
-            Some(PendingCloseTarget::Tab(tab_id)) => {
+        self.sync_confirm_dialog(window);
+
+        let recent_labels: Vec<SharedString> = self
+            .workspace
+            .recent_files
+            .iter()
+            .map(|p| path_display_label(p))
+            .collect();
+        window.set_recent_files(ModelRc::from(Rc::new(VecModel::from(recent_labels))));
+    }
+
+    fn sync_confirm_dialog(&self, window: &MainWindow) {
+        match &self.pending_confirm {
+            Some(PendingConfirmAction::Close(PendingCloseTarget::Tab(tab_id))) => {
                 let doc_name = self
                     .workspace
                     .tabs
                     .iter()
-                    .find(|t| t.tab_id == tab_id)
+                    .find(|t| t.tab_id == *tab_id)
                     .map_or("document", |t| t.title.as_str());
                 window.set_confirm_dialog_open(true);
                 window.set_confirm_title(SharedString::from("Save Unsaved Annotations?"));
@@ -1324,8 +1675,9 @@ impl AppController {
                 )));
                 window.set_confirm_save_label(SharedString::from("Save & Close"));
                 window.set_confirm_discard_label(SharedString::from("Discard Tab"));
+                window.set_confirm_cancel_label(SharedString::from("Cancel"));
             }
-            Some(PendingCloseTarget::WindowQuit) => {
+            Some(PendingConfirmAction::Close(PendingCloseTarget::WindowQuit)) => {
                 let dirty = self.workspace.dirty_tabs();
                 let count = dirty.len();
                 let doc_name = dirty.first().map_or("document", |(_, t)| t.as_str());
@@ -1343,19 +1695,41 @@ impl AppController {
                 window.set_confirm_body(SharedString::from(body));
                 window.set_confirm_save_label(SharedString::from("Save"));
                 window.set_confirm_discard_label(SharedString::from("Discard & Quit"));
+                window.set_confirm_cancel_label(SharedString::from("Cancel"));
+            }
+            Some(PendingConfirmAction::ExternalLink(uri)) => {
+                window.set_confirm_dialog_open(true);
+                window.set_confirm_title(SharedString::from("Open External Link?"));
+                window.set_confirm_body(SharedString::from(format!(
+                    "KitePDF is about to open this external link in your system handler:\n\n{uri}\n\nVerify the destination before continuing."
+                )));
+                window.set_confirm_save_label(SharedString::from("Open Link"));
+                window.set_confirm_discard_label(SharedString::new());
+                window.set_confirm_cancel_label(SharedString::from("Cancel"));
+            }
+            Some(PendingConfirmAction::RecoverSession(snapshot)) => {
+                let tabs = snapshot.effective_tabs();
+                let count = tabs.len();
+                let preview: Vec<&str> = tabs
+                    .iter()
+                    .take(3)
+                    .map(|t| t.path.file_name().and_then(|n| n.to_str()).unwrap_or("PDF"))
+                    .collect();
+                let suffix = if count > 3 { ", …" } else { "" };
+                window.set_confirm_dialog_open(true);
+                window.set_confirm_title(SharedString::from("Restore Previous Session?"));
+                window.set_confirm_body(SharedString::from(format!(
+                    "KitePDF did not shut down cleanly last time.\n\nContinue from where you left off ({count} tab(s): {}{suffix})?",
+                    preview.join(", ")
+                )));
+                window.set_confirm_save_label(SharedString::from("Restore Session"));
+                window.set_confirm_discard_label(SharedString::from("Start Fresh"));
+                window.set_confirm_cancel_label(SharedString::new());
             }
             None => {
                 window.set_confirm_dialog_open(false);
             }
         }
-
-        let recent_labels: Vec<SharedString> = self
-            .workspace
-            .recent_files
-            .iter()
-            .map(|p| path_display_label(p))
-            .collect();
-        window.set_recent_files(ModelRc::from(Rc::new(VecModel::from(recent_labels))));
     }
 }
 
@@ -1408,9 +1782,27 @@ pub fn run_app(cli: CliArgs) -> Result<(), UiError> {
         }
     }
 
+    register_sketch_fonts_with_slint();
+
     let window = MainWindow::new()?;
     wire_window_callbacks(&window, &controller);
     install_hardware_touch_hook(&window, &controller);
+
+    {
+        let ctrl = controller.borrow();
+        let pending = Arc::clone(&ctrl.tile_damage_pending);
+        let weak_win = window.as_weak();
+        ctrl.engine.set_damage_callback(Some(Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                let weak_cb = weak_win.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak_cb.upgrade() {
+                        win.invoke_tile_cache_damaged();
+                    }
+                });
+            }
+        })));
+    }
 
     {
         let mut ctrl = controller.borrow_mut();
@@ -1419,8 +1811,31 @@ pub fn run_app(cli: CliArgs) -> Result<(), UiError> {
 
     window.run()?;
 
-    controller.borrow().persist_session();
+    {
+        let mut ctrl = controller.borrow_mut();
+        ctrl.engine.set_damage_callback(None);
+        ctrl.clear_password_dialog(Some(&window));
+        ctrl.persist_session();
+    }
     Ok(())
+}
+
+fn register_sketch_fonts_with_slint() {
+    use std::sync::Arc;
+
+    use slint::fontique_012::fontique;
+
+    let mut collection = fontique::Collection::new(fontique::CollectionOptions {
+        shared: true,
+        system_fonts: true,
+    });
+    for family in [SketchFontFamily::Roboto, SketchFontFamily::HandLettered] {
+        let bytes = kite_sketch::fonts::font_bytes(family);
+        let blob = fontique::Blob::new(Arc::new(bytes));
+        let _ = collection.register_fonts(blob, None);
+    }
+    // Ignore platform-already-initialized errors cleanly in tests or repeated runs.
+    let _ = slint::fontique_012::set_shared_collection(collection);
 }
 
 fn handle_print_adapter_info() -> Result<(), UiError> {
@@ -1553,16 +1968,31 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
     let weak_win = window.as_weak();
 
     {
+        let rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_tile_cache_damaged(move || {
+            if let Some(win) = weak.upgrade() {
+                rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
         window.window().on_close_requested(move || {
             let allow_close = ctrl_rc.borrow_mut().request_close_window();
+            let win_opt = weak.upgrade();
             if allow_close {
-                ctrl_rc.borrow().persist_session();
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.clear_password_dialog(win_opt.as_ref());
+                ctrl.persist_session();
                 slint::CloseRequestResponse::HideWindow
             } else {
-                if let Some(win) = weak.upgrade() {
-                    ctrl_rc.borrow_mut().sync_ui(&win);
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.clear_password_dialog(win_opt.as_ref());
+                if let Some(win) = win_opt.as_ref() {
+                    ctrl.sync_ui(win);
                 }
                 slint::CloseRequestResponse::KeepWindowShown
             }
@@ -1682,10 +2112,12 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
         window.on_confirm_save(move || {
-            let should_quit = ctrl_rc.borrow_mut().confirm_close_save_with(pick_save_pdf);
+            let should_quit = ctrl_rc.borrow_mut().confirm_accept_with(pick_save_pdf);
             if let Some(win) = weak.upgrade() {
                 if should_quit {
-                    ctrl_rc.borrow().persist_session();
+                    let mut ctrl = ctrl_rc.borrow_mut();
+                    ctrl.clear_password_dialog(Some(&win));
+                    ctrl.persist_session();
                     let _ = win.window().hide();
                 } else {
                     ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1698,10 +2130,12 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
         window.on_confirm_discard(move || {
-            let should_quit = ctrl_rc.borrow_mut().confirm_close_discard();
+            let should_quit = ctrl_rc.borrow_mut().confirm_discard();
             if let Some(win) = weak.upgrade() {
                 if should_quit {
-                    ctrl_rc.borrow().persist_session();
+                    let mut ctrl = ctrl_rc.borrow_mut();
+                    ctrl.clear_password_dialog(Some(&win));
+                    ctrl.persist_session();
                     let _ = win.window().hide();
                 } else {
                     ctrl_rc.borrow_mut().sync_ui(&win);
@@ -1714,7 +2148,7 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
         window.on_confirm_cancel(move || {
-            ctrl_rc.borrow_mut().confirm_close_cancel();
+            ctrl_rc.borrow_mut().confirm_cancel();
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
             }
@@ -2026,7 +2460,7 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let weak = weak_win.clone();
         window.on_jump_to_page(move |page_idx| {
             if let Ok(pg) = PageIndex::try_from(page_idx) {
-                jump_active_pane_to_page(&ctrl_rc, pg);
+                jump_active_pane_to_page(&ctrl_rc, pg, HistoryMode::Record);
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -2038,6 +2472,7 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
         window.on_run_search(move |query| {
+            let mut jump_target = None;
             {
                 let mut ctrl = ctrl_rc.borrow_mut();
                 let active_pane = ctrl.workspace.split.active_pane;
@@ -2045,13 +2480,23 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
                     let trimmed = query.trim();
                     if trimmed.is_empty() {
                         ctrl.search_hits.clear();
+                        ctrl.search_doc_id = None;
+                        ctrl.current_search_hit = 0;
                     } else {
                         match ctrl.engine.search_text(doc_id, trimmed, 64) {
-                            Ok(hits) => ctrl.search_hits = hits,
+                            Ok(hits) => {
+                                ctrl.search_doc_id = Some(doc_id);
+                                ctrl.current_search_hit = 0;
+                                jump_target = hits.first().map(|h| h.page_index);
+                                ctrl.search_hits = hits;
+                            }
                             Err(err) => ctrl.status_banner = format!("Search error: {err}"),
                         }
                     }
                 }
+            }
+            if let Some(pg) = jump_target {
+                jump_active_pane_to_page(&ctrl_rc, pg, HistoryMode::Record);
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -2350,7 +2795,18 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         let ctrl_rc = Rc::clone(controller);
         let weak = weak_win.clone();
         window.on_save_pdf(move || {
-            save_active_tab_pdf(&ctrl_rc);
+            save_active_tab_pdf(&ctrl_rc, SaveTarget::InPlaceOrPrompt);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_save_pdf_as(move || {
+            save_active_tab_pdf(&ctrl_rc, SaveTarget::PromptSaveAs);
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
             }
@@ -2622,7 +3078,7 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         window.on_move_pin(move |id, dx, dy| {
             if let Ok(pin_id) = u64::try_from(id) {
                 let mut ctrl = ctrl_rc.borrow_mut();
-                let (bw, bh) = ctrl.pane_viewports[0];
+                let (bw, bh) = ctrl.full_canvas_bounds();
                 ctrl.workspace.move_pin(pin_id, dx, dy, bw, bh);
             }
             if let Some(win) = weak.upgrade() {
@@ -2637,7 +3093,7 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         window.on_resize_pin(move |id, dw, dh| {
             if let Ok(pin_id) = u64::try_from(id) {
                 let mut ctrl = ctrl_rc.borrow_mut();
-                let (bw, bh) = ctrl.pane_viewports[0];
+                let (bw, bh) = ctrl.full_canvas_bounds();
                 ctrl.workspace.resize_pin(pin_id, dw, dh, bw, bh);
             }
             if let Some(win) = weak.upgrade() {
@@ -2790,15 +3246,25 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
     {
         let ctrl_rc = Rc::clone(controller);
         window.on_drop_received(move |event| {
+            let mut candidate_paths: Vec<PathBuf> = event
+                .data
+                .file_paths()
+                .map(|paths| paths.map(PathBuf::from).collect())
+                .unwrap_or_default();
+            if candidate_paths.is_empty() {
+                if let Ok(text) = event.data.plain_text() {
+                    candidate_paths = parse_dropped_pdf_paths(text.as_str());
+                }
+            }
             let mut accepted = false;
-            if let Ok(paths) = event.data.file_paths() {
+            {
                 let mut ctrl = ctrl_rc.borrow_mut();
-                for path in paths {
+                for path in candidate_paths {
                     if path
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
                     {
-                        match ctrl.open_pdf_path(path) {
+                        match ctrl.open_pdf_path(&path) {
                             Ok(_) => accepted = true,
                             Err(err) => ctrl.status_banner = format!("Drop open failed: {err}"),
                         }
@@ -2816,7 +3282,20 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
         });
     }
 
+    wire_stage3_navigation_and_ux_callbacks(window, controller);
     wire_password_and_toolkit_callbacks(window, controller);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryMode {
+    Record,
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveTarget {
+    InPlaceOrPrompt,
+    PromptSaveAs,
 }
 
 fn step_active_page(ctrl_rc: &Rc<RefCell<AppController>>, delta: i32) {
@@ -2834,13 +3313,40 @@ fn step_active_page(ctrl_rc: &Rc<RefCell<AppController>>, delta: i32) {
             .min(max_page)
     };
     drop(ctrl);
-    jump_active_pane_to_page(ctrl_rc, target);
+    jump_active_pane_to_page(ctrl_rc, target, HistoryMode::Skip);
 }
 
-fn jump_active_pane_to_page(ctrl_rc: &Rc<RefCell<AppController>>, target_page: PageIndex) {
+fn jump_active_pane_to_page(
+    ctrl_rc: &Rc<RefCell<AppController>>,
+    target_page: PageIndex,
+    history: HistoryMode,
+) {
     let mut ctrl = ctrl_rc.borrow_mut();
     let pane = ctrl.workspace.split.active_pane;
+    jump_pane_to_page_with_history(&mut ctrl, pane, target_page, history);
+}
+
+fn jump_pane_to_page_with_history(
+    ctrl: &mut AppController,
+    pane: PaneId,
+    target_page: PageIndex,
+    history: HistoryMode,
+) {
     let pane_idx = pane_to_index(pane);
+    let current_entry = ctrl.workspace.tab_for_pane(pane).map(|t| {
+        (
+            t.tab_id,
+            NavJumpEntry {
+                page_index: t.current_page,
+                scroll_y_px: t.scroll_y_px,
+            },
+        )
+    });
+    if history == HistoryMode::Record {
+        if let Some((tab_id, from)) = current_entry {
+            ctrl.workspace.record_nav_jump(tab_id, from);
+        }
+    }
     let scroll_y = ctrl.pane_layouts[pane_idx]
         .iter()
         .find(|r| r.page_index == target_page)
@@ -2848,9 +3354,7 @@ fn jump_active_pane_to_page(ctrl_rc: &Rc<RefCell<AppController>>, target_page: P
     if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
         let clamped = target_page.min(tab.page_count.saturating_sub(1));
         tab.current_page = clamped;
-        if let Some(sy) = scroll_y {
-            tab.scroll_y_px = sy;
-        }
+        tab.scroll_y_px = scroll_y.unwrap_or(0.0);
     }
 }
 
@@ -3094,6 +3598,9 @@ fn create_pin_from_lasso(
 ) {
     let mut ctrl = ctrl_rc.borrow_mut();
     ctrl.lasso_mode = LassoMode::None;
+    if ctrl.stylus.active_tool == SketchTool::Lasso {
+        ctrl.stylus.set_active_tool(SketchTool::Browse);
+    }
     let Some((tab, page_index, region_pt)) =
         resolve_lasso_page_rect(&ctrl, pane, vp_x, vp_y, vp_w, vp_h)
     else {
@@ -3228,7 +3735,7 @@ fn bridge_text_to_ui(t: &crate::sketch_bridge::UiSketchText) -> UiSketchText {
     }
 }
 
-fn save_active_tab_pdf(ctrl_rc: &Rc<RefCell<AppController>>) {
+fn save_active_tab_pdf(ctrl_rc: &Rc<RefCell<AppController>>, target: SaveTarget) {
     let snapshot = {
         let ctrl = ctrl_rc.borrow();
         let pane = ctrl.workspace.split.active_pane;
@@ -3237,14 +3744,31 @@ fn save_active_tab_pdf(ctrl_rc: &Rc<RefCell<AppController>>) {
     let Some(tab) = snapshot else {
         return;
     };
-    let default_name = tab
-        .path
-        .as_deref()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or(tab.title.as_str());
-    let Some(output_path) = pick_save_pdf(default_name) else {
-        return;
+    let output_path = match target {
+        SaveTarget::PromptSaveAs => {
+            let raw_default = tab
+                .path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or(tab.title.as_str());
+            let default_name = sanitize_dialog_filename(raw_default, "document", "pdf");
+            let Some(picked) = pick_save_pdf(&default_name) else {
+                return;
+            };
+            picked
+        }
+        SaveTarget::InPlaceOrPrompt => {
+            if let Some(existing) = tab.path.clone() {
+                existing
+            } else {
+                let default_name = sanitize_dialog_filename(tab.title.as_str(), "document", "pdf");
+                let Some(picked) = pick_save_pdf(&default_name) else {
+                    return;
+                };
+                picked
+            }
+        }
     };
 
     let mut ctrl = ctrl_rc.borrow_mut();
@@ -3383,24 +3907,41 @@ fn handle_slint_pointer_event(
     ctrl.last_pointer_kind = kind;
     ctrl.active_pointer_pane = pane;
 
-    if ctrl.stylus.active_tool == SketchTool::Browse && kind == PointerKind::Mouse {
-        if phase == PointerPhase::Down && event.button == PointerEventButton::Left {
-            if let Some(tab) = ctrl.workspace.tab_for_pane(pane) {
-                ctrl.pan_drag = Some(PanDragAnchor {
-                    pane,
-                    start_x_px: x_px,
-                    start_y_px: y_px,
-                    start_scroll_x_px: tab.scroll_x_px,
-                    start_scroll_y_px: tab.scroll_y_px,
-                });
-            }
+    if phase == PointerPhase::Down
+        && event.button == PointerEventButton::Left
+        && kind == PointerKind::Mouse
+    {
+        let now = Instant::now();
+        let is_double_click = ctrl
+            .last_left_down
+            .is_some_and(|(prev_t, prev_p, prev_xy)| {
+                let dx = x_px - prev_xy.x;
+                let dy = y_px - prev_xy.y;
+                prev_p == pane
+                    && now.duration_since(prev_t) <= std::time::Duration::from_millis(400)
+                    && (dx * dx + dy * dy) <= 64.0
+            });
+        ctrl.last_left_down = Some((now, pane, Point2D { x: x_px, y: y_px }));
+
+        if is_double_click
+            && matches!(
+                ctrl.stylus.active_tool,
+                SketchTool::Browse | SketchTool::Select
+            )
+            && try_open_editable_text_at(&mut ctrl, pane, x_px, y_px)
+        {
+            ctrl.pan_drag = None;
+            ctrl.browse_click = None;
             return true;
         }
-        if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
-            ctrl.pan_drag = None;
-        }
-    } else if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+    }
+
+    if ctrl.stylus.active_tool == SketchTool::Browse && kind == PointerKind::Mouse {
+        return handle_browse_mouse_event(&mut ctrl, pane, phase, event.button, x_px, y_px);
+    }
+    if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
         ctrl.pan_drag = None;
+        ctrl.browse_click = None;
     }
 
     if phase == PointerPhase::Down && kind == PointerKind::PenBarrel {
@@ -3408,6 +3949,85 @@ fn handle_slint_pointer_event(
     }
 
     dispatch_pointer_sample(&mut ctrl, pane, kind, phase, x_px, y_px)
+}
+
+fn handle_browse_mouse_event(
+    ctrl: &mut AppController,
+    pane: PaneId,
+    phase: PointerPhase,
+    button: PointerEventButton,
+    x_px: f32,
+    y_px: f32,
+) -> bool {
+    if phase == PointerPhase::Down && button == PointerEventButton::Left {
+        if let Some(tab) = ctrl.workspace.tab_for_pane(pane).cloned() {
+            let pane_idx = pane_to_index(pane);
+            let mapped = viewport_px_to_page_pt_2d(
+                &ctrl.pane_layouts[pane_idx],
+                tab.scroll_x_px,
+                tab.scroll_y_px,
+                tab.rotation_steps_cw,
+                x_px,
+                y_px,
+            );
+            if let Some((page_index, page_pt)) = mapped {
+                let has_text_near = ctrl
+                    .ensure_page_text(tab.doc_id, page_index)
+                    .iter()
+                    .any(|c| {
+                        page_pt.x >= c.bounds_pt.left - 12.0
+                            && page_pt.x <= c.bounds_pt.right + 12.0
+                            && page_pt.y >= c.bounds_pt.top - 12.0
+                            && page_pt.y <= c.bounds_pt.bottom + 12.0
+                    });
+                ctrl.browse_click = Some(BrowseClickState {
+                    pane,
+                    doc_id: tab.doc_id,
+                    page_index,
+                    start_pt: page_pt,
+                    start_px: Point2D { x: x_px, y: y_px },
+                    moved_px: 0.0,
+                    selecting_text: has_text_near,
+                });
+                if has_text_near {
+                    ctrl.selected_text.clear();
+                    ctrl.selected_text_doc = None;
+                    ctrl.selected_text_rects.clear();
+                    ctrl.pan_drag = None;
+                    return true;
+                }
+            }
+            ctrl.pan_drag = Some(PanDragAnchor {
+                pane,
+                start_x_px: x_px,
+                start_y_px: y_px,
+                start_scroll_x_px: tab.scroll_x_px,
+                start_scroll_y_px: tab.scroll_y_px,
+            });
+        }
+        return true;
+    }
+    if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
+        ctrl.pan_drag = None;
+        let click_opt = ctrl.browse_click.take();
+        if phase == PointerPhase::Up && button == PointerEventButton::Left {
+            if let Some(click) = click_opt {
+                let dx = x_px - click.start_px.x;
+                let dy = y_px - click.start_px.y;
+                let dist = dx.hypot(dy).max(click.moved_px);
+                if dist < 5.0 {
+                    ctrl.selected_text.clear();
+                    ctrl.selected_text_doc = None;
+                    ctrl.selected_text_rects.clear();
+                    if try_activate_link_at(ctrl, click.pane, x_px, y_px) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3425,6 +4045,45 @@ fn handle_slint_pointer_move(
 ) -> bool {
     let mut ctrl = ctrl_rc.borrow_mut();
     if state == MoveButtonState::Pressed {
+        if let Some(mut click) = ctrl.browse_click {
+            if click.pane == pane
+                && click.selecting_text
+                && ctrl.stylus.active_tool == SketchTool::Browse
+            {
+                let dx = x_px - click.start_px.x;
+                let dy = y_px - click.start_px.y;
+                click.moved_px = click.moved_px.max(dx.hypot(dy));
+                ctrl.browse_click = Some(click);
+                if click.moved_px >= 4.0 {
+                    if let Some(tab) = ctrl.workspace.tab_for_pane(pane).cloned() {
+                        let pane_idx = pane_to_index(pane);
+                        if let Some((pg, end_pt)) = viewport_px_to_page_pt_2d(
+                            &ctrl.pane_layouts[pane_idx],
+                            tab.scroll_x_px,
+                            tab.scroll_y_px,
+                            tab.rotation_steps_cw,
+                            x_px,
+                            y_px,
+                        ) {
+                            if pg == click.page_index {
+                                let (text, rects) = {
+                                    let chars = ctrl.ensure_page_text(click.doc_id, pg);
+                                    collect_text_selection_in_drag(chars, click.start_pt, end_pt)
+                                };
+                                ctrl.selected_text = text;
+                                ctrl.selected_text_doc = if rects.is_empty() {
+                                    None
+                                } else {
+                                    Some((click.doc_id, pg))
+                                };
+                                ctrl.selected_text_rects = rects;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(anchor) = ctrl.pan_drag {
             if anchor.pane == pane && ctrl.stylus.active_tool == SketchTool::Browse {
                 let idx = pane_to_index(pane);
@@ -3622,6 +4281,10 @@ fn apply_stylus_action(
             start_pt,
             end_pt,
         } => {
+            if tool == SketchTool::Callout {
+                open_callout_text_prompt(ctrl, pane, page_index, start_pt, end_pt);
+                return true;
+            }
             if let Some(element) =
                 build_shape_element(next_id, page_index, seed, tool, start_pt, end_pt, style)
             {
@@ -3640,21 +4303,16 @@ fn apply_stylus_action(
                 anchor_pt,
                 viewport_x_px,
                 viewport_y_px,
+                edit_element_id: None,
+                callout_end_pt: None,
+                initial_text: String::new(),
             });
+            ctrl.pending_text_needs_prefill = true;
             return true;
         }
         StylusAction::Erased { erased_count, .. } => {
             if erased_count > 0 {
-                if let Some((snap_tab_id, pre_doc)) = ctrl.pre_erase_snapshot.take() {
-                    if snap_tab_id == tab_id {
-                        if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
-                            tab.undo_redo.push_snapshot(&pre_doc);
-                        }
-                    }
-                }
-                if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
-                    tab.dirty = true;
-                }
+                record_erased_undo(ctrl, pane, tab_id);
             }
         }
         StylusAction::ElementSelected { element_id, .. } => {
@@ -3727,6 +4385,62 @@ fn commit_sketch_element(ctrl: &mut AppController, pane: PaneId, element: Sketch
     ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
 }
 
+fn record_erased_undo(ctrl: &mut AppController, pane: PaneId, tab_id: TabId) {
+    if let Some((snap_tab_id, pre_doc)) = ctrl.pre_erase_snapshot.take() {
+        if snap_tab_id == tab_id {
+            if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                tab.undo_redo.push_snapshot(&pre_doc);
+            }
+        }
+    }
+    if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+        tab.dirty = true;
+    }
+}
+
+fn open_callout_text_prompt(
+    ctrl: &mut AppController,
+    pane: PaneId,
+    page_index: PageIndex,
+    start_pt: Point2D,
+    end_pt: Point2D,
+) {
+    let pane_idx = pane_to_index(pane);
+    let (vp_x, vp_y) = ctrl
+        .workspace
+        .tab_for_pane(pane)
+        .and_then(|t| {
+            ctrl.pane_layouts[pane_idx]
+                .iter()
+                .find(|r| r.page_index == page_index)
+                .map(|layout| {
+                    let p = page_pt_to_viewport_px_2d(
+                        layout,
+                        t.scroll_x_px,
+                        t.scroll_y_px,
+                        t.rotation_steps_cw,
+                        Point2D {
+                            x: start_pt.x.min(end_pt.x),
+                            y: start_pt.y.min(end_pt.y),
+                        },
+                    );
+                    (p.x, p.y)
+                })
+        })
+        .unwrap_or((120.0, 120.0));
+    ctrl.pending_text = Some(PendingTextAnnotation {
+        pane,
+        page_index,
+        anchor_pt: start_pt,
+        viewport_x_px: vp_x,
+        viewport_y_px: vp_y,
+        edit_element_id: None,
+        callout_end_pt: Some(end_pt),
+        initial_text: String::new(),
+    });
+    ctrl.pending_text_needs_prefill = true;
+}
+
 fn commit_pending_text(ctrl_rc: &Rc<RefCell<AppController>>, pane: PaneId, raw_text: &str) {
     let mut ctrl = ctrl_rc.borrow_mut();
     let Some(pending) = ctrl.pending_text.take() else {
@@ -3738,9 +4452,63 @@ fn commit_pending_text(ctrl_rc: &Rc<RefCell<AppController>>, pane: PaneId, raw_t
     }
     let target_pane = pending.pane;
     let _ = pane;
+
+    if let Some(edit_id) = pending.edit_element_id {
+        let char_count = u16::try_from(trimmed.chars().count().min(200)).unwrap_or(200);
+        let est_width = (f32::from(char_count) * 9.5).clamp(96.0, 320.0);
+        if let Some(tab) = ctrl.workspace.tab_for_pane_mut(target_pane) {
+            let pre_doc = tab.annotations.clone();
+            let mut updated = false;
+            if let Some(el) = tab
+                .annotations
+                .elements
+                .iter_mut()
+                .find(|e| e.id == edit_id)
+            {
+                match &mut el.kind {
+                    SketchKind::FreeText { bounds, text, .. } => {
+                        trimmed.clone_into(text);
+                        bounds.right = bounds.right.max(bounds.left + est_width);
+                        updated = true;
+                    }
+                    SketchKind::Callout { bounds, text, .. } => {
+                        trimmed.clone_into(text);
+                        bounds.right = bounds.right.max(bounds.left + est_width.min(260.0));
+                        updated = true;
+                    }
+                    _ => {}
+                }
+            }
+            if updated {
+                tab.undo_redo.push_snapshot(&pre_doc);
+                tab.dirty = true;
+            }
+        }
+        return;
+    }
+
     let style = ctrl.current_sketch_style();
     let seed = ctrl.sketch_seed;
     let next_id = ctrl.next_element_id;
+
+    if let Some(end_pt) = pending.callout_end_pt {
+        if let Some(mut element) = build_shape_element(
+            next_id,
+            pending.page_index,
+            seed,
+            SketchTool::Callout,
+            pending.anchor_pt,
+            end_pt,
+            &style,
+        ) {
+            if let SketchKind::Callout { text, .. } = &mut element.kind {
+                trimmed.clone_into(text);
+            }
+            commit_sketch_element(&mut ctrl, target_pane, element);
+        }
+        return;
+    }
+
     let char_count = u16::try_from(trimmed.chars().count().min(200)).unwrap_or(200);
     let est_width = (f32::from(char_count) * 9.5).clamp(96.0, 320.0);
     let bounds = PageRectPt {
@@ -3767,6 +4535,542 @@ fn commit_pending_text(ctrl_rc: &Rc<RefCell<AppController>>, pane: PaneId, raw_t
         tab.dirty = true;
     }
     ctrl.next_element_id = ctrl.next_element_id.saturating_add(1);
+}
+
+fn convert_page_rect_to_highlight(
+    layout: &PageLayoutRect,
+    rotation_steps_cw: u8,
+    rect: PageRectPt,
+    kind: i32,
+) -> UiHighlightRect {
+    let p0 = page_pt_to_viewport_px_2d(
+        layout,
+        0.0,
+        0.0,
+        rotation_steps_cw,
+        Point2D {
+            x: rect.left,
+            y: rect.top,
+        },
+    );
+    let p1 = page_pt_to_viewport_px_2d(
+        layout,
+        0.0,
+        0.0,
+        rotation_steps_cw,
+        Point2D {
+            x: rect.right,
+            y: rect.bottom,
+        },
+    );
+    let x = p0.x.min(p1.x);
+    let y = p0.y.min(p1.y);
+    UiHighlightRect {
+        x,
+        y,
+        width: (p0.x - p1.x).abs().max(2.0),
+        height: (p0.y - p1.y).abs().max(2.0),
+        kind,
+    }
+}
+
+fn try_open_editable_text_at(ctrl: &mut AppController, pane: PaneId, x_px: f32, y_px: f32) -> bool {
+    let pane_idx = pane_to_index(pane);
+    let Some(tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
+        return false;
+    };
+    let Some((page_index, pt)) = viewport_px_to_page_pt_2d(
+        &ctrl.pane_layouts[pane_idx],
+        tab.scroll_x_px,
+        tab.scroll_y_px,
+        tab.rotation_steps_cw,
+        x_px,
+        y_px,
+    ) else {
+        return false;
+    };
+    let Some((el_id, bounds, existing_text)) =
+        hit_test_editable_text(&tab.annotations, page_index, pt, 10.0)
+    else {
+        return false;
+    };
+    ctrl.pending_text = Some(PendingTextAnnotation {
+        pane,
+        page_index,
+        anchor_pt: Point2D {
+            x: bounds.left,
+            y: bounds.top,
+        },
+        viewport_x_px: x_px,
+        viewport_y_px: y_px,
+        edit_element_id: Some(el_id),
+        callout_end_pt: None,
+        initial_text: existing_text,
+    });
+    ctrl.pending_text_needs_prefill = true;
+    true
+}
+
+fn try_activate_link_at(ctrl: &mut AppController, pane: PaneId, x_px: f32, y_px: f32) -> bool {
+    let pane_idx = pane_to_index(pane);
+    let Some(tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
+        return false;
+    };
+    let Some((page_index, pt)) = viewport_px_to_page_pt_2d(
+        &ctrl.pane_layouts[pane_idx],
+        tab.scroll_x_px,
+        tab.scroll_y_px,
+        tab.rotation_steps_cw,
+        x_px,
+        y_px,
+    ) else {
+        return false;
+    };
+    let hit_target = ctrl
+        .ensure_page_links(tab.doc_id, page_index)
+        .iter()
+        .find(|link| {
+            pt.x >= link.bounds_pt.left - 2.0
+                && pt.x <= link.bounds_pt.right + 2.0
+                && pt.y >= link.bounds_pt.top - 2.0
+                && pt.y <= link.bounds_pt.bottom + 2.0
+        })
+        .map(|link| link.target.clone());
+    let Some(target) = hit_target else {
+        return false;
+    };
+    match target {
+        PdfLinkTarget::Page(target_pg) => {
+            jump_pane_to_page_with_history(ctrl, pane, target_pg, HistoryMode::Record);
+            true
+        }
+        PdfLinkTarget::Uri(uri) => {
+            match validate_external_uri(&uri) {
+                Ok(clean_uri) => {
+                    ctrl.pending_confirm =
+                        Some(PendingConfirmAction::ExternalLink(clean_uri.to_owned()));
+                }
+                Err(err) => {
+                    ctrl.status_banner = format!("Blocked external link: {err}");
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn validate_external_uri(uri: &str) -> Result<&str, &'static str> {
+    if uri.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("disallowed control character in URI");
+    }
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:"))
+    {
+        return Err("disallowed URI scheme");
+    }
+    Ok(trimmed)
+}
+
+fn sanitize_and_open_external_uri(uri: &str) -> Result<(), String> {
+    let trimmed = validate_external_uri(uri).map_err(str::to_owned)?;
+    #[cfg(target_os = "linux")]
+    let spawn_res = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+    #[cfg(target_os = "macos")]
+    let spawn_res = std::process::Command::new("open").arg(trimmed).spawn();
+    #[cfg(target_os = "windows")]
+    let spawn_res = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", trimmed])
+        .spawn();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let spawn_res: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported OS",
+    ));
+    spawn_res.map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn parse_dropped_pdf_paths(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let path_str = if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+        {
+            let rest = &trimmed[7..];
+            let without_host = if rest
+                .get(..10)
+                .is_some_and(|h| h.eq_ignore_ascii_case("localhost/"))
+            {
+                &rest[9..]
+            } else {
+                rest
+            };
+            let decoded = decode_percent_utf8(without_host);
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                decoded[1..].to_owned()
+            } else {
+                decoded
+            }
+        } else {
+            trimmed.to_owned()
+        };
+        if !path_str.is_empty() {
+            out.push(PathBuf::from(path_str));
+        }
+    }
+    out
+}
+
+fn decode_percent_utf8(input: &str) -> String {
+    let raw = input.as_bytes();
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                bytes.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Stage 3 navigation, selection, wheel zoom, and UX callback bindings"
+)]
+fn wire_stage3_navigation_and_ux_callbacks(
+    window: &MainWindow,
+    controller: &Rc<RefCell<AppController>>,
+) {
+    let weak_win = window.as_weak();
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_select_sidebar_section(move |sec| {
+            ctrl_rc.borrow_mut().sidebar_section = sec;
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_nav_back(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                let pane = ctrl.workspace.split.active_pane;
+                if let Some((tab_id, cur)) = ctrl.workspace.tab_for_pane(pane).map(|t| {
+                    (
+                        t.tab_id,
+                        NavJumpEntry {
+                            page_index: t.current_page,
+                            scroll_y_px: t.scroll_y_px,
+                        },
+                    )
+                }) {
+                    if let Some(target) = ctrl.workspace.jump_back(tab_id, cur) {
+                        if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                            tab.current_page =
+                                target.page_index.min(tab.page_count.saturating_sub(1));
+                            tab.scroll_y_px = target.scroll_y_px.max(0.0);
+                        }
+                    }
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_nav_forward(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                let pane = ctrl.workspace.split.active_pane;
+                if let Some((tab_id, cur)) = ctrl.workspace.tab_for_pane(pane).map(|t| {
+                    (
+                        t.tab_id,
+                        NavJumpEntry {
+                            page_index: t.current_page,
+                            scroll_y_px: t.scroll_y_px,
+                        },
+                    )
+                }) {
+                    if let Some(target) = ctrl.workspace.jump_forward(tab_id, cur) {
+                        if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                            tab.current_page =
+                                target.page_index.min(tab.page_count.saturating_sub(1));
+                            tab.scroll_y_px = target.scroll_y_px.max(0.0);
+                        }
+                    }
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_prev_search_hit(move || {
+            step_search_hit(&ctrl_rc, -1);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_next_search_hit(move || {
+            step_search_hit(&ctrl_rc, 1);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_jump_search_hit(move |idx| {
+            if let Ok(i) = usize::try_from(idx) {
+                jump_search_hit_index(&ctrl_rc, i);
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_wheel_zoomed(move |pane_id, delta_y, cx, cy| {
+            let pane = index_to_pane(pane_id);
+            handle_wheel_zoom(&ctrl_rc, pane, delta_y, cx, cy);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_page_scroll_step(move |step| {
+            handle_page_scroll_step(&ctrl_rc, step);
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_copy_selection(move || {
+            let Some(win) = weak.upgrade() else {
+                return;
+            };
+            let copied_text = {
+                let ctrl = ctrl_rc.borrow();
+                if !ctrl.selected_text.is_empty() {
+                    Some(ctrl.selected_text.clone())
+                } else if !ctrl.ocr_result_text.is_empty() {
+                    Some(ctrl.ocr_result_text.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(text) = copied_text {
+                let char_count = text.chars().count();
+                win.set_clipboard_text(SharedString::from(text.as_str()));
+                win.invoke_copy_to_clipboard();
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.status_banner = format!("Copied {char_count} character(s) to clipboard");
+                ctrl.sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_dismiss_status_banner(move || {
+            ctrl_rc.borrow_mut().status_banner.clear();
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win;
+        window.on_cancel_lasso(move || {
+            {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.lasso_mode = LassoMode::None;
+                if ctrl.stylus.active_tool == SketchTool::Lasso {
+                    ctrl.stylus.set_active_tool(SketchTool::Browse);
+                }
+                ctrl.status_banner.clear();
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+}
+
+fn step_search_hit(ctrl_rc: &Rc<RefCell<AppController>>, delta: isize) {
+    let target_idx = {
+        let ctrl = ctrl_rc.borrow();
+        let len = ctrl.search_hits.len();
+        if len == 0 {
+            return;
+        }
+        let cur = isize::try_from(ctrl.current_search_hit).unwrap_or(0);
+        let total = isize::try_from(len).unwrap_or(1);
+        let next = (cur + delta).rem_euclid(total);
+        usize::try_from(next).unwrap_or(0)
+    };
+    jump_search_hit_index(ctrl_rc, target_idx);
+}
+
+fn jump_search_hit_index(ctrl_rc: &Rc<RefCell<AppController>>, idx: usize) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let Some(pg) = ctrl.search_hits.get(idx).map(|h| h.page_index) else {
+        return;
+    };
+    ctrl.current_search_hit = idx;
+    let pane = ctrl.workspace.split.active_pane;
+    jump_pane_to_page_with_history(&mut ctrl, pane, pg, HistoryMode::Record);
+}
+
+fn handle_wheel_zoom(
+    ctrl_rc: &Rc<RefCell<AppController>>,
+    pane: PaneId,
+    delta_y: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let pane_idx = pane_to_index(pane);
+    let (vp_w, vp_h) = ctrl.pane_viewports[pane_idx];
+    let Some((old_pct, old_horiz_scroll, old_vert_scroll)) = ctrl
+        .workspace
+        .tab_for_pane(pane)
+        .map(|t| (t.effective_zoom_pct, t.scroll_x_px, t.scroll_y_px))
+    else {
+        return;
+    };
+    let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+    let raw_pct = (f32::from(old_pct) * factor).round();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to MIN_ZOOM_PCT..=MAX_ZOOM_PCT"
+    )]
+    let new_pct = raw_pct.clamp(f32::from(MIN_ZOOM_PCT), f32::from(MAX_ZOOM_PCT)) as u16;
+    if new_pct == old_pct {
+        return;
+    }
+    let (next_horiz_scroll, next_vert_scroll) = compute_cursor_zoom_scroll(
+        old_horiz_scroll,
+        old_vert_scroll,
+        old_pct,
+        new_pct,
+        cursor_x,
+        cursor_y,
+    );
+    ctrl.workspace
+        .set_pane_zoom(pane, ZoomMode::CustomPct(new_pct), vp_w, vp_h);
+    if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+        tab.scroll_x_px = next_horiz_scroll;
+        tab.scroll_y_px = next_vert_scroll;
+    }
+}
+
+fn handle_page_scroll_step(ctrl_rc: &Rc<RefCell<AppController>>, step: i32) {
+    let mut ctrl = ctrl_rc.borrow_mut();
+    let pane = ctrl.workspace.split.active_pane;
+    let pane_idx = pane_to_index(pane);
+    let (_, vp_h) = ctrl.pane_viewports[pane_idx];
+    let content_h = ctrl.pane_content_heights[pane_idx];
+    let max_scroll = (content_h - vp_h).max(0.0);
+    let Some(tab_meta) = ctrl
+        .workspace
+        .tab_for_pane(pane)
+        .map(|t| (t.reading_mode, t.current_page, t.page_count, t.scroll_y_px))
+    else {
+        return;
+    };
+    let (mode, cur_pg, page_count, cur_sy) = tab_meta;
+    match step {
+        0 => {
+            if mode == ReadingMode::SinglePage || cur_sy <= 0.5 {
+                let target = cur_pg.saturating_sub(1);
+                jump_pane_to_page_with_history(&mut ctrl, pane, target, HistoryMode::Skip);
+            } else if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                tab.scroll_y_px = (cur_sy - vp_h * 0.85).max(0.0);
+            }
+        }
+        1 => {
+            if mode == ReadingMode::SinglePage || cur_sy >= max_scroll - 0.5 {
+                let target = cur_pg.saturating_add(1).min(page_count.saturating_sub(1));
+                jump_pane_to_page_with_history(&mut ctrl, pane, target, HistoryMode::Skip);
+            } else if let Some(tab) = ctrl.workspace.tab_for_pane_mut(pane) {
+                tab.scroll_y_px = (cur_sy + vp_h * 0.85).min(max_scroll);
+            }
+        }
+        2 => {
+            jump_pane_to_page_with_history(&mut ctrl, pane, 0, HistoryMode::Record);
+        }
+        3 => {
+            let last_pg = page_count.saturating_sub(1);
+            jump_pane_to_page_with_history(&mut ctrl, pane, last_pg, HistoryMode::Record);
+        }
+        _ => {}
+    }
 }
 
 #[expect(
@@ -3870,13 +5174,19 @@ fn wire_password_and_toolkit_callbacks(
                 return;
             };
 
-            let base_name = tab
+            let raw_base = tab
                 .path
                 .as_deref()
                 .and_then(|p| p.file_stem())
                 .and_then(|s| s.to_str())
                 .unwrap_or(tab.title.as_str());
-            let default_name = format!("{base_name}_protected.pdf");
+            let clean_base = sanitize_dialog_filename(raw_base, "document", "pdf");
+            let base_stem = clean_base.strip_suffix(".pdf").unwrap_or("document");
+            let default_name = sanitize_dialog_filename(
+                &format!("{base_stem}_protected.pdf"),
+                "document_protected",
+                "pdf",
+            );
             let Some(output_path) = pick_save_pdf(&default_name) else {
                 return;
             };
@@ -3938,6 +5248,7 @@ fn wire_password_and_toolkit_callbacks(
                             && !ctrl.workspace.tabs.iter().any(|t| t.doc_id == old_doc_id)
                         {
                             let _ = ctrl.engine.close_document(old_doc_id);
+                            ctrl.tile_image_cache.remove_doc(old_doc_id);
                         }
                     }
                     let label = saved_path
@@ -4221,13 +5532,16 @@ fn wire_password_and_toolkit_callbacks(
                 return;
             }
 
-            let stem = tab
+            let raw_stem = tab
                 .path
                 .as_deref()
                 .and_then(|p| p.file_stem())
                 .and_then(|s| s.to_str())
                 .unwrap_or(tab.title.as_str());
-            let default_name = format!("{stem}_edited.pdf");
+            let clean_base = sanitize_dialog_filename(raw_stem, "document", "pdf");
+            let stem = clean_base.strip_suffix(".pdf").unwrap_or("document");
+            let default_name =
+                sanitize_dialog_filename(&format!("{stem}_edited.pdf"), "document_edited", "pdf");
             let Some(out_path) = pick_save_pdf(&default_name) else {
                 return;
             };
@@ -4274,6 +5588,38 @@ fn wire_password_and_toolkit_callbacks(
                 let mut ctrl = ctrl_rc.borrow_mut();
                 ctrl.toolkit_image_paths.extend(picked);
                 ctrl.toolkit_status = ToolkitStatus::None;
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_images_move_up(move |idx| {
+            if let Ok(i) = usize::try_from(idx) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if i > 0 && i < ctrl.toolkit_image_paths.len() {
+                    ctrl.toolkit_image_paths.swap(i, i - 1);
+                }
+            }
+            if let Some(win) = weak.upgrade() {
+                ctrl_rc.borrow_mut().sync_ui(&win);
+            }
+        });
+    }
+
+    {
+        let ctrl_rc = Rc::clone(controller);
+        let weak = weak_win.clone();
+        window.on_toolkit_images_move_down(move |idx| {
+            if let Ok(i) = usize::try_from(idx) {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                if i + 1 < ctrl.toolkit_image_paths.len() {
+                    ctrl.toolkit_image_paths.swap(i, i + 1);
+                }
             }
             if let Some(win) = weak.upgrade() {
                 ctrl_rc.borrow_mut().sync_ui(&win);
@@ -4451,7 +5797,8 @@ fn wire_password_and_toolkit_callbacks(
                 }
                 return;
             };
-            let Some(out_path) = pick_save_pptx(&tab.title) else {
+            let default_pptx_name = sanitize_dialog_filename(&tab.title, "slides", "pptx");
+            let Some(out_path) = pick_save_pptx(&default_pptx_name) else {
                 return;
             };
 
@@ -4801,19 +6148,25 @@ mod tests {
             t.dirty = true;
         }
         ctrl.request_close_tab(tab_id);
-        assert_eq!(ctrl.pending_close, Some(PendingCloseTarget::Tab(tab_id)));
+        assert_eq!(
+            ctrl.pending_confirm,
+            Some(PendingConfirmAction::Close(PendingCloseTarget::Tab(tab_id)))
+        );
         assert_eq!(ctrl.workspace.tabs.len(), 1);
 
         // Cancel preserves dirty tab; window close guard blocks exit.
-        ctrl.confirm_close_cancel();
-        assert!(ctrl.pending_close.is_none());
+        ctrl.confirm_cancel();
+        assert!(ctrl.pending_confirm.is_none());
         assert!(!ctrl.request_close_window());
-        assert_eq!(ctrl.pending_close, Some(PendingCloseTarget::WindowQuit));
+        assert_eq!(
+            ctrl.pending_confirm,
+            Some(PendingConfirmAction::Close(PendingCloseTarget::WindowQuit))
+        );
 
         // Save in-memory tab reloads engine, clears dirty flag, and closes cleanly.
         let save_path =
             std::env::temp_dir().join(format!("kitepdf_c3_save_{}.pdf", std::process::id()));
-        let should_quit = ctrl.confirm_close_save_with(|_| Some(save_path.clone()));
+        let should_quit = ctrl.confirm_accept_with(|_| Some(save_path.clone()));
         assert!(should_quit);
         assert!(save_path.is_file());
         let _ = std::fs::remove_file(&save_path);
@@ -4985,5 +6338,221 @@ mod tests {
                 .effective_zoom_pct,
             150
         );
+    }
+
+    #[test]
+    fn stage3_drop_uris_and_external_uri_validation() {
+        let dropped = parse_dropped_pdf_paths(
+            "file:///tmp/my%20notes%2B1.pdf\n# comment\nfile://localhost/tmp/second.pdf\n/tmp/plain.pdf",
+        );
+        assert_eq!(
+            dropped,
+            vec![
+                PathBuf::from("/tmp/my notes+1.pdf"),
+                PathBuf::from("/tmp/second.pdf"),
+                PathBuf::from("/tmp/plain.pdf"),
+            ]
+        );
+
+        assert!(validate_external_uri("javascript:alert(1)").is_err());
+        assert!(validate_external_uri("https://example.com\n").is_err());
+        assert_eq!(
+            validate_external_uri("https://example.com/docs?page=2"),
+            Ok("https://example.com/docs?page=2")
+        );
+    }
+
+    #[test]
+    fn stage3_nav_history_and_inline_freetext_edit() {
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let mut ctrl = AppController::new(engine, RenderPreset::TypedAcademic);
+        let blank = build_blank_test_pdf(3);
+        let (doc_id, meta, pages) = ctrl
+            .engine
+            .open_bytes(blank.clone(), None)
+            .expect("open blank pdf");
+        let tab_id = ctrl.mount_opened_pdf(OpenedPdfMount {
+            path: None,
+            doc_id,
+            metadata: meta,
+            pages,
+            outline: Vec::new(),
+            annotations: SketchDocument::new(),
+            source_bytes: Some(blank),
+            was_encrypted: false,
+            unlocked_passcode: None,
+            unlocked_encrypt_mode: None,
+            unlocked_permissions: None,
+        });
+
+        let style = ctrl.current_sketch_style();
+        if let Some(tab) = ctrl.workspace.tab_for_pane_mut(PaneId::Primary) {
+            tab.annotations.add_element(SketchElement {
+                id: 77,
+                page_index: 0,
+                seed: 1,
+                kind: SketchKind::FreeText {
+                    bounds: PageRectPt {
+                        left: 40.0,
+                        top: 40.0,
+                        right: 160.0,
+                        bottom: 84.0,
+                    },
+                    text: String::from("Original"),
+                    font: SketchFontFamily::HandLettered,
+                    font_size_pt: 14.0,
+                },
+                style,
+            });
+        }
+
+        jump_pane_to_page_with_history(&mut ctrl, PaneId::Primary, 2, HistoryMode::Record);
+        assert_eq!(
+            ctrl.workspace
+                .tab_for_pane(PaneId::Primary)
+                .expect("tab")
+                .current_page,
+            2
+        );
+        assert!(ctrl.workspace.can_go_back(tab_id));
+        let back = ctrl
+            .workspace
+            .jump_back(
+                tab_id,
+                NavJumpEntry {
+                    page_index: 2,
+                    scroll_y_px: 0.0,
+                },
+            )
+            .expect("back entry");
+        assert_eq!(back.page_index, 0);
+
+        let rc = Rc::new(RefCell::new(ctrl));
+        {
+            let mut c = rc.borrow_mut();
+            c.pending_text = Some(PendingTextAnnotation {
+                pane: PaneId::Primary,
+                page_index: 0,
+                anchor_pt: Point2D { x: 40.0, y: 40.0 },
+                viewport_x_px: 40.0,
+                viewport_y_px: 40.0,
+                edit_element_id: Some(77),
+                callout_end_pt: None,
+                initial_text: String::from("Original"),
+            });
+        }
+        commit_pending_text(&rc, PaneId::Primary, "Updated Note");
+        let tab = rc
+            .borrow()
+            .workspace
+            .tab_for_pane(PaneId::Primary)
+            .expect("tab")
+            .clone();
+        match &tab.annotations.elements[0].kind {
+            SketchKind::FreeText { text, .. } => assert_eq!(text, "Updated Note"),
+            _ => panic!("expected updated FreeText element"),
+        }
+    }
+
+    #[test]
+    fn external_link_prompts_confirm_dialog_and_unclean_exit_prompts_recovery() {
+        let engine = PdfEngine::new(PdfEngineConfig::default()).expect("init PdfEngine");
+        let mut ctrl = AppController::new(engine, RenderPreset::TypedAcademic);
+
+        let pid = std::process::id();
+        let pdf_path = std::env::temp_dir().join(format!("kitepdf_crash_recover_{pid}.pdf"));
+        let session_path = std::env::temp_dir().join(format!("kitepdf_crash_session_{pid}.json"));
+        let _ = std::fs::remove_file(&session_path);
+        std::fs::write(&pdf_path, build_blank_test_pdf(4)).expect("write test pdf");
+
+        let snap = SessionSnapshot {
+            open_paths: vec![pdf_path.clone()],
+            tabs: vec![crate::workspace::SessionTabState {
+                path: pdf_path.clone(),
+                page_index: 2,
+                zoom_pct: 140,
+            }],
+            active_index: 0,
+            dark_mode: true,
+            theme_mode: Some(ThemePreference::Dark),
+            accent: crate::workspace::AccentPreset::DeepOcean,
+            auto_beautify_writing: false,
+            recent_files: vec![pdf_path.clone()],
+            unclean_exit: true,
+        };
+        save_session(&session_path, &snap).expect("write unclean session");
+
+        ctrl.session_path = Some(session_path.clone());
+        ctrl.restore_session_if_present();
+        assert!(
+            ctrl.workspace.tabs.is_empty(),
+            "should prompt before auto-opening"
+        );
+        assert!(matches!(
+            ctrl.pending_confirm,
+            Some(PendingConfirmAction::RecoverSession(_))
+        ));
+
+        assert!(!ctrl.confirm_accept_with(|_| None));
+        assert!(ctrl.pending_confirm.is_none());
+        let restored = ctrl
+            .workspace
+            .tab_for_pane(PaneId::Primary)
+            .expect("restored tab");
+        assert_eq!(restored.current_page, 2);
+        assert_eq!(restored.effective_zoom_pct, 140);
+
+        ctrl.persist_session();
+        let clean = load_session(&session_path).expect("reload clean session");
+        assert!(!clean.unclean_exit);
+        assert_eq!(clean.effective_tabs()[0].page_index, 2);
+
+        ctrl.pane_viewports[0] = (960.0, 720.0);
+        let (layouts, _) = compute_page_layouts_for_view(
+            &restored.pages,
+            restored.reading_mode,
+            restored.effective_zoom_pct,
+            restored.rotation_steps_cw,
+            960.0,
+            720.0,
+            2,
+        );
+        ctrl.pane_layouts[0] = layouts;
+        ctrl.page_links_cache.insert(
+            (restored.doc_id, 2),
+            vec![PdfPageLink {
+                bounds_pt: PageRectPt {
+                    left: 50.0,
+                    top: 50.0,
+                    right: 250.0,
+                    bottom: 90.0,
+                },
+                target: PdfLinkTarget::Uri(String::from("https://example.com/guide")),
+            }],
+        );
+        let target_px = page_pt_to_viewport_px_2d(
+            &ctrl.pane_layouts[0][2],
+            restored.scroll_x_px,
+            restored.scroll_y_px,
+            restored.rotation_steps_cw,
+            Point2D { x: 100.0, y: 70.0 },
+        );
+        assert!(try_activate_link_at(
+            &mut ctrl,
+            PaneId::Primary,
+            target_px.x,
+            target_px.y
+        ));
+        assert_eq!(
+            ctrl.pending_confirm,
+            Some(PendingConfirmAction::ExternalLink(String::from(
+                "https://example.com/guide"
+            )))
+        );
+        ctrl.confirm_cancel();
+        assert!(ctrl.pending_confirm.is_none());
+
+        let _ = std::fs::remove_file(&pdf_path);
+        let _ = std::fs::remove_file(&session_path);
     }
 }

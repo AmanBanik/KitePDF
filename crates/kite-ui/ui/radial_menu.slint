@@ -20,18 +20,20 @@ export component RadialPieMenu inherits Rectangle {
     callback toggle-auto-beautify();
     callback dismiss();
 
-    property <length> menu-size: 216px;
-    property <length> half-size: 108px;
-    property <length> ring-radius: 70px;
+    property <length> menu-size: 248px;
+    property <length> half-size: 124px;
+    property <length> ring-radius: 86px;
     property <[RadialSliceItem]> slices: [
-        { tool-id: 1, short-code: "~",   label: "Ink",     angle: -90deg },
-        { tool-id: 2, short-code: "->",  label: "Arrow",   angle: -45deg },
-        { tool-id: 3, short-code: "[]",  label: "Box",     angle: 0deg },
-        { tool-id: 4, short-code: "<>",  label: "Diamond", angle: 45deg },
-        { tool-id: 5, short-code: "()",  label: "Ellipse", angle: 90deg },
-        { tool-id: 6, short-code: "Aa",  label: "Text",    angle: 135deg },
-        { tool-id: 7, short-code: "[]+", label: "Lasso",   angle: 180deg },
-        { tool-id: 8, short-code: "Del", label: "Eraser",  angle: 225deg },
+        { tool-id: 1,  short-code: "~",   label: "Ink",     angle: -90deg },
+        { tool-id: 2,  short-code: "->",  label: "Arrow",   angle: -54deg },
+        { tool-id: 3,  short-code: "[]",  label: "Box",     angle: -18deg },
+        { tool-id: 4,  short-code: "<>",  label: "Diamond", angle: 18deg },
+        { tool-id: 5,  short-code: "()",  label: "Ellipse", angle: 54deg },
+        { tool-id: 10, short-code: "Q",   label: "Callout", angle: 90deg },
+        { tool-id: 6,  short-code: "Aa",  label: "Text",    angle: 126deg },
+        { tool-id: 7,  short-code: "[]+", label: "Lasso",   angle: 162deg },
+        { tool-id: 9,  short-code: "Sel", label: "Select",  angle: 198deg },
+        { tool-id: 8,  short-code: "Del", label: "Eraser",  angle: 234deg },
     ];
 
     visible: root.open;
@@ -46,7 +48,7 @@ export component RadialPieMenu inherits Rectangle {
 
     if (root.open): Rectangle {
         x: clamp(root.center-x - root.half-size, 12px, max(12px, root.width - root.menu-size - 12px));
-        y: clamp(root.center-y - root.half-size, 12px, max(12px, root.height - root.menu-size - 12px));
+        y: clamp(root.center-y - root.half-size, 12px, max(12px, root.height - root.menu-size - 56px));
         width: root.menu-size;
         height: root.menu-size;
         border-radius: root.half-size;
@@ -62,7 +64,7 @@ export component RadialPieMenu inherits Rectangle {
             height: 100%;
         }
 
-        // Crisp 8-sector hairline radial spokes
+        // Crisp 10-sector hairline radial spokes (sector boundaries every 36 deg starting at -72 deg)
         Path {
             x: 0px;
             y: 0px;
@@ -70,20 +72,20 @@ export component RadialPieMenu inherits Rectangle {
             height: root.menu-size;
             viewbox-x: 0;
             viewbox-y: 0;
-            viewbox-width: 216;
-            viewbox-height: 216;
+            viewbox-width: 248;
+            viewbox-height: 248;
             fit: ImageFit.fill;
             stroke: KiteTheme.hairline;
             stroke-width: 1px;
-            commands: "M 108 108 L 70.6 17.6 M 108 108 L 145.4 17.6 M 108 108 L 198.4 70.6 M 108 108 L 198.4 145.4 M 108 108 L 145.4 198.4 M 108 108 L 70.6 198.4 M 108 108 L 17.6 145.4 M 108 108 L 17.6 70.6";
+            commands: "M 124 124 L 159.2 15.6 M 124 124 L 216.2 57.0 M 124 124 L 238.0 124.0 M 124 124 L 216.2 191.0 M 124 124 L 159.2 232.4 M 124 124 L 88.8 232.4 M 124 124 L 31.8 191.0 M 124 124 L 10.0 124.0 M 124 124 L 31.8 57.0 M 124 124 L 88.8 15.6";
         }
 
-        // 8 radial tool slices
+        // 10 radial tool slices (aligned with kite_ui::stylus::RADIAL_SLICES)
         for slice in root.slices: Rectangle {
             property <bool> is-selected: root.active-tool == slice.tool-id;
 
-            width: 48px;
-            height: 36px;
+            width: 46px;
+            height: 32px;
             x: root.half-size + root.ring-radius * cos(slice.angle) - self.width / 2;
             y: root.half-size + root.ring-radius * sin(slice.angle) - self.height / 2;
             border-radius: 10px;

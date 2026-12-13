@@ -88,6 +88,7 @@ fn assert_page_renders_non_white(engine: &PdfEngine, doc_id: DocId, page_index: 
                 tile_x: 0,
                 tile_y: 0,
                 zoom_pct: 100,
+                preset: RenderPreset::TypedAcademic,
             },
             priority: TilePriority::Visible,
             preset: RenderPreset::TypedAcademic,

@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
@@ -19,6 +21,10 @@ const FILE_ENCRYPTION_KEY_LEN: usize = 32;
 const FILE_ID_LEN: usize = 16;
 /// Lowercase hexadecimal lookup table for secret-safe encoding without formatter overhead.
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+/// Maximum input PDF file size accepted by [`encrypt_pdf_file`] (256 MiB).
+const MAX_CRYPTO_PDF_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+/// Monotonic sequence counter used to create unique atomic-write temporary files.
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors produced during PDF encryption, decryption, or encryption inspection.
 #[non_exhaustive]
@@ -237,21 +243,85 @@ pub fn encrypt_pdf_bytes(pdf_bytes: &[u8], opts: &EncryptOptions) -> Result<Vec<
     Ok(encrypted)
 }
 
-/// Reads a PDF from `input`, encrypts it using [`encrypt_pdf_bytes`], and writes it to `output`.
+/// Reads a PDF from `input` (up to 256 MiB), encrypts it using [`encrypt_pdf_bytes`],
+/// and writes it atomically to `output`.
 ///
 /// # Errors
 ///
-/// Returns [`CryptoError::Io`] if reading `input` or writing `output` fails, or any
-/// [`CryptoError`] produced by [`encrypt_pdf_bytes`].
+/// Returns [`CryptoError::Io`] if `input` exceeds 256 MiB, reading `input` fails, or
+/// writing `output` fails, or any [`CryptoError`] produced by [`encrypt_pdf_bytes`].
 pub fn encrypt_pdf_file(
     input: &Path,
     output: &Path,
     opts: &EncryptOptions,
 ) -> Result<(), CryptoError> {
+    let meta = std::fs::metadata(input)?;
+    if meta.len() > MAX_CRYPTO_PDF_INPUT_BYTES {
+        return Err(CryptoError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "input PDF '{}' is {} bytes, exceeding the {MAX_CRYPTO_PDF_INPUT_BYTES}-byte limit",
+                input.display(),
+                meta.len()
+            ),
+        )));
+    }
     let pdf_bytes = std::fs::read(input)?;
     let encrypted = encrypt_pdf_bytes(&pdf_bytes, opts)?;
-    std::fs::write(output, encrypted)?;
+    write_file_atomically(output, &encrypted)?;
     Ok(())
+}
+
+fn write_file_atomically(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    const MAX_TEMP_ATTEMPTS: usize = 16;
+
+    let parent = match output.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("output path '{}' has no parent directory", output.display()),
+            ));
+        }
+    };
+    let pid = std::process::id();
+
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".kite_crypto_{pid}_{seq}.tmp"));
+
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+
+        match open_opts.open(&tmp_path) {
+            Ok(mut file) => {
+                let write_res = file.write_all(bytes).and_then(|()| file.flush());
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                if let Err(err) = std::fs::rename(&tmp_path, output) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "unable to allocate unique temporary file for atomic PDF write",
+    ))
 }
 
 /// Decrypts an R2–R6 password-protected PDF and returns plaintext PDF bytes with `/Encrypt` stripped.
@@ -893,6 +963,111 @@ mod tests {
             !inspect_encryption_status(&decrypted)
                 .expect("inspect decrypted")
                 .is_encrypted
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "uses SystemTime and filesystem I/O unsupported under Miri isolation"
+    )]
+    fn encrypt_pdf_file_atomic_write_replaces_existing_and_cleans_temp_on_error() {
+        let plain = build_sample_pdf(TrailerIdMode::WithId);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kite_crypto_atomic_test_{nonce}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let input_path = dir.join("input.pdf");
+        let output_path = dir.join("output.pdf");
+        std::fs::write(&input_path, &plain).expect("write input");
+        std::fs::write(&output_path, b"stale plaintext bytes").expect("seed stale output");
+
+        let opts = EncryptOptions {
+            user_passcode: Zeroizing::new("AbC123".to_owned()),
+            owner_passphrase: None,
+            mode: ProtectionMode::QuickPermutation6,
+            permissions: PdfPermissions::default(),
+            encrypt_metadata: true,
+        };
+        encrypt_pdf_file(&input_path, &output_path, &opts).expect("atomic overwrite succeeds");
+
+        let encrypted = std::fs::read(&output_path).expect("read encrypted output");
+        assert!(
+            inspect_encryption_status(&encrypted)
+                .expect("inspect encrypted")
+                .is_encrypted
+        );
+
+        let entries_after_ok: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(entries_after_ok.len(), 2, "no temp files should remain");
+
+        let dir_target = dir.join("existing_dir_target");
+        std::fs::create_dir_all(&dir_target).expect("create blocking directory");
+        let err = encrypt_pdf_file(&input_path, &dir_target, &opts)
+            .expect_err("renaming temp file onto an existing directory must fail");
+        assert!(matches!(err, CryptoError::Io(_)));
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                name.to_string_lossy().ends_with(".tmp").then_some(name)
+            })
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed atomic write must remove temp file, found {leftover_tmps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "uses SystemTime and filesystem I/O unsupported under Miri isolation"
+    )]
+    fn encrypt_pdf_file_rejects_oversized_input() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kite_crypto_oversize_test_{nonce}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let input_path = dir.join("oversized.pdf");
+        let output_path = dir.join("output.pdf");
+
+        let file = std::fs::File::create(&input_path).expect("create sparse file");
+        file.set_len(MAX_CRYPTO_PDF_INPUT_BYTES + 1)
+            .expect("set sparse length above 256 MiB");
+        drop(file);
+
+        let opts = EncryptOptions {
+            user_passcode: Zeroizing::new("AbC123".to_owned()),
+            owner_passphrase: None,
+            mode: ProtectionMode::QuickPermutation6,
+            permissions: PdfPermissions::default(),
+            encrypt_metadata: true,
+        };
+        let err = encrypt_pdf_file(&input_path, &output_path, &opts)
+            .expect_err("oversized PDF input must be rejected before fs::read");
+        match err {
+            CryptoError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(io_err.to_string().contains("exceeding"));
+            }
+            other => panic!("expected CryptoError::Io(InvalidInput), got {other:?}"),
+        }
+        assert!(
+            !output_path.exists(),
+            "output file must not be created when input exceeds size limit"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

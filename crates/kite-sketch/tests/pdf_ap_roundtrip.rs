@@ -286,6 +286,7 @@ fn render_tile_zero(
             tile_x: 0,
             tile_y: 0,
             zoom_pct: 100,
+            preset: RenderPreset::TypedAcademic,
         },
         priority: TilePriority::Visible,
         preset: RenderPreset::TypedAcademic,
