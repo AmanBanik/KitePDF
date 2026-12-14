@@ -45,10 +45,14 @@
         <File Id="OrtProvidersDll" Source="$(var.StageDir)\onnxruntime_providers_shared.dll" KeyPath="yes" />
       </Component>
       <?endif ?>
-      <Component Id="DocFilesComp" Guid="*">
+      <Component Id="LicenseMitComp" Guid="*">
         <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
-        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
-        <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" />
+      </Component>
+      <Component Id="LicenseApacheComp" Guid="*">
+        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeMdComp" Guid="*">
+        <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" KeyPath="yes" />
       </Component>
       <Component Id="PdfOpenWithReg" Guid="*">
         <RegistryValue Root="HKLM" Key="Software\Classes\KitePDF.PDF" Value="KitePDF Document" Type="string" KeyPath="yes" />
@@ -74,19 +78,29 @@
     </ComponentGroup>
 
     <ComponentGroup Id="IconAssets" Directory="IconsDir">
-      <Component Id="IcoComp" Guid="*">
+      <Component Id="IconIcoComp" Guid="*">
         <File Id="IconIco" Source="$(var.StageDir)\assets\icons\kitepdf.ico" KeyPath="yes" />
-        <File Id="IconLogo" Source="$(var.StageDir)\assets\icons\kitepdf-logo.png" />
-        <File Id="Icon64" Source="$(var.StageDir)\assets\icons\kitepdf-icon-64.png" />
-        <File Id="Icon256" Source="$(var.StageDir)\assets\icons\kitepdf-icon-256.png" />
-        <File Id="Icon512" Source="$(var.StageDir)\assets\icons\kitepdf-icon-512.png" />
+      </Component>
+      <Component Id="IconLogoComp" Guid="*">
+        <File Id="IconLogo" Source="$(var.StageDir)\assets\icons\kitepdf-logo.png" KeyPath="yes" />
+      </Component>
+      <Component Id="Icon64Comp" Guid="*">
+        <File Id="Icon64" Source="$(var.StageDir)\assets\icons\kitepdf-icon-64.png" KeyPath="yes" />
+      </Component>
+      <Component Id="Icon256Comp" Guid="*">
+        <File Id="Icon256" Source="$(var.StageDir)\assets\icons\kitepdf-icon-256.png" KeyPath="yes" />
+      </Component>
+      <Component Id="Icon512Comp" Guid="*">
+        <File Id="Icon512" Source="$(var.StageDir)\assets\icons\kitepdf-icon-512.png" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <ComponentGroup Id="BrandingAssets" Directory="BrandingDir">
       <Component Id="BrandingBgComp" Guid="*">
         <File Id="IdentityBg" Source="$(var.StageDir)\assets\branding\v1_00_identity_bg.jpg" KeyPath="yes" />
-        <File Id="BrandingCredits" Source="$(var.StageDir)\assets\branding\CREDITS.md" />
+      </Component>
+      <Component Id="BrandingCreditsComp" Guid="*">
+        <File Id="BrandingCredits" Source="$(var.StageDir)\assets\branding\CREDITS.md" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
