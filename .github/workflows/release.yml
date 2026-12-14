@@ -122,8 +122,12 @@ jobs:
           if (-not (Test-Path "$stage\onnxruntime.dll")) { throw "Missing onnxruntime.dll" }
           if (-not (Test-Path "$stage\assets\models\en_PP-OCRv4_rec_infer.onnx")) { throw "Missing PP-OCRv4 model" }
           if (-not (Test-Path "$stage\assets\models\ppocr_en_dict.txt")) { throw "Missing PP-OCRv4 dict" }
-          & "$stage\kitepdf.exe" --headless-check
-          if ($LASTEXITCODE -ne 0) { throw "kitepdf.exe --headless-check failed" }
+          $stdoutLog = Join-Path $env:TEMP "kitepdf-headless-stdout.txt"
+          $stderrLog = Join-Path $env:TEMP "kitepdf-headless-stderr.txt"
+          $proc = Start-Process -FilePath "$stage\kitepdf.exe" -ArgumentList "--headless-check" -Wait -PassThru -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+          if (Test-Path $stdoutLog) { Get-Content $stdoutLog; Remove-Item $stdoutLog -Force }
+          if (Test-Path $stderrLog) { Get-Content $stderrLog; Remove-Item $stderrLog -Force }
+          if ($proc.ExitCode -ne 0) { throw "kitepdf.exe --headless-check failed with exit code $($proc.ExitCode)" }
 
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
