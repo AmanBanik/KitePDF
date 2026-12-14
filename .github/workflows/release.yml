@@ -82,13 +82,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Setup .NET 8 and WiX Toolset v4
+      - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.x"
 
-      - name: Install WiX CLI
-        run: dotnet tool install --global wix
+      - name: Install WiX CLI (v5.0.2)
+        shell: pwsh
+        run: |
+          if (Get-Command wix -ErrorAction SilentlyContinue) {
+            dotnet tool uninstall --global wix 2>$null | Out-Null
+          }
+          dotnet tool install --global wix --version 5.0.2
+          wix --version
 
       - name: Resolve package version
         id: meta
