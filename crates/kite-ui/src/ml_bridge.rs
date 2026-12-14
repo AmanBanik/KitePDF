@@ -70,11 +70,8 @@ pub fn discover_models_dir() -> Option<PathBuf> {
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(4) {
-            let candidate = ancestor.join("assets").join("models");
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
+        if let Some(found) = discover_models_dir_near_exe(&exe) {
+            return Some(found);
         }
     }
 
@@ -98,6 +95,23 @@ pub fn discover_models_dir() -> Option<PathBuf> {
     None
 }
 
+fn discover_models_dir_near_exe(exe: &Path) -> Option<PathBuf> {
+    for ancestor in exe.ancestors().skip(1).take(4) {
+        for sub in [
+            "assets/models",
+            "share/kitepdf/assets/models",
+            "lib/kitepdf/assets/models",
+            "models",
+        ] {
+            let candidate = ancestor.join(sub);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn first_ort_dylib_in_dir(dir: &Path) -> Option<PathBuf> {
     const CANDIDATE_NAMES: &[&str] = &[
         #[cfg(target_os = "linux")]
@@ -115,6 +129,22 @@ fn first_ort_dylib_in_dir(dir: &Path) -> Option<PathBuf> {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(files) = std::fs::read_dir(dir) {
+        let mut versioned: Vec<PathBuf> = files
+            .flatten()
+            .filter_map(|file| {
+                let path = file.path();
+                let name = file.file_name();
+                let name_str = name.to_string_lossy();
+                (name_str.starts_with("libonnxruntime.so.") && path.is_file()).then_some(path)
+            })
+            .collect();
+        versioned.sort();
+        if let Some(best) = versioned.pop() {
+            return Some(best);
         }
     }
     None
@@ -158,17 +188,8 @@ fn discover_ort_dylib() -> Option<PathBuf> {
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(3) {
-            for sub in ["", "lib", "vendor/ort", "assets/models"] {
-                let dir = if sub.is_empty() {
-                    ancestor.to_path_buf()
-                } else {
-                    ancestor.join(sub)
-                };
-                if let Some(found) = first_ort_dylib_in_dir(&dir) {
-                    return Some(found);
-                }
-            }
+        if let Some(found) = discover_ort_dylib_near_exe(&exe) {
+            return Some(found);
         }
     }
 
@@ -206,6 +227,29 @@ fn discover_ort_dylib() -> Option<PathBuf> {
         }
     }
 
+    None
+}
+
+fn discover_ort_dylib_near_exe(exe: &Path) -> Option<PathBuf> {
+    for ancestor in exe.ancestors().skip(1).take(3) {
+        for sub in [
+            "",
+            "lib",
+            "lib/kitepdf",
+            "vendor/ort",
+            "share/kitepdf/assets/models",
+            "assets/models",
+        ] {
+            let dir = if sub.is_empty() {
+                ancestor.to_path_buf()
+            } else {
+                ancestor.join(sub)
+            };
+            if let Some(found) = first_ort_dylib_in_dir(&dir) {
+                return Some(found);
+            }
+        }
+    }
     None
 }
 
@@ -952,6 +996,39 @@ mod tests {
             tab.annotations.elements[0].kind,
             SketchKind::FreeText { ref text, .. } if text == "∑"
         ));
+    }
+
+    #[test]
+    fn packaged_fhs_and_appimage_layouts_resolve_models_and_ort() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("kitepdf_pkg_layout_{stamp}"));
+        let exe_path = root.join("usr").join("bin").join("kitepdf");
+        let models_dir = root
+            .join("usr")
+            .join("share")
+            .join("kitepdf")
+            .join("assets")
+            .join("models");
+        let pkg_lib_dir = root.join("usr").join("lib").join("kitepdf");
+        std::fs::create_dir_all(exe_path.parent().expect("bin parent")).expect("mkdir bin");
+        std::fs::create_dir_all(&models_dir).expect("mkdir models");
+        std::fs::create_dir_all(&pkg_lib_dir).expect("mkdir lib");
+
+        #[cfg(target_os = "linux")]
+        let ort_file = pkg_lib_dir.join("libonnxruntime.so.1.20.1");
+        #[cfg(target_os = "windows")]
+        let ort_file = pkg_lib_dir.join("onnxruntime.dll");
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let ort_file = pkg_lib_dir.join("libonnxruntime.dylib");
+
+        std::fs::write(&ort_file, b"ort-stub").expect("write ort stub");
+
+        assert_eq!(discover_models_dir_near_exe(&exe_path), Some(models_dir));
+        assert_eq!(discover_ort_dylib_near_exe(&exe_path), Some(ort_file));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

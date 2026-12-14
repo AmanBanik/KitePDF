@@ -2677,7 +2677,7 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
                     ctrl.lasso_mode = LassoMode::BeautifyWriting;
                     ctrl.stylus.set_active_tool(SketchTool::Lasso);
                     ctrl.status_banner = String::from(
-                        "Drag a box around handwritten ink to beautify recognized characters",
+                        "Drag a Snappy box around handwritten ink to convert recognized characters",
                     );
                 }
             }
@@ -2697,9 +2697,11 @@ fn wire_window_callbacks(window: &MainWindow, controller: &Rc<RefCell<AppControl
                 ctrl.stylus.close_radial_menu();
                 let enabled = ctrl.workspace.auto_beautify_writing;
                 ctrl.status_banner = if enabled {
-                    String::from("Auto-Ink ON: high-confidence strokes convert on pen lift")
+                    String::from("Auto-Snappy ON: high-confidence strokes convert on pen lift")
                 } else {
-                    String::from("Auto-Ink OFF: raw ink preserved — use Beautify / B-Box on demand")
+                    String::from(
+                        "Auto-Snappy OFF: raw ink preserved — use Snappy / S-Box on demand",
+                    )
                 };
             }
             if let Some(win) = weak.upgrade() {
@@ -3436,7 +3438,7 @@ fn schedule_ocr_idle_unload(ctrl_rc: &Rc<RefCell<AppController>>, delay: std::ti
 
 fn format_beautify_banner(summary: &crate::ml_bridge::BeautifyTabSummary) -> String {
     format!(
-        "Beautified {} glyph(s), kept {} raw ink ({:.1} ms) — Ctrl+Z undo / Ctrl+Y redo",
+        "Snappy converted {} glyph(s), kept {} raw ink ({:.1} ms) — Ctrl+Z undo / Ctrl+Y redo",
         summary.recognized_count, summary.preserved_count, summary.total_latency_ms
     )
 }
@@ -3448,7 +3450,7 @@ fn math_snap_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
     let preferred_id = ctrl.stylus.selected_element_id;
     let mut next_id = ctrl.next_element_id;
     let Some(mut tab) = ctrl.workspace.tab_for_pane(pane).cloned() else {
-        ctrl.status_banner = String::from("Open a PDF before beautifying handwriting");
+        ctrl.status_banner = String::from("Open a PDF before running Snappy");
         return;
     };
 
@@ -3466,7 +3468,7 @@ fn math_snap_active_tab(ctrl_rc: &Rc<RefCell<AppController>>) {
             ctrl.status_banner = format_beautify_banner(&summary);
         }
         Err(err) => {
-            ctrl.status_banner = format!("Beautify Writing: {err}");
+            ctrl.status_banner = format!("Snappy: {err}");
         }
     }
 }
@@ -3488,7 +3490,7 @@ fn run_beautify_from_lasso(
     let Some((_, _page_index, region_pt)) =
         resolve_lasso_page_rect(&ctrl, pane, vp_x, vp_y, vp_w, vp_h)
     else {
-        ctrl.status_banner = String::from("Beautify box missed page bounds");
+        ctrl.status_banner = String::from("Snappy box missed page bounds");
         return;
     };
 
@@ -3511,7 +3513,7 @@ fn run_beautify_from_lasso(
             ctrl.status_banner = format_beautify_banner(&summary);
         }
         Err(err) => {
-            ctrl.status_banner = format!("Beautify Writing: {err}");
+            ctrl.status_banner = format!("Snappy: {err}");
         }
     }
 }
@@ -4231,7 +4233,7 @@ fn commit_and_maybe_auto_beautify(ctrl: &mut AppController, pane: PaneId, elemen
         }
         let pct = (outcome.confidence * 100.0).round();
         ctrl.status_banner = format!(
-            "Auto-Beautified '{}' ({pct:.0}% · {:.1} ms) — Ctrl+Z raw ink",
+            "Snappy '{}' ({pct:.0}% · {:.1} ms) — Ctrl+Z raw ink",
             outcome.symbol, outcome.latency_ms
         );
     }

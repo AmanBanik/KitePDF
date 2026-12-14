@@ -13,7 +13,9 @@ fn main() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "linux" {
-        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
+        println!(
+            "cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN:$ORIGIN/../lib:$ORIGIN/../lib/kitepdf"
+        );
     }
 
     stage_pdfium_library(&target_os);

@@ -37,4 +37,9 @@ zeroize.workspace = true
 slint-build.workspace = true
 
 [dev-dependencies]
+dhat.workspace = true
 lopdf.workspace = true
+
+[[bench]]
+name = "kite_bench"
+harness = false

@@ -1,0 +1,129 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="KitePDF"
+    Manufacturer="Aman Banik"
+    Version="$(var.MsiVersion)"
+    UpgradeCode="C9D5E87A-63B2-4E92-9234-9A8D7E301001"
+    Scope="perMachine"
+    Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of KitePDF is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="KitePdfAppIcon" SourceFile="$(var.StageDir)\assets\icons\kitepdf.ico" />
+    <Property Id="ARPPRODUCTICON" Value="KitePdfAppIcon" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/AmanBanik/KitePDF" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="KitePDF">
+        <Directory Id="AssetsDir" Name="assets">
+          <Directory Id="ModelsDir" Name="models" />
+          <Directory Id="IconsDir" Name="icons" />
+          <Directory Id="BrandingDir" Name="branding" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="KitePDF" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="AppBinaries" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File Id="KitePdfExe" Source="$(var.StageDir)\kitepdf.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="PdfiumDllComp" Guid="*">
+        <File Id="PdfiumDll" Source="$(var.StageDir)\pdfium.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="OrtDllComp" Guid="*">
+        <File Id="OrtDll" Source="$(var.StageDir)\onnxruntime.dll" KeyPath="yes" />
+      </Component>
+      <?if $(var.HasProvidersShared) = 1 ?>
+      <Component Id="OrtProvidersDllComp" Guid="*">
+        <File Id="OrtProvidersDll" Source="$(var.StageDir)\onnxruntime_providers_shared.dll" KeyPath="yes" />
+      </Component>
+      <?endif ?>
+      <Component Id="DocFilesComp" Guid="*">
+        <File Id="LicenseMit" Source="$(var.StageDir)\LICENSE-MIT" KeyPath="yes" />
+        <File Id="LicenseApache" Source="$(var.StageDir)\LICENSE-APACHE" />
+        <File Id="ReadmeMd" Source="$(var.StageDir)\README.md" />
+      </Component>
+      <Component Id="PdfOpenWithReg" Guid="*">
+        <RegistryValue Root="HKLM" Key="Software\Classes\KitePDF.PDF" Value="KitePDF Document" Type="string" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\KitePDF.PDF\DefaultIcon" Value="[IconsDir]kitepdf.ico,0" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\KitePDF.PDF\shell\open\command" Value="&quot;[INSTALLFOLDER]kitepdf.exe&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\.pdf\OpenWithProgids" Name="KitePDF.PDF" Value="" Type="string" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ModelAssets" Directory="ModelsDir">
+      <Component Id="PpocrModelComp" Guid="*">
+        <File Id="PpocrModelFile" Source="$(var.StageDir)\assets\models\en_PP-OCRv4_rec_infer.onnx" KeyPath="yes" />
+      </Component>
+      <Component Id="PpocrDictComp" Guid="*">
+        <File Id="PpocrDictFile" Source="$(var.StageDir)\assets\models\ppocr_en_dict.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="SnappyModelComp" Guid="*">
+        <File Id="SnappyModelFile" Source="$(var.StageDir)\assets\models\stroke_math_snap.onnx" KeyPath="yes" />
+      </Component>
+      <Component Id="SnappyVocabComp" Guid="*">
+        <File Id="SnappyVocabFile" Source="$(var.StageDir)\assets\models\stroke_vocab.json" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="IconAssets" Directory="IconsDir">
+      <Component Id="IcoComp" Guid="*">
+        <File Id="IconIco" Source="$(var.StageDir)\assets\icons\kitepdf.ico" KeyPath="yes" />
+        <File Id="IconLogo" Source="$(var.StageDir)\assets\icons\kitepdf-logo.png" />
+        <File Id="Icon64" Source="$(var.StageDir)\assets\icons\kitepdf-icon-64.png" />
+        <File Id="Icon256" Source="$(var.StageDir)\assets\icons\kitepdf-icon-256.png" />
+        <File Id="Icon512" Source="$(var.StageDir)\assets\icons\kitepdf-icon-512.png" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="BrandingAssets" Directory="BrandingDir">
+      <Component Id="BrandingBgComp" Guid="*">
+        <File Id="IdentityBg" Source="$(var.StageDir)\assets\branding\v1_00_identity_bg.jpg" KeyPath="yes" />
+        <File Id="BrandingCredits" Source="$(var.StageDir)\assets\branding\CREDITS.md" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="AppShortcuts" Directory="AppMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="A62D0C88-4D91-4E53-A1E3-5F412C0A1002">
+        <Shortcut
+          Id="ApplicationStartMenuShortcut"
+          Name="KitePDF"
+          Description="KitePDF — Lightweight iGPU PDF Reader &amp; Sketch Studio"
+          Target="[INSTALLFOLDER]kitepdf.exe"
+          Icon="KitePdfAppIcon"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveAppMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\KitePDF" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DesktopShortcuts" Directory="DesktopFolder">
+      <Component Id="DesktopShortcutComp" Guid="B74E1D92-8B15-4D17-9045-3B1E4C9A2003">
+        <Shortcut
+          Id="ApplicationDesktopShortcut"
+          Name="KitePDF"
+          Description="Launch KitePDF"
+          Target="[INSTALLFOLDER]kitepdf.exe"
+          Icon="KitePdfAppIcon"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\KitePDF" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="KitePDF Desktop Suite" Level="1">
+      <ComponentGroupRef Id="AppBinaries" />
+      <ComponentGroupRef Id="ModelAssets" />
+      <ComponentGroupRef Id="IconAssets" />
+      <ComponentGroupRef Id="BrandingAssets" />
+      <ComponentGroupRef Id="AppShortcuts" />
+      <ComponentGroupRef Id="DesktopShortcuts" />
+    </Feature>
+  </Package>
+</Wix>

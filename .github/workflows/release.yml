@@ -1,0 +1,146 @@
+name: KitePDF Release Installers
+
+on:
+  push:
+    branches: [v1.00]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Installer version string (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux graphics and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libvulkan-dev pkg-config dpkg file curl desktop-file-utils
+
+      - name: Resolve package version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            RAW="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW="${GITHUB_REF_NAME#v}"
+          else
+            RAW="1.0.0-pre.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release -p kite-ui --bin kitepdf
+
+      - name: Build Debian (.deb) package with pre-bundled PDFium, ORT & PP-OCRv4
+        run: bash packaging/linux/build_deb.sh --version "${{ steps.meta.outputs.version }}" --skip-build
+
+      - name: Build Linux AppImage with pre-bundled PDFium, ORT & PP-OCRv4
+        run: bash packaging/linux/build_appimage.sh --version "${{ steps.meta.outputs.version }}" --skip-build
+
+      - name: Verify extracted .deb runtime bundle
+        run: |
+          rm -rf /tmp/kitepdf-deb-verify
+          dpkg-deb -x target/dist/kitepdf_${{ steps.meta.outputs.version }}_amd64.deb /tmp/kitepdf-deb-verify
+          test -f /tmp/kitepdf-deb-verify/usr/lib/kitepdf/libpdfium.so
+          test -f /tmp/kitepdf-deb-verify/usr/lib/kitepdf/libonnxruntime.so
+          test -f /tmp/kitepdf-deb-verify/usr/share/kitepdf/assets/models/en_PP-OCRv4_rec_infer.onnx
+          test -f /tmp/kitepdf-deb-verify/usr/share/kitepdf/assets/models/ppocr_en_dict.txt
+          /tmp/kitepdf-deb-verify/usr/bin/kitepdf --headless-check
+
+      - name: Upload Linux installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitepdf-linux-amd64
+          path: |
+            target/dist/kitepdf_*.deb
+            target/dist/kitepdf_*.deb.sha256
+            target/dist/KitePDF-*.AppImage
+            target/dist/KitePDF-*.AppImage.sha256
+
+  package-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET 8 and WiX Toolset v4
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.x"
+
+      - name: Install WiX CLI
+        run: dotnet tool install --global wix
+
+      - name: Resolve package version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ inputs.version }}" -ne "") {
+            $raw = "${{ inputs.version }}"
+          } elseif ("${{ github.ref }}" -like "refs/tags/v*") {
+            $raw = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $raw = "1.0.0-pre.${{ github.run_number }}"
+          }
+          "version=$($raw.TrimStart('v'))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Windows portable ZIP and MSI installer
+        shell: pwsh
+        run: |
+          .\packaging\windows\build_windows_bundle.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Verify staged Windows runtime bundle
+        shell: pwsh
+        run: |
+          $stage = "target\pkg-windows\KitePDF-${{ steps.meta.outputs.version }}-windows-x64"
+          if (-not (Test-Path "$stage\pdfium.dll")) { throw "Missing pdfium.dll" }
+          if (-not (Test-Path "$stage\onnxruntime.dll")) { throw "Missing onnxruntime.dll" }
+          if (-not (Test-Path "$stage\assets\models\en_PP-OCRv4_rec_infer.onnx")) { throw "Missing PP-OCRv4 model" }
+          if (-not (Test-Path "$stage\assets\models\ppocr_en_dict.txt")) { throw "Missing PP-OCRv4 dict" }
+          & "$stage\kitepdf.exe" --headless-check
+          if ($LASTEXITCODE -ne 0) { throw "kitepdf.exe --headless-check failed" }
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitepdf-windows-x64
+          path: |
+            target/dist/KitePDF-*-windows-x64.msi
+            target/dist/KitePDF-*-windows-x64.msi.sha256
+            target/dist/KitePDF-*-windows-x64.zip
+            target/dist/KitePDF-*-windows-x64.zip.sha256
+
+  publish-release:
+    needs: [package-linux, package-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-artifacts/*

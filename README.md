@@ -32,7 +32,7 @@ Desktop PDF software has been stuck between two frustrating extremes:
 ### Portable Sketch-Vector Studio & 2-in-1 Stylus Ergonomics
 - **Seeded Rough-Stroke Engine:** Pure-Rust deterministic perturbation for arrows, boxes, diamonds, ellipses, speech callouts (with inline editor), freehand ink, hachure/cross-hatch fills, dashed/dotted borders, and `FreeText` notes (`Patrick Hand` & `Roboto` embedded via `skrifa` + `subsetter`).
 - **ISO 32000 Portable Saves:** Serializes annotations into standard PDF objects with vector `/AP` appearance streams so markups render identically in browsers, macOS Preview, and mobile viewers while staying lossless and re-editable in KitePDF.
-- **Stylus-First Input & Offline Edge ML:** Automatic palm rejection separating touch pan/pinch from stylus nib ink, a 10-sector barrel radial wheel, offline `< 10 ms` single-thread `tract-onnx` STEM math/symbol **Beautify Writing** (lossless `Ctrl+Z` / `Ctrl+Y` back to raw ink), and lazy-loaded on-demand **Selection OCR** (`ort`, auto-unloads after idle timeout).
+- **Stylus-First Input & Offline Edge ML:** Automatic palm rejection separating touch pan/pinch from stylus nib ink, a 10-sector barrel radial wheel, offline `< 10 ms` single-thread `tract-onnx` **Snappy** handwriting & STEM math conversion (lossless `Ctrl+Z` / `Ctrl+Y` back to raw ink), and lazy-loaded on-demand **Selection OCR** (`ort`, auto-unloads after idle timeout).
 - **Pure-Rust Scan & Dark-Mode CV:** Projection-profile deskewing, page whitening/contrast enhancement, and diagram-preserving page dark mode.
 
 ### Security & Offline Document Toolkit
@@ -51,7 +51,7 @@ Desktop PDF software has been stuck between two frustrating extremes:
 | **M2** | Minimalist Slint UI (`kite-ui`), `LowPower` WGPU surface, split-pane/spread compositor, Exam-Mode Pin Snippets, print & OS integration | Complete |
 | **M3** | Pure-Rust Sketch-Vector engine (`kite-sketch`), radial stylus menu, ISO 32000 `/AP` roundtrip & embedded font subsetting | Complete |
 | **M4** | Pure-Rust AES-256 `V=5 R=6` crypto (`kite-crypto`), 6-char permutation passcodes, offline toolkit (`kite-utils`: Merge/Split/Images/PPTX) | Complete |
-| **M5** | Pure-Rust CV filters, `< 10 ms` `tract-onnx` STEM stroke beautification, lazy-loaded `ort` selection OCR (`kite-ml`) | Complete |
+| **M5** | Pure-Rust CV filters, `< 10 ms` `tract-onnx` **Snappy** STEM handwriting recognition, lazy-loaded `ort` selection OCR (`kite-ml`) | Complete |
 | **Pre-Release Polish** | Cross-crate audit hardening, 2D compositor/rotation parity, PDF link confirmation prompt, jump history, crash-safe session recovery, release LTO/strip & packaging | Complete |
 | **M6** | Final cross-platform release benchmarks vs. baseline viewers & `v1.0.0` tagged release | Next |
 | **`v1.5pre` / `v2.00`** | Mobile-decoupled UI architecture & tablet/stylus releases (Android / Apple platforms) | Planned |

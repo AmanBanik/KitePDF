@@ -154,6 +154,22 @@ fn collect_candidate_paths_with(
                 &mut candidates,
                 Pdfium::pdfium_platform_library_name_at_path(exe_dir),
             );
+            push_unique(
+                &mut candidates,
+                Pdfium::pdfium_platform_library_name_at_path(&exe_dir.join("lib")),
+            );
+            if let Some(prefix_dir) = exe_dir.parent() {
+                push_unique(
+                    &mut candidates,
+                    Pdfium::pdfium_platform_library_name_at_path(&prefix_dir.join("lib")),
+                );
+                push_unique(
+                    &mut candidates,
+                    Pdfium::pdfium_platform_library_name_at_path(
+                        &prefix_dir.join("lib").join("kitepdf"),
+                    ),
+                );
+            }
             match scope {
                 ProbeScope::Release => {}
                 ProbeScope::DevAndTest => push_vendor_ancestors(&mut candidates, exe_dir),
@@ -242,6 +258,12 @@ mod tests {
         let expected_runtime = Pdfium::pdfium_platform_library_name_at_path(runtime_dir);
         let expected_compile = Pdfium::pdfium_platform_library_name_at_path(Path::new(compile_dir));
         let expected_exe = Pdfium::pdfium_platform_library_name_at_path(Path::new("/opt/kitepdf"));
+        let expected_exe_lib =
+            Pdfium::pdfium_platform_library_name_at_path(Path::new("/opt/kitepdf/lib"));
+        let expected_prefix_lib =
+            Pdfium::pdfium_platform_library_name_at_path(Path::new("/opt/lib"));
+        let expected_pkg_lib =
+            Pdfium::pdfium_platform_library_name_at_path(Path::new("/opt/lib/kitepdf"));
 
         assert_eq!(
             candidates,
@@ -250,8 +272,11 @@ mod tests {
                 expected_runtime,
                 expected_compile,
                 expected_exe.clone(),
+                expected_exe_lib,
+                expected_prefix_lib,
+                expected_pkg_lib,
             ],
-            "release probing must include only override -> runtime KITEPDF_PDFIUM_DIR -> compile KITEPDF_PDFIUM_DIR -> exe_dir"
+            "release probing must include override -> env KITEPDF_PDFIUM_DIR -> compile KITEPDF_PDFIUM_DIR -> packaged exe/lib dirs"
         );
         assert!(
             !candidates

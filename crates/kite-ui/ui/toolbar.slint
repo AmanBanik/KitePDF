@@ -459,8 +459,8 @@ export component FloatingToolbar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 PillButton {
-                    label: "Beautify";
-                    tooltip: "Beautify Handwritten Math / Symbols (Ctrl+M)";
+                    label: "Snappy";
+                    tooltip: "Snappy: Snap Handwritten Math & Symbols (Ctrl+M)";
                     hover-tip <=> root.hover-tip;
                     enabled: root.can-math-snap;
                     min-w: 56px;
@@ -470,8 +470,8 @@ export component FloatingToolbar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 PillButton {
-                    label: root.beautify-lasso-active ? "Box..." : "B-Box";
-                    tooltip: "Beautify Selection Box";
+                    label: root.beautify-lasso-active ? "Box..." : "S-Box";
+                    tooltip: "Snappy Selection Box (Lasso Handwriting to Text)";
                     hover-tip <=> root.hover-tip;
                     active: root.beautify-lasso-active;
                     min-w: 44px;
@@ -482,7 +482,7 @@ export component FloatingToolbar inherits Rectangle {
                 alignment: center;
                 PillButton {
                     label: root.auto-beautify ? "Auto:On" : "Auto:Off";
-                    tooltip: "Toggle Automatic Ink-to-Math Recognition";
+                    tooltip: "Toggle Auto-Snappy Handwriting Recognition";
                     hover-tip <=> root.hover-tip;
                     active: root.auto-beautify;
                     min-w: 54px;

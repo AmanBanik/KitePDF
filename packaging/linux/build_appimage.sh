@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build a self-contained AppImage (or verified AppDir layout) for KitePDF
+# containing pre-bundled PDFium, ONNX Runtime, PP-OCRv4 weights, and icons.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+VERSION="${KITEPDF_VERSION:-1.0.0}"
+ARCH="x86_64"
+OUT_DIR="${REPO_ROOT}/target/dist"
+OFFLINE_FLAG=""
+ALLOW_MISSING_PPOCR=""
+SKIP_BUILD=0
+STAGE_ONLY=0
+APPIMAGETOOL="${APPIMAGETOOL_BIN:-}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version) VERSION="$2"; shift 2 ;;
+    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --offline) OFFLINE_FLAG="--offline-only"; shift ;;
+    --allow-missing-ppocr) ALLOW_MISSING_PPOCR="--allow-missing-ppocr"; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    --stage-only) STAGE_ONLY=1; shift ;;
+    --appimagetool) APPIMAGETOOL="$2"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+VERSION="${VERSION#v}"
+APPDIR="${REPO_ROOT}/target/pkg-appimage/KitePDF.AppDir"
+BIN_PATH="${REPO_ROOT}/target/release/kitepdf"
+OUT_NAME="KitePDF-${VERSION}-${ARCH}.AppImage"
+
+if [ "${SKIP_BUILD}" -eq 0 ]; then
+  echo "==> Building release binary (kitepdf)..."
+  cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release -p kite-ui --bin kitepdf
+fi
+
+if [ ! -f "${BIN_PATH}" ]; then
+  echo "Error: release binary missing at ${BIN_PATH}" >&2
+  exit 1
+fi
+
+rm -rf "${APPDIR}"
+mkdir -p \
+  "${APPDIR}/usr/bin" \
+  "${APPDIR}/usr/lib" \
+  "${APPDIR}/usr/share/kitepdf" \
+  "${APPDIR}/usr/share/applications" \
+  "${APPDIR}/usr/share/metainfo" \
+  "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
+  "${APPDIR}/usr/share/icons/hicolor/512x512/apps" \
+  "${OUT_DIR}"
+
+install -m 0755 "${BIN_PATH}" "${APPDIR}/usr/bin/kitepdf"
+
+echo "==> Staging runtime libraries, OCR models, and branding assets into AppDir..."
+python3 "${REPO_ROOT}/packaging/scripts/stage_assets.py" \
+  --target-os linux \
+  --lib-dir "${APPDIR}/usr/lib" \
+  --share-dir "${APPDIR}/usr/share/kitepdf" \
+  --repo-root "${REPO_ROOT}" \
+  ${OFFLINE_FLAG} \
+  ${ALLOW_MISSING_PPOCR}
+
+install -m 0644 "${REPO_ROOT}/packaging/common/kitepdf.desktop" \
+  "${APPDIR}/kitepdf.desktop"
+install -m 0644 "${REPO_ROOT}/packaging/common/kitepdf.desktop" \
+  "${APPDIR}/usr/share/applications/kitepdf.desktop"
+install -m 0644 "${REPO_ROOT}/packaging/common/io.github.amanbanik.KitePDF.metainfo.xml" \
+  "${APPDIR}/usr/share/metainfo/io.github.amanbanik.KitePDF.metainfo.xml"
+
+install -m 0644 "${REPO_ROOT}/assets/icons/kitepdf-icon-256.png" \
+  "${APPDIR}/kitepdf.png"
+install -m 0644 "${REPO_ROOT}/assets/icons/kitepdf-icon-256.png" \
+  "${APPDIR}/.DirIcon"
+install -m 0644 "${REPO_ROOT}/assets/icons/kitepdf-icon-256.png" \
+  "${APPDIR}/usr/share/icons/hicolor/256x256/apps/kitepdf.png"
+install -m 0644 "${REPO_ROOT}/assets/icons/kitepdf-icon-512.png" \
+  "${APPDIR}/usr/share/icons/hicolor/512x512/apps/kitepdf.png"
+
+cat > "${APPDIR}/AppRun" <<'EOF'
+#!/bin/sh
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+export LD_LIBRARY_PATH="${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+exec "${HERE}/usr/bin/kitepdf" "$@"
+EOF
+chmod 0755 "${APPDIR}/AppRun"
+
+if [ "${STAGE_ONLY}" -eq 1 ]; then
+  echo "==> Staged KitePDF AppDir cleanly at: ${APPDIR}"
+  exit 0
+fi
+
+if [ -z "${APPIMAGETOOL}" ] && command -v appimagetool >/dev/null 2>&1; then
+  APPIMAGETOOL="$(command -v appimagetool)"
+fi
+
+if [ -z "${APPIMAGETOOL}" ]; then
+  if [ -n "${OFFLINE_FLAG}" ]; then
+    echo "Error: appimagetool not found and --offline mode enabled" >&2
+    exit 1
+  fi
+  TOOL_PATH="${REPO_ROOT}/target/pkg-appimage/appimagetool-x86_64.AppImage"
+  echo "==> Fetching appimagetool-x86_64.AppImage..."
+  curl --proto '=https' --tlsv1.2 -fsSL \
+    "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" \
+    -o "${TOOL_PATH}"
+  chmod 0755 "${TOOL_PATH}"
+  APPIMAGETOOL="${TOOL_PATH}"
+fi
+
+# Extract AppImage tool cleanly inside containers/WSL where FUSE may be unavailable.
+export ARCH="${ARCH}"
+export APPIMAGE_EXTRACT_AND_RUN=1
+"${APPIMAGETOOL}" --no-appstream "${APPDIR}" "${OUT_DIR}/${OUT_NAME}"
+chmod 0755 "${OUT_DIR}/${OUT_NAME}"
+
+(
+  cd "${OUT_DIR}"
+  sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256"
+)
+
+echo "==> Built AppImage: ${OUT_DIR}/${OUT_NAME}"
